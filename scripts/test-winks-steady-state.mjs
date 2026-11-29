@@ -170,4 +170,3 @@ await test("off, the sheets stand with the state again", async () => {
 server.close();
 fs.rmSync(dir, { recursive: true, force: true });
 console.log(`winks steady state: ${passed} tests passed`);
-process.exit(0);
