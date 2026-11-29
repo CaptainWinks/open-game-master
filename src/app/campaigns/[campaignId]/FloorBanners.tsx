@@ -116,6 +116,9 @@ export function FloorBanners({
                     disabled={suggesting || Boolean(held)}
                     aria-busy={suggesting ? true : undefined}
                     className={bannerButtonClass()}
+                    // Only the banner offers it, so world.css keeps the
+                    // banner over a docked Hand for a player too.
+                    data-banner-lead=""
                     title={t("Not sure what to do? Get three good options for this turn.")}
                   >
                     {suggesting ? t("Thinking…") : t("Suggest")}
@@ -186,7 +189,11 @@ export function FloorBanners({
             </span>
           ) : null}
           {myInitiativeTurn && suggestions ? (
-            <span className="mt-1.5 block animate-fade-up space-y-1.5" data-suggestions="">
+            // A div, not a span.block: on a wide cinematic table world.css
+            // hides the banner body's span.block lines (the order, read off
+            // the ribbon there), and that hid the options too (live
+            // 2026-11-29: two replies of 3 options, none seen).
+            <div className="mt-1.5 animate-fade-up space-y-1.5" data-suggestions="">
               {suggestions.error ? (
                 <span role="alert" className="block text-xs text-amber-200">
                   {suggestions.error}
@@ -218,7 +225,7 @@ export function FloorBanners({
                   ) : null}
                 </span>
               ))}
-            </span>
+            </div>
           ) : null}
         </SessionBanner>
       ) : null}
