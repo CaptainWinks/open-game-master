@@ -93,7 +93,11 @@ export async function suggestMoves(campaignId: string, userId: string): Promise<
     console.error(`[suggest] the model call failed (${reply.error.status}): ${payload?.error ?? "no detail"}`);
     return { error: "The coach is unavailable; try again shortly.", status: 502 };
   }
-  const options = parseSuggestions(typeof reply.message?.content === "string" ? reply.message.content : "");
+  const content = reply.message?.content;
+  const options = parseSuggestions(typeof content === "string" ? content : "");
+  // What became of each ask, in the server log (no story text): the reply's
+  // shape and how many options it gave (winks fork).
+  console.info(`[suggest] ${acting.name}: reply ${typeof content === "string" ? `${content.length} chars` : typeof content}, ${options?.length ?? 0} option(s)`);
   if (!options) return { error: "No usable suggestions came back; try again.", status: 502 };
   return { characterName: acting.name, options };
 }

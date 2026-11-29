@@ -50,11 +50,14 @@ export function FloorBanners({
     floor.mode === "initiative" && meUserId !== "" && floor.userIds.includes(meUserId);
   // The End Turn is in and the move waits on a watcher's stop.
   const held = useTurnHeld(encounter);
-  // "Suggest my move" (winks fork): options for this turn only, so they are
-  // keyed like the refusal and vanish when the turn moves on.
+  // "Suggest my move" (winks fork): options for this turn only, so they
+  // vanish when the turn moves on. Keyed by the fight's own turn (which
+  // fight, which round, whose slot), not the floor's notice key: options that
+  // came back were dropped unseen when that key moved under them while the
+  // coach was thinking (live 2026-11-29).
   const [suggestEntry, setSuggestEntry] = useState<{ stamp: string; options: MoveSuggestion[]; error: string } | null>(null);
   const [suggesting, setSuggesting] = useState(false);
-  const turnStamp: string = refusalKey;
+  const turnStamp = `${encounter?.id ?? ""}|${encounter?.round ?? 0}|${encounter?.turnIndex ?? -1}`;
   const suggestions = suggestEntry && suggestEntry.stamp === turnStamp ? suggestEntry : null;
 
   async function suggest() {
@@ -63,7 +66,9 @@ export function FloorBanners({
     try {
       const response = await fetch(`/api/campaigns/${campaignId}/suggest`, { method: "POST" });
       const data = (await response.json().catch(() => ({}))) as { options?: MoveSuggestion[]; error?: string };
-      setSuggestEntry({ stamp, options: response.ok ? (data.options ?? []) : [], error: response.ok ? "" : (data.error ?? t("No suggestions right now.")) });
+      const options = response.ok ? (data.options ?? []) : [];
+      const error = response.ok ? (options.length ? "" : t("No suggestions right now.")) : (data.error ?? t("No suggestions right now."));
+      setSuggestEntry({ stamp, options, error });
     } catch {
       setSuggestEntry({ stamp, options: [], error: t("Could not reach the table.") });
     } finally {

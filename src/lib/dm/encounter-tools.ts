@@ -1820,7 +1820,27 @@ function finishPass(campaign: Campaign, landOn?: string, named: string[] = []): 
 // their turns are no longer due.
 function finishPassBeforeMove(campaign: Campaign) {
   const encounter = getActiveEncounter(campaign.id);
-  if (!encounter?.orderReady || !encounter.legendary.rest) {
+  if (!encounter?.orderReady) {
+    return;
+  }
+  // With no pass left waiting, the enemies due that the model has already
+  // played this round are still no longer due (winks fork). Left on the
+  // list, a turn of a companion the GM plays after them that wraps the
+  // round in the same reply handed them to the backstop with the new
+  // round's actions, and each acted twice in a row.
+  if (!encounter.legendary.rest) {
+    const due = encounter.legendary.due ?? [];
+    if (due.length) {
+      const owed = enemiesOwedTurn(encounter).map((enemy) => enemy.id);
+      if (owed.length !== due.length) {
+        if (owed.length) {
+          encounter.legendary.due = owed;
+        } else {
+          delete encounter.legendary.due;
+        }
+        saveEncounter(encounter);
+      }
+    }
     return;
   }
   const owed = enemiesOwedTurn(encounter).map((enemy) => enemy.id);
