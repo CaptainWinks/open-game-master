@@ -168,5 +168,9 @@ await test("off, the sheets stand with the state again", async () => {
 });
 
 server.close();
-fs.rmSync(dir, { recursive: true, force: true });
+// Under Vitest the setup file owns the scratch directory, and Windows
+// holds the open database, so a failed removal is left to it.
+try {
+  fs.rmSync(dir, { recursive: true, force: true });
+} catch {}
 console.log(`winks steady state: ${passed} tests passed`);

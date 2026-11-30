@@ -165,6 +165,9 @@ await test("the fight's next turn reads the same start of the prompt, with the f
 });
 
 server.close();
-fs.rmSync(dir, { recursive: true, force: true });
+// Under Vitest the setup file owns the scratch directory, and Windows
+// holds the open database, so a failed removal is left to it.
+try {
+  fs.rmSync(dir, { recursive: true, force: true });
+} catch {}
 console.log(`winks steady tools: ${passed} tests passed`);
-process.exit(0);
