@@ -1042,6 +1042,14 @@ export function buildGameStateBlock(state: DmGameState): string {
     `Campaign: ${campaign.title} | Difficulty: ${campaign.difficulty}${campaign.theme ? ` | Setting: ${campaign.theme}` : ""}`,
   ];
   const moment: string[] = [];
+  // The standing sections that still changed on many turns of a recorded
+  // Claude session (winks fork, DM_STEADY_STATE=1): the party's sheets on
+  // 19 of 28, the sound, the clock and the enemy picks on a few. With the
+  // flag they open the moment instead, so the standing state ahead of the
+  // history stays word for word the same and a prompt cache keeps the
+  // history behind it (steadyStateFirst).
+  const often: string[] = [];
+  const pushOften = (text: string) => (steadyStateFirst() ? often : sections).push(text);
   if (campaign.description) {
     sections.push(`Premise: ${campaign.description}`);
   }
@@ -1061,7 +1069,7 @@ export function buildGameStateBlock(state: DmGameState): string {
       ? "It is dark; light sources, darkvision and stealth apply."
       : "It is daylight."
   }${clock.weather ? ` ${describeWeather(clock.weather)} The server enforces it: Perception, sight, ranged attacks and travel already account for the sky; narrate it, never restate the numbers.` : ""}`;
-  sections.push(state.skyLine);
+  pushOften(state.skyLine);
   // The selected world's own nouns, and the alias table that lets the DM
   // narrate "Curaga" while still calling use_spell_slot with "Cure Wounds".
   const worldPrimer = renderWorldPrimer(packFor(campaign.gameSettings));
@@ -1126,7 +1134,7 @@ export function buildGameStateBlock(state: DmGameState): string {
   // library is off, which keeps an ordinary table's prompt unchanged.
   if (campaign.gameSettings.ambienceEnabled) {
     const ambience = getAmbience(campaign.id);
-    sections.push(
+    pushOften(
       `Sound now playing: ${describeAmbience(ambience)}${
         ambience.held.length ? " The table is holding this; leave it unless they ask." : ""
       }`,
@@ -1333,7 +1341,7 @@ export function buildGameStateBlock(state: DmGameState): string {
     }
     moment.push(lines.join("\n"));
   } else if (state.enemySuggestions?.length) {
-    sections.push(
+    pushOften(
       `Enemy picks for this world (use these with start_encounter when violence breaks out; any 5e monster slug also works, and you may rename any monster to fit the setting):\n${state.enemySuggestions
         .map((entry) => {
           const cr =
@@ -1507,7 +1515,7 @@ export function buildGameStateBlock(state: DmGameState): string {
         .join("\n")}`,
     );
   }
-  sections.push(
+  pushOften(
     `Party:\n${sheets
       .map((sheet) => {
         const base = describeSheet(
@@ -1584,7 +1592,7 @@ export function buildGameStateBlock(state: DmGameState): string {
   if (hazards) {
     sections.push(hazards);
   }
-  return [...sections, THIS_MOMENT_HEADING, ...moment, "=== END GAME STATE ==="].join("\n\n");
+  return [...sections, THIS_MOMENT_HEADING, ...often, ...moment, "=== END GAME STATE ==="].join("\n\n");
 }
 
 function tableHazardLine(campaignId: string): string {
@@ -2072,6 +2080,19 @@ function fightRulesWithState(): boolean {
   return process.env.DM_STEADY_TOOLS === "1";
 }
 
+// The standing state ahead of the history again, with the sections that
+// change on many turns moved into the moment (winks fork, DM_STEADY_STATE=1,
+// buildGameStateBlock pushOften). Measured on Claude: with the whole
+// standing state after the history (standingAfterHistory) about 9K tokens,
+// and with a fight's rules beside it about 19K, were written to the cache
+// again on every player turn, the fight's rules though they hold all fight.
+// Ahead of the history they are written when a fight starts or ends, and
+// what is left after the history is the part that really moves. It
+// overrides standingAfterHistory.
+export function steadyStateFirst(): boolean {
+  return process.env.DM_STEADY_STATE === "1";
+}
+
 function rulesAhead(dmSystem: string, turnAt: number, fightRules: string): string {
   return [dmSystem.slice(0, turnAt).trimEnd(), fightRulesWithState() ? "" : fightRules].filter(Boolean).join("\n\n");
 }
@@ -2347,7 +2368,7 @@ export function buildDmMessages(
   // The standing state after the transcript, ahead of the moment
   // (standingAfterHistory): only with the moment there too, so the
   // instruction to take the turn still closes the message.
-  const standingLast = table && moment && state.standingAfterHistory ? table : "";
+  const standingLast = table && moment && state.standingAfterHistory && !steadyStateFirst() ? table : "";
   if (standingLast) table = "";
   const historyStart = (table ? 2 : 1) + (gapNote ? 1 : 0);
   const messages: ChatMessage[] = [
