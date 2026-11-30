@@ -242,7 +242,7 @@ The documents below are the server's own reference.
 - **Pictures, voice and sound**
   - [Setting up pictures, narration and dictation](docs/media-setup.md): ComfyUI, an OpenAI key, Kokoro, Whisper
   - [Image generation](docs/image-generation.md): the image models, measured hardware, AMD GPUs
-  - [Voice chat and real dice](docs/voice-and-dice.md): live voice with turn-taking and proximity, physical and Pixels dice
+  - [Voice chat and dice](docs/voice-and-dice.md): live voice with turn-taking and proximity; server, digital and physical dice, Pixels Bluetooth dice
 - **Running a server**
   - [Settings, admin panel and sign-in](docs/server-admin.md): which setting wins, the admin panel, Discord sign-in
   - [Configuration reference](docs/configuration.md): every environment variable, phones, sharing a server, ambience
@@ -297,8 +297,20 @@ references an existing setting is an unofficial fan work with no affiliation wit
 or endorsement from that setting's rights holders, and the app labels it as such
 wherever it appears. Only original works are bundled in this repository.
 
+**The license covers the code, not the project's hosted services.** The apps'
+named share addresses, room codes, voice relay and assistant links go through a
+small broker on the project's own Cloudflare account. That account is kept for
+the project's own releases, which sign their requests with a key the source does
+not hold. A fork is welcome to all of the code and runs those services itself:
+deploy [workers/tunnel-broker](workers/tunnel-broker) and
+[workers/j-redirector](workers/j-redirector) on your own Cloudflare account, and
+point your build at them (`ODM_ICE_BROKER_URL` for the server, the broker
+address in the apps' `src/shared/broker.ts`, and the invite link domain in
+`src/lib/share-link.ts`).
+
 - The workshop's WorldForge tool is ported from WorldForge, Smoebo's
-  world-building app, with their permission. What came from it is listed in
+  world-building app, and Smoebo licenses that code under MIT with the rest of
+  the application. What came from it is listed in
   [docs/LICENSES.md](docs/LICENSES.md).
 - Game rules data derives from the System Reference Document 5.1 by Wizards of the
   Coast LLC, licensed under CC-BY-4.0. See [docs/LICENSES.md](docs/LICENSES.md).
