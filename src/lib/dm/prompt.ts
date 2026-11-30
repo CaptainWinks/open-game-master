@@ -176,6 +176,9 @@ export function buildDmSystem(
     parts.push(language);
   }
   parts.push(...settingsRules);
+  if (callsBeforeNarration()) {
+    parts.push(CALLS_BEFORE_NARRATION_RULE);
+  }
   // Closes what changes only with the campaign's settings; the cover block's
   // countdown below changes every turn (src/lib/prompt-boundary.ts).
   parts.push(THIS_TURN_HEADING);
@@ -1800,6 +1803,36 @@ export const requestPlayerInputTool = {
     },
   },
 } as const;
+
+// Calls first, narration last (winks fork, DM_CALLS_BEFORE_NARRATION=1).
+// Claude Sonnet 5.5 returns the text it writes ahead of a tool call as a
+// hidden progress note, not as text: the narration written beside
+// request_player_input never reached the turn, so each such reply cost one
+// more call to have it written again (14 of 21 DM turns of a recorded
+// session, pc_attack, then request_player_input, then the narration). In a
+// fight the call does nothing at all (the initiative order keeps the floor,
+// turn.ts playerInputResult).
+export function callsBeforeNarration(): boolean {
+  return process.env.DM_CALLS_BEFORE_NARRATION === "1";
+}
+
+export const CALLS_BEFORE_NARRATION_RULE =
+  "Make every tool call before you write any narration: text you write ahead of a tool call never reaches the table. Your narration is your last reply, with no tool call after it. When the reply will wait on particular characters, call request_player_input in the same reply as your other calls. In a fight never call request_player_input: the initiative order hands the floor; ask the question in your narration.";
+
+const requestPlayerInputCallsFirstTool = {
+  ...requestPlayerInputTool,
+  function: {
+    ...requestPlayerInputTool.function,
+    description:
+      "Give the floor to specific characters and pause for their response whenever your reply ends with an NPC speaking to them or a decision that is theirs, not the whole party's. Call it in the same reply as your other tool calls, before any narration, and write the narration in your last reply. Never call it in a fight. Never answer for them instead.",
+  },
+};
+
+// The request_player_input a turn offers: its own words follow the order
+// the turn is told to work in (callsBeforeNarration).
+export function playerInputTool(): typeof requestPlayerInputTool | typeof requestPlayerInputCallsFirstTool {
+  return callsBeforeNarration() ? requestPlayerInputCallsFirstTool : requestPlayerInputTool;
+}
 
 // Location tools: the DM keeps a structured record of where the party is
 // and how areas connect, feeding GAME STATE and the map renderer.

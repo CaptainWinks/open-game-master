@@ -215,9 +215,9 @@ import {
   completeBeatTool,
   firstMovePartyTool,
   movePartyTool,
+  playerInputTool,
   recallStoryTool,
   recordEventTool,
-  requestPlayerInputTool,
   requestRollTool,
   sendWhisperTool,
   updateLocationTool,
@@ -1777,7 +1777,7 @@ function turnToolsFor(
 ): unknown[] {
   return [
     requestRollTool,
-    requestPlayerInputTool,
+    playerInputTool(),
     // One move_party from the first scene on. The list rides in the prompt's
     // first message, and a narrator that keeps the prompt's start reads the
     // whole prompt again when it changes: the shorter tool of a table with no
