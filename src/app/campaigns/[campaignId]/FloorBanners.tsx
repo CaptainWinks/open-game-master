@@ -57,7 +57,16 @@ export function FloorBanners({
   // coach was thinking (live 2026-11-29).
   const [suggestEntry, setSuggestEntry] = useState<{ stamp: string; options: MoveSuggestion[]; error: string } | null>(null);
   const [suggesting, setSuggesting] = useState(false);
-  const turnStamp = `${encounter?.id ?? ""}|${encounter?.round ?? 0}|${encounter?.turnIndex ?? -1}`;
+  // Out of a fight (winks fork, ROADMAP V21 item 3) the options belong to the
+  // floor as it stands; a fight starting or the floor changing drops them.
+  const exploring =
+    !encounter &&
+    meUserId !== "" &&
+    (floor.mode === "open" ||
+      (floor.mode === "spotlight" && spotlighted.some((sheet) => sheet.userId === meUserId) && !floor.respondedUserIds.includes(meUserId)));
+  const turnStamp = encounter
+    ? `${encounter.id}|${encounter.round ?? 0}|${encounter.turnIndex ?? -1}`
+    : `scene|${floor.mode}`;
   const suggestions = suggestEntry && suggestEntry.stamp === turnStamp ? suggestEntry : null;
 
   async function suggest() {
@@ -280,6 +289,47 @@ export function FloorBanners({
               ) : null}
             </span>
         </SessionBanner>
+      ) : null}
+      {exploring && onUseSuggestion ? (
+        <div className="mb-1.5" data-suggest-scene="">
+          <div className="flex items-center justify-end gap-2">
+            {suggestions ? (
+              <button type="button" onClick={() => setSuggestEntry(null)} className="text-xs text-stone-400 hover:text-stone-200">
+                {t("Hide ideas")}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void suggest()}
+              disabled={suggesting}
+              aria-busy={suggesting ? true : undefined}
+              className={bannerButtonClass()}
+              title={t("Not sure what to do? Get three ideas for your character in this scene.")}
+            >
+              {suggesting ? t("Thinking…") : t("Suggest")}
+            </button>
+          </div>
+          {suggestions ? (
+            <div className="mt-1.5 animate-fade-up space-y-1.5" data-suggestions="">
+              {suggestions.error ? (
+                <span role="alert" className="block text-xs text-amber-200">
+                  {suggestions.error}
+                </span>
+              ) : null}
+              {suggestions.options.map((option, index) => (
+                <span key={`${index}-${option.label}`} className="flex items-start gap-2 rounded-md border border-amber-900/50 bg-stone-950/40 px-2 py-1.5">
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-semibold text-amber-100">{option.label}</span>
+                    {option.why ? <span className="block text-xs text-stone-300">{option.why}</span> : null}
+                  </span>
+                  <button type="button" onClick={() => applySuggestion(option.action, false)} className={bannerButtonClass()} title={option.action}>
+                    {t("Use")}
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
       ) : null}
       {floor.mode === "hold" && floor.next.mode === "initiative" && encounter?.enemyTurns ? (
         // A fight held for the enemies' turns (src/lib/dm/enemies-due.ts).

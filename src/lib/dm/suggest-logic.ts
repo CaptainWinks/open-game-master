@@ -113,3 +113,46 @@ export function describeFightForPlayer(view: FightViewInput): string {
   }
   return lines.join("\n");
 }
+
+// Out of a fight (winks fork, ROADMAP V21 item 3): what a new player could do
+// next in the scene, from their own character and what the table has seen.
+export const SUGGEST_EXPLORE_SYSTEM = `You are a friendly coach sitting beside a player who is new to tabletop roleplaying. The party is not in a fight. Suggest ${SUGGEST_MAX_OPTIONS} good, different things their character could do next in this scene, most interesting first.
+
+Rules:
+- Ground every option in what the table has seen: the people, places, clues and open questions in the recent story. Never invent a fact, a person or a secret.
+- Mix the kinds of play: one way to learn more (look closely, ask someone a pointed question), one way to move the story (go somewhere, follow a lead, make a plan), and one that shows who the character is (their background, a skill they are good at, a feeling).
+- Use only what the character really has: their skills, spells, features and items. Name a skill when it fits ("my Insight"), never a number.
+- Keep the party together unless the scene invites splitting up, and nothing cruel to other players' characters.
+- Write "action" as the player would type it to the Game Master, first person, one or two short sentences: "I ask Nenna who used to sleep in the empty cot."
+- Plain words, no rules jargon, no dice math.
+
+Reply with ONLY a strict JSON object, no code fences, shaped exactly:
+{"options": [{"label": string (at most 6 words), "why": string (one short sentence), "action": string}]}`;
+
+export type SceneViewInput = {
+  actingName: string;
+  scene: string;
+  openThreads: string[];
+  party: Array<{ name: string; currentHp: number; maxHp: number; conditions: string[] }>;
+};
+
+const SCENE_MAX = 900;
+const THREADS_MAX = 5;
+
+// The scene as the player knows it: the current scene line, a few open
+// threads from the quest log and the party's state; no GM-only facts.
+export function describeSceneForPlayer(view: SceneViewInput): string {
+  const lines: string[] = [`It is ${view.actingName}'s choice what to do next.`];
+  const scene = clip(view.scene, SCENE_MAX);
+  if (scene) lines.push(`Scene: ${scene}`);
+  const threads = view.openThreads.map((thread) => clip(thread, 200)).filter(Boolean).slice(0, THREADS_MAX);
+  if (threads.length) lines.push(`Open threads:\n${threads.map((thread) => `- ${thread}`).join("\n")}`);
+  if (view.party.length) {
+    lines.push(
+      `Party:\n${view.party
+        .map((member) => `- ${member.name}: ${member.currentHp}/${member.maxHp} HP${member.conditions.length ? `, ${member.conditions.join(", ")}` : ""}`)
+        .join("\n")}`,
+    );
+  }
+  return lines.join("\n");
+}

@@ -4,7 +4,7 @@
 // src/lib/dm/suggest-logic.ts.
 import assert from "node:assert/strict";
 import { suite } from "./lib/enforce-harness.mjs";
-import { SUGGEST_MAX_OPTIONS, describeFightForPlayer, parseSuggestions } from "../src/lib/dm/suggest-logic.ts";
+import { SUGGEST_EXPLORE_SYSTEM, SUGGEST_MAX_OPTIONS, describeFightForPlayer, describeSceneForPlayer, parseSuggestions } from "../src/lib/dm/suggest-logic.ts";
 
 const { test, finish } = suite("test-suggest");
 
@@ -83,6 +83,30 @@ await test("The fight leaves out hidden and dead enemies, shows health words, th
   assert.doesNotMatch(text, /Old Guard/);
   assert.match(text, /Nyx: 0\/11 hit points \(down, dying\), unconscious/);
   assert.match(text, /action used, 1 of 1 attacks made/);
+});
+
+await test("Out of a fight the scene view names the character, the scene, a few open threads and the party.", () => {
+  const text = describeSceneForPlayer({
+    actingName: "Tamsin",
+    scene: "  The salt-yard graveyard,\n fog over the markers. ",
+    openThreads: ["Find who Mir was", "", "Learn why the cots are renamed", "a", "b", "c", "d"],
+    party: [{ name: "Tamsin", currentHp: 31, maxHp: 31, conditions: [] }, { name: "Faen", currentHp: 10, maxHp: 24, conditions: ["frightened"] }],
+  });
+  assert.match(text, /^It is Tamsin's choice what to do next\./);
+  assert.match(text, /Scene: The salt-yard graveyard, fog over the markers\./);
+  assert.equal((text.match(/^- /gm) ?? []).length, 5 + 2);
+  assert.ok(!text.includes("- d"));
+  assert.match(text, /Faen: 10\/24 HP, frightened/);
+});
+
+await test("An empty scene and no threads leave only what there is.", () => {
+  const text = describeSceneForPlayer({ actingName: "Aerin", scene: "", openThreads: [], party: [] });
+  assert.equal(text, "It is Aerin's choice what to do next.");
+});
+
+await test("The scene coach asks for the same reply shape as the fight coach.", () => {
+  assert.match(SUGGEST_EXPLORE_SYSTEM, /"options": \[\{"label": string/);
+  assert.match(SUGGEST_EXPLORE_SYSTEM, new RegExp(`Suggest ${SUGGEST_MAX_OPTIONS} good`));
 });
 
 finish();
