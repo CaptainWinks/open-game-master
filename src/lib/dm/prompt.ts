@@ -1067,7 +1067,11 @@ export function buildGameStateBlock(state: DmGameState): string {
   // 19 of 28, the sound, the clock and the enemy picks on a few. With the
   // flag they open the moment instead, so the standing state ahead of the
   // history stays word for word the same and a prompt cache keeps the
-  // history behind it (steadyStateFirst).
+  // history behind it (steadyStateFirst). Out of a fight a real session
+  // (2026-12-02, ROADMAP V21 R2) still changed the standing state on 18 of
+  // 23 turns: the arc's waypoints and planned events, the world's arcs, the
+  // scene and location, quests, facts and tracked NPCs. Those open the moment
+  // too.
   const often: string[] = [];
   const pushOften = (text: string) => (steadyStateFirst() ? often : sections).push(text);
   if (campaign.description) {
@@ -1114,11 +1118,11 @@ export function buildGameStateBlock(state: DmGameState): string {
       recent: state.recentPlayerLine ?? "",
     });
     state.arcTrace = arc.trace;
-    sections.push(arc.text);
+    pushOften(arc.text);
     if (campaign.gameSettings.worldSimulation) {
       const worldArcs = renderWorldArcsForPrompt(campaign.storyArc.worldArcs);
       if (worldArcs) {
-        sections.push(worldArcs);
+        pushOften(worldArcs);
       }
     }
   } else if (campaign.dmOutline) {
@@ -1197,7 +1201,7 @@ export function buildGameStateBlock(state: DmGameState): string {
     moment.push(state.splitBlock);
   }
   if (campaign.scene) {
-    sections.push(`Current scene: ${campaign.scene}`);
+    pushOften(`Current scene: ${campaign.scene}`);
   }
   if (state.currentLocation) {
     const location = state.currentLocation;
@@ -1222,7 +1226,7 @@ export function buildGameStateBlock(state: DmGameState): string {
     if (!location.partOf) {
       lines.push("A room or street of a bigger place names that place in move_party's partOf.");
     }
-    sections.push(lines.join("\n"));
+    pushOften(lines.join("\n"));
   }
   if (state.encounter) {
     const encounter = state.encounter;
@@ -1394,14 +1398,14 @@ export function buildGameStateBlock(state: DmGameState): string {
   );
   if (questBlock) {
     state.questsBlock = questBlock;
-    sections.push(questBlock);
+    pushOften(questBlock);
   } else if (!quests.length && campaign.questLog.length && !campaign.storyArc) {
     // The one-line log on the campaign row, for a campaign from before the
     // quest log. Once there is a quest log it is the record: the row's copy
     // was never kept up to date, and read after every quest was done it told
     // the GM finished quests were open.
     state.questsBlock = `Quests:\n${campaign.questLog.map((quest) => `- ${quest}`).join("\n")}`;
-    sections.push(state.questsBlock);
+    pushOften(state.questsBlock);
   }
   if (state.variantRulesBlock) {
     sections.push(state.variantRulesBlock);
@@ -1442,12 +1446,12 @@ export function buildGameStateBlock(state: DmGameState): string {
   if (state.facts?.length) {
     const rendered = renderFactsForPrompt(state.facts);
     if (rendered.party) {
-      sections.push(
+      pushOften(
         `Established facts (server-tracked canon; never contradict these):\n${rendered.party}`,
       );
     }
     if (rendered.dmOnly) {
-      sections.push(
+      pushOften(
         `GM-only facts (players do not know these; never state them outright):\n${rendered.dmOnly}`,
       );
     }
@@ -1459,7 +1463,7 @@ export function buildGameStateBlock(state: DmGameState): string {
       text: [campaign.scene ?? "", state.npcMomentText ?? ""].join("\n"),
     });
     const left = ranked.length - NPC_PROMPT_MAX;
-    sections.push(
+    pushOften(
       `Tracked NPCs (attitude is server-authoritative; it drives social_check DCs and persists across sessions, so narrate each NPC true to how they currently feel):\n${ranked
         .slice(0, NPC_PROMPT_MAX)
         .map(
