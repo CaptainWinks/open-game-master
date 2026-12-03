@@ -1,7 +1,7 @@
 import { dragonAncestorType } from "@/lib/srd/dragon-ancestor";
 import { subclassChoicePickDescription } from "@/lib/srd/subclass-choice-picks";
 import { advanceRulesLine, openToAdvanceNames } from "@/lib/dm/advance-logic";
-import { defenseWords } from "@/lib/dm/pet-build";
+import { defenseWords, owedBondLines } from "@/lib/dm/pet-build";
 import { STORYTELLER_SECRET } from "@/lib/dm/viewer";
 import { attractionWords, openToMore } from "@/lib/attraction";
 import { READIED, READIED_WORDS, RELEASE_TOOLS, readiedHeld } from "@/lib/dm/readied-kinds";
@@ -99,6 +99,8 @@ import { withoutServerLines } from "@/lib/dm/tool-text";
 import { withoutWrittenCalls } from "@/lib/dm/written-calls";
 import { describeEquipmentItem } from "@/lib/dm/equipment-line";
 import { summonStateLine } from "@/lib/dm/summon-rules";
+import { owedSummonLines } from "@/lib/dm/standing-summons";
+import { owedFeatureLines } from "@/lib/dm/owed-feature-lines";
 import { dmSystemText, encounterRulesText, tracksAmmunition, type RuleContext } from "@/lib/dm/prompt-rules";
 import { healthState } from "@/lib/bestiary/health";
 import { fightRosterLine } from "@/lib/dm/foe-carry-logic";
@@ -834,12 +836,18 @@ export function describeSheet(
       `  Pet: ${pet.name} (${pet.form}, ${pet.creatureType ? `a ${pet.creatureType} ` : ""}${pet.kind.replaceAll("_", " ")}): ${pet.hp}/${pet.maxHp} HP, AC ${pet.ac}, speed ${pet.speed} ft.${attacks}${defenses ? ` Defenses: ${defenses}.` : ""}${held.length ? ` Conditions: ${held.join(", ")}.` : ""}${pet.notes ? ` ${pet.notes}` : ""}`,
     );
   }
+  lines.push(...owedBondLines(sheet));
   // A creature a spell made: its stat block's attacks and how it ends
   // (src/lib/dm/summon-rules.ts).
   const summoned = summonStateLine(sheet);
   if (summoned) {
     lines.push(summoned);
   }
+  // A standing companion the sheet's features make and nobody made yet
+  // (src/lib/dm/standing-summons.ts), and what else a feature leaves undone:
+  // nothing infused, no suit transformed, a player's picks owed
+  // (src/lib/dm/owed-feature-lines.ts).
+  lines.push(...owedSummonLines(sheet), ...owedFeatureLines(sheet, extras, options.compact));
   if (sheet.wildShape) {
     const shape = sheet.wildShape;
     const label = shape.kind === "polymorph" ? "POLYMORPHED into" : "WILD SHAPED as";

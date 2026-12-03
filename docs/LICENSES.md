@@ -3,13 +3,8 @@
 ## Application
 
 Open Game Master is its own application, MIT licensed; see
-[LICENSE](../LICENSE). Its first code, in June 2026, came from
-[Open Dungeon](https://github.com/newideas99/open-dungeon) by Jacob Ferrari,
-which is also MIT licensed, and a small part of that code is still here (parts
-of the story prompt, the image worker and the ComfyUI client). The MIT license
-asks that its copyright notice stay with that code, so Jacob Ferrari's line in
-[LICENSE](../LICENSE) covers the code that came from Open Dungeon, and only
-that code.
+[LICENSE](../LICENSE). The parts of it that came from other projects are
+listed below, each under its own terms.
 
 ## Game rules data (SRD 5.1)
 
@@ -185,17 +180,28 @@ still find it. Spell aliases live in `src/lib/srd/manifest/spells.json` as
 
 ## WorldForge (MIT, like the rest of the application)
 
-The workshop's WorldForge tool is ported from WorldForge, Smoebo's
-world-building app, and WorldForge now continues inside Open Game Master.
-Smoebo gave the code to this project on 2026-10-08, and on 2026-11-29
-licensed everything of it that is in this repository under the MIT license,
-the same terms as the rest of the application ([LICENSE](../LICENSE)). A
-fork, a package or a copy of Open Game Master therefore carries the
+The workshop's WorldForge tool is ported from WorldForge, the world-building
+app by Albert Ng (Smoebo on GitHub), and WorldForge now continues inside Open
+Game Master. Albert Ng gave the code to this project on 2026-10-08, and on
+2026-11-29 licensed everything of it that is in this repository under the MIT
+license, the same terms as the rest of the application
+([LICENSE](../LICENSE)). The approval is on record at
+[pull request #1153](https://github.com/Lebbitheplow/open-game-master/pull/1153#issuecomment-7281387767).
+A fork, a package or a copy of Open Game Master therefore carries the
 WorldForge code on those terms too, with no separate permission to ask for.
 
-That code is copyright (c) 2026 Smoebo, who is credited as a co-author of
-the commits that brought it in. The grant covers what is listed here;
-WorldForge's own repository is Smoebo's to license as they choose.
+The notice for that code is:
+
+> Copyright (c) 2026 Albert Ng
+
+The commits that brought the code in credit Albert Ng, as Smoebo, as a
+co-author. The grant covers what is listed here; WorldForge's own repository
+stays Albert Ng's, licensed apart from this one.
+
+The permission text is the root `LICENSE`, which every build carries. This
+folder is in no build, so the in-app `/licenses` page shows the copyright
+line too (`src/app/licenses/page.tsx`, held there by
+`scripts/test-build-trace.mjs`).
 
 - `src/lib/worldforge/model.ts`: the world document (types and fields,
   entries, links, folders, calendars, events, secrets, stubs, maps, pins and
