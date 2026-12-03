@@ -142,6 +142,9 @@ await test("the fight's rules and the standing state come before the history, th
   assert.ok(!held.content.includes(THIS_MOMENT_HEADING), "but not the moment");
   assert.ok(!held.content.includes("Party:\n"), "nor the party's sheets");
   assert.ok(!held.content.includes("Date and time:"), "nor the clock");
+  for (const moving of ["Current scene:", "Current location:", "Tracked NPCs", "Established facts", "Quests:"]) {
+    assert.ok(!held.content.includes(moving), `nor ${moving} (it changes in exploration, V21 R2)`);
+  }
   const moment = momentOf(first);
   assert.ok(moment, "the moment rides after the history");
   assert.ok(first.messages.indexOf(moment) > 1, "after the history, not in the standing state's place");
