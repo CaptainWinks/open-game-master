@@ -1,0 +1,146 @@
+# Winks fork: take each new upstream release into the `winks` branch without
+# anyone asking (ROADMAP V21, 2026-12-03). Once a day it looks for the latest
+# stable release of Lebbitheplow/open-game-master (pre-releases are skipped).
+# A new one is merged into a `sync/<tag>` branch, linted, built and tested;
+# when all of that passes the branch is fast-forwarded onto `winks` and the
+# `winks` image is built. A merge conflict or a failing check opens an issue
+# here instead (GitHub emails it), and `winks` is left as it was.
+# The NAS installs a new `winks` image by itself at night when nobody is
+# playing (ogm-updater, winks-dm docs/DEPLOY.md).
+name: Winks upstream sync
+
+on:
+  schedule:
+    - cron: "0 10 * * *" # 02:00 PT
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: winks-upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Lebbitheplow/open-game-master
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      fresh: ${{ steps.merge.outputs.fresh }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: winks
+          fetch-depth: 0
+      - name: Find the latest stable upstream release
+        id: find
+        run: |
+          tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Latest stable upstream release: $tag"
+      - name: Merge it into sync/<tag>
+        id: merge
+        env:
+          TAG: ${{ steps.find.outputs.tag }}
+        run: |
+          git config user.name "winks-upstream-sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --quiet upstream "refs/tags/$TAG:refs/tags/$TAG"
+          if git merge-base --is-ancestor "$TAG" HEAD; then
+            echo "winks already has $TAG"
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git switch -c "sync/$TAG"
+          if ! git merge --no-edit "$TAG"; then
+            files=$(git diff --name-only --diff-filter=U | head -40)
+            git merge --abort
+            title="Upstream $TAG needs a hand merge into winks"
+            if [ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')" ]; then
+              gh issue create --title "$title" --body "$(printf 'The daily sync could not merge upstream %s into winks. Conflicting files:\n\n```\n%s\n```\n\nwinks is unchanged and the live table keeps its current image. Ask the D&D Bot chat to merge it by hand (winks-dm docs/DEPLOY.md, fork section).' "$TAG" "$files")"
+            fi
+            exit 1
+          fi
+          git push --force origin "sync/$TAG"
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: merge
+    if: needs.merge.outputs.fresh == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: sync/${{ needs.merge.outputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  tests:
+    needs: merge
+    if: needs.merge.outputs.fresh == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: sync/${{ needs.merge.outputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm test -- --shard=${{ matrix.shard }}/3
+
+  land:
+    needs: [merge, build, tests]
+    if: needs.merge.outputs.fresh == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: winks
+          fetch-depth: 0
+      - name: Fast-forward winks and build the image
+        env:
+          TAG: ${{ needs.merge.outputs.tag }}
+        run: |
+          git fetch --quiet origin "sync/$TAG"
+          git merge --ff-only "origin/sync/$TAG"
+          git push origin HEAD:winks
+          git push origin --delete "sync/$TAG"
+          gh workflow run docker-publish.yml --ref winks -f tag=winks
+          echo "winks now has upstream $TAG; the winks image is building."
+
+  report:
+    needs: [merge, build, tests, land]
+    if: failure() && needs.merge.outputs.fresh == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open an issue
+        env:
+          TAG: ${{ needs.merge.outputs.tag }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Upstream $TAG merged but a check failed"
+          if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[0].number')" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$(printf 'The daily sync merged upstream %s cleanly into branch sync/%s, but lint, build or tests failed: %s\n\nwinks is unchanged and the live table keeps its current image. Ask the D&D Bot chat to look.' "$TAG" "$TAG" "$RUN")"
+          fi
