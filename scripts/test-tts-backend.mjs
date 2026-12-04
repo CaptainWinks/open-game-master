@@ -33,6 +33,7 @@ const {
   describeSpeechFailure,
   upstreamDetail,
   speechTimeoutMs,
+  speechTimeoutScale,
   SPEECH_TIMEOUT_FLOOR_MS,
   SPEECH_TIMEOUT_CEILING_MS,
   synthesizeSpeech,
@@ -190,6 +191,11 @@ await test("a speech request's patience grows with the passage, between a floor 
   assert.ok(speechTimeoutMs(950) > 45_000 && speechTimeoutMs(950) < 60_000);
   assert.ok(speechTimeoutMs(400) < speechTimeoutMs(800));
   assert.equal(speechTimeoutMs(100_000), 60_000);
+  assert.equal(speechTimeoutMs(100_000, 2.5), 150_000, "a slow self-hosted voice can be given longer");
+  assert.equal(speechTimeoutScale(undefined), 1);
+  assert.equal(speechTimeoutScale("2.5"), 2.5);
+  assert.equal(speechTimeoutScale("0"), 1);
+  assert.equal(speechTimeoutScale("9"), 1);
 });
 
 await test("a passage is skipped only when it is stale, overtaken, and nobody asked for it by name", () => {

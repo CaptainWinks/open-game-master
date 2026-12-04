@@ -6,7 +6,7 @@ import { register } from "node:module";
 
 register("./lib/register-alias.mjs", import.meta.url);
 
-const { baseCreatureName, chunkSentences, clampSpeed, planSpeech, speechRequests, FIRST_CHUNK_CHARS, CHUNK_CHARS } = await import("../src/lib/tts-segments.ts");
+const { baseCreatureName, chunkSentences, clampSpeed, planSpeech, speechRequests, FIRST_CHUNK_CHARS, CHUNK_CHARS, CHUNK_RAMP, chunkCap } = await import("../src/lib/tts-segments.ts");
 const { attributeSpeech, linesOf } = await import("../src/lib/dm/speech.ts");
 
 // A passage voiced with the lines the server stores for it: here, a
@@ -87,6 +87,9 @@ test("the first request is short, the rest are whole sentences under the cap", (
   assert.ok(requests.every((request) => /[.]$/.test(request.text)), "no sentence is cut in half");
   assert.equal(requests.map((request) => request.text).join(" "), long, "and nothing is lost");
   assert.deepEqual(chunkSentences("Short.", 320), ["Short."]);
+  requests.forEach((request, index) => assert.ok(request.text.length <= chunkCap(index), "each request stays under its step"));
+  assert.ok(requests[1].text.length <= CHUNK_RAMP[1] && requests[1].text.length > FIRST_CHUNK_CHARS, "the second grows, but not straight to the cap");
+  assert.equal(chunkCap(99), CHUNK_CHARS);
   const crumbs = speechRequests([
     { text: "...", voice: "af_heart", speed: 1, speaker: null },
     { text: "Sit.", voice: "bf_emma", speed: 1, speaker: "Marla" },
