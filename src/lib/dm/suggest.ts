@@ -72,7 +72,7 @@ export async function suggestMoves(campaignId: string, userId: string): Promise<
       role: "user",
       content: [
         "READ-ONLY DATA START",
-        `[sheet] The character whose turn it is:\n${describeSheet(acting, "the player", false, {
+        `[sheet] The character whose turn it is:\n${describeSheet(acting, "the player", {
           encumbrance: campaign.gameSettings.variantRules.encumbrance,
         })}`,
         `[fight]\n${fight}`,
@@ -121,7 +121,7 @@ async function suggestOutsideFight(campaign: CampaignRecord, userId: string): Pr
       role: "user",
       content: [
         "READ-ONLY DATA START",
-        `[sheet] The player's character:\n${describeSheet(acting, "the player", false, {
+        `[sheet] The player's character:\n${describeSheet(acting, "the player", {
           encumbrance: campaign.gameSettings.variantRules.encumbrance,
         })}`,
         `[scene]\n${scene}`,
