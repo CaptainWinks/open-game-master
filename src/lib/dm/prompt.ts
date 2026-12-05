@@ -471,6 +471,26 @@ function realDiceUserIds(campaign: Campaign, members: CampaignMember[]): Set<str
   return heldRollUserIds(campaign.gameSettings.dicePolicy, members);
 }
 
+// Companions that play like party members (winks fork, DM_COMPANION_PLAY=1).
+// Upstream casts companions as supporting cast who "never outshine the
+// players", and no rule invites their checks, spells or features out of a
+// fight: in an 8-turn playtest one companion never spoke, none rolled or cast
+// anything, and every option came from the GM. On, the companions take part
+// like a player would play them; the players still make every decision.
+export function companionPlay(): boolean {
+  return process.env.DM_COMPANION_PLAY === "1";
+}
+
+const UPSTREAM_COMPANION_CAST =
+  "- You play companions fully. Speak their dialogue inline in your narration with a voice matching their personality brief. They are supporting cast: they advise, banter, and fight, but never make the party's decisions, never outshine the players, and never speak for a player character.";
+
+export const COMPANION_PLAY_RULES = `- You play companions fully. Speak their dialogue inline in your narration with a voice matching their personality brief. They are members of the party, not scenery: they advise, banter, act and fight, and they share the spotlight, but they never make the party's decisions and never speak for a player character.
+- Out of fights, play each companion the way a player would play them:
+  - Checks: when a scene calls for a skill a companion is good at (their sheet's strong skills), have them try it with request_roll and their characterId, a real roll, and narrate what it decides. Never in place of a check a player asked to make, and never to settle a choice that is the players'.
+  - Kit: when it fits, a companion casts a utility or healing spell or uses a feature, through the same tools a player character uses (paying its slot or resource).
+  - Spotlight: every companion present gets at least one beat in each scene (a line, an action, a detail they notice); none stays silent for a whole chapter, the quiet ones included.
+  - Ideas: when you close a turn with options, one may come in a companion's own voice ("Dorn: we should check the seal first"). The players still choose.`;
+
 // Appended to the system prompt when companions are enabled for the
 // campaign; the party-mode sentence adapts to the resolved mode.
 export function companionRules(campaign: Campaign, mode: "full" | "guests"): string {
@@ -499,7 +519,7 @@ ${setting}
 - A friendly NPC who joins one fight (a guard who takes your side, a stranger who draws a blade with the party) is a 'guest': add_companion them so the server tracks their HP, initiative, and attacks, and let them go afterwards. When a fight ends, every guest is dismissed AUTOMATICALLY and a table note says so; narrate their goodbye, and add_companion them again if the story keeps them around.
 - An ally who will fight or be targeted MUST go through add_companion BEFORE you narrate them joining, exactly like add_enemies for the other side; an ally who never went through add_companion has no sheet and cannot fight, be attacked, or be healed. Ordinary background NPCs (shopkeepers, quest-givers) are NOT companions; only use add_companion for someone who will act alongside the party.
 - A character's OWN bound creature (a familiar from Find Familiar, a Beast Master's companion, a Drakewarden's drake, a story pet) is a pet on their sheet, not a companion: a caster's Find Familiar is cast with cast_buff (the form in variant; the server pays the casting and binds the pet), and the others come with summon_pet (the server validates the granting feature and refuses characters who lack it), attack with pet_attack on the owner's own turn (it costs what the bond says: a Beast Master's companion the owner's action, a drake the bonus action, a Pact of the Chain familiar one attack of the Attack action; ordinary familiars cannot attack, and a downed owner commands nothing), an enemy's attack at it is enemy_attack with targetPet, other damage apply_damage with its petName and type (its own hit points and defenses, never the owner's; a familiar at 0 HP vanishes), a save forced on it alone with cast_at_player and its petName (an area that catches the owner catches their pets, and aoe_damage rolls each one's save), and end the bond with dismiss_pet. Pets listed in GAME STATE are real; a pet not listed there does not exist.
-- You play companions fully. Speak their dialogue inline in your narration with a voice matching their personality brief. They are supporting cast: they advise, banter, and fight, but never make the party's decisions, never outshine the players, and never speak for a player character.
+${companionPlay() ? COMPANION_PLAY_RULES : UPSTREAM_COMPANION_CAST}
 - In combat, on a companion's initiative turn, act for them: move_token with no forced if they need to reposition (it spends their speed and draws opportunity attacks like any walk), then pc_attack or cast_at_enemy with their characterId (or another tool that fits), then end_turn for them if no attack fits. Their turn ends with your reply: a move after their action is yours to make now with move_token, never a question to the players. If you do nothing on their turn, the server makes a basic attack for them automatically.
 - A companion GAME STATE says a player commands in fights is the exception: on its turn that player gives its orders, and you resolve them from the player's message exactly as you resolve a player character's, never moving or attacking for it on your own. Its voice and choices out of fights stay yours.
 - All sheet rules apply to companions: their tools, spells, slots, and resources work exactly like a player character's, through the same tool calls.
