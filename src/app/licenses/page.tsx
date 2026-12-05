@@ -1,5 +1,4 @@
 import Link from "next/link";
-import { PIXEL_ICONS } from "@/lib/ui";
 import { PageSection, PageShell } from "@/components/PageShell";
 import { listDocuments } from "@/lib/content";
 import { contentPackInstalled, contentPackStale } from "@/lib/content/db";
@@ -14,6 +13,11 @@ export const metadata = {
   title: "Licenses | Open Game Master",
 };
 
+// The copyright line for the WorldForge code (docs/LICENSES.md lists it). Its
+// terms are the root LICENSE's own, which every build carries; the line is
+// here because that file names this application alone.
+const WORLDFORGE_COPYRIGHT = "Copyright (c) 2026 Albert Ng";
+
 // Attribution for the imported Open5e dataset (a mix of CC-BY and OGL
 // documents) plus the bundled SRD data. Required by the content licenses.
 export default function LicensesPage() {
@@ -26,7 +30,6 @@ export default function LicensesPage() {
 
   return (
     <PageShell
-      icon={PIXEL_ICONS.support}
       glyph="ui-licenses"
       title="Licenses and attribution"
       blurb="Where the bundled rules, imported content and sounds come from."
@@ -61,6 +64,18 @@ export default function LicensesPage() {
             https://dnd.wizards.com/fr/resources/systems-reference-document. Le SRD 5.1 est distribué en vertu
             de la licence Creative Commons Attribution 4.0 International disponible à l&rsquo;adresse
             https://creativecommons.org/licenses/by/4.0/legalcode.fr.
+          </span>
+        </p>
+        <p>
+          A reader whose interface is in Spanish reads it in Wizards of the Coast&rsquo;s official Spanish
+          translation, the <span lang="es">Documento de referencia del sistema 5.1</span>, under the same
+          license.{" "}
+          <span lang="es">
+            Esta obra incluye materiales extraídos del Documento de referencia del sistema 5.1 (“SRD 5.1”)
+            de Wizards of the Coast LLC, que está disponible en
+            https://dnd.wizards.com/es/resources/systems-reference-document. El SRD 5.1 tiene la licencia
+            Creative Commons Atribución/Reconocimiento 4.0 Licencia Pública Internacional, que está
+            disponible en https://creativecommons.org/licenses/by/4.0/legalcode.es.
           </span>
         </p>
         <p>
@@ -215,6 +230,16 @@ export default function LicensesPage() {
           </ul>
         </PageSection>
       ) : null}
+
+      <PageSection heading="WorldForge">
+        <p className="text-sm leading-6 text-stone-400">
+          The workshop&apos;s WorldForge tool is ported from WorldForge, the world-building app by Albert Ng
+          (Smoebo). That code is under the MIT license, the same terms as the rest of Open Game Master:
+        </p>
+        <div className="mt-4 rounded-lg border border-stone-800 bg-stone-900/60 p-4 text-xs leading-5 text-stone-400">
+          <p>{WORLDFORGE_COPYRIGHT}</p>
+        </div>
+      </PageSection>
 
       <p className="px-1 text-xs text-stone-500">
         Open Game Master itself is MIT licensed. Homebrew content belongs to the user who

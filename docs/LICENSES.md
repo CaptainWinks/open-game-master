@@ -2,10 +2,9 @@
 
 ## Application
 
-Open Game Master is a fork of
-[Open Dungeon](https://github.com/newideas99/open-dungeon) by Jacob Ferrari,
-released under the MIT license. This fork keeps the MIT license; see
-[LICENSE](../LICENSE).
+Open Game Master is its own application, MIT licensed; see
+[LICENSE](../LICENSE). The parts of it that came from other projects are
+listed below, each under its own terms.
 
 ## Game rules data (SRD 5.1)
 
@@ -66,6 +65,28 @@ carries the French attribution statement Wizards asks for:
 
 The French rulebook shows the attribution on its contents page and ends with
 the print's own legal notice (« Informations juridiques ») as its last page.
+
+`src/lib/rulebook/srd-5.1-es.json` is the same book again in Wizards of the
+Coast's official Spanish translation, the Documento de referencia del sistema
+5.1 (`SRD_CC_v5.1_ES.pdf`, https://dnd.wizards.com/es/resources/systems-reference-document),
+which a reader whose interface is in Spanish reads instead. It is built by
+`scripts/import-srd-rulebook-es.mjs`, which reads the PDF itself, binds the
+print's pages under the English book's page ids and quotes its text as
+printed. It is licensed under CC-BY-4.0
+(https://creativecommons.org/licenses/by/4.0/legalcode.es) and carries the
+Spanish attribution statement Wizards asks for:
+
+> Esta obra incluye materiales extraídos del Documento de referencia del
+> sistema 5.1 (“SRD 5.1”) de Wizards of the Coast LLC, que está disponible en
+> https://dnd.wizards.com/es/resources/systems-reference-document. El SRD 5.1
+> tiene la licencia Creative Commons Atribución/Reconocimiento 4.0 Licencia
+> Pública Internacional, que está disponible en
+> https://creativecommons.org/licenses/by/4.0/legalcode.es.
+
+The Spanish rulebook shows the attribution on its contents page and ends with
+the print's own legal notice («Información legal») as its last page. The
+interface's own Spanish (`src/lib/i18n/es.json`) is a machine translation of
+this project's English strings, under the project's own license.
 
 ### The SRD 5.1 goods in the content pack
 
@@ -157,13 +178,30 @@ still find it. Spell aliases live in `src/lib/srd/manifest/spells.json` as
 `{ n: "<canonical>", a: ["<printed name>"] }` and are applied to the pack by
 `scripts/import-open5e.mjs`; `searchSpells` matches on them.
 
-## WorldForge (code used with permission)
+## WorldForge (MIT, like the rest of the application)
 
-The workshop's WorldForge tool is ported from WorldForge, Smoebo's
-world-building app. Its code is here with Smoebo's permission, given to this
-project's maintainer on 2026-10-08, and WorldForge now continues inside Open
-Game Master. Smoebo is credited as a co-author of the commits that brought
-it in.
+The workshop's WorldForge tool is ported from WorldForge, the world-building
+app by Albert Ng (Smoebo on GitHub), and WorldForge now continues inside Open
+Game Master. Albert Ng gave the code to this project on 2026-10-08, and on
+2026-11-29 licensed everything of it that is in this repository under the MIT
+license, the same terms as the rest of the application
+([LICENSE](../LICENSE)). The approval is on record at
+[pull request #1153](https://github.com/Lebbitheplow/open-game-master/pull/1153#issuecomment-7281387767).
+A fork, a package or a copy of Open Game Master therefore carries the
+WorldForge code on those terms too, with no separate permission to ask for.
+
+The notice for that code is:
+
+> Copyright (c) 2026 Albert Ng
+
+The commits that brought the code in credit Albert Ng, as Smoebo, as a
+co-author. The grant covers what is listed here; WorldForge's own repository
+stays Albert Ng's, licensed apart from this one.
+
+The permission text is the root `LICENSE`, which every build carries. This
+folder is in no build, so the in-app `/licenses` page shows the copyright
+line too (`src/app/licenses/page.tsx`, held there by
+`scripts/test-build-trace.mjs`).
 
 - `src/lib/worldforge/model.ts`: the world document (types and fields,
   entries, links, folders, calendars, events, secrets, stubs, maps, pins and

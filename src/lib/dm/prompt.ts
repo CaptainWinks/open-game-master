@@ -1,7 +1,7 @@
 import { dragonAncestorType } from "@/lib/srd/dragon-ancestor";
 import { subclassChoicePickDescription } from "@/lib/srd/subclass-choice-picks";
 import { advanceRulesLine, openToAdvanceNames } from "@/lib/dm/advance-logic";
-import { defenseWords } from "@/lib/dm/pet-build";
+import { defenseWords, owedBondLines } from "@/lib/dm/pet-build";
 import { STORYTELLER_SECRET } from "@/lib/dm/viewer";
 import { attractionWords, openToMore } from "@/lib/attraction";
 import { READIED, READIED_WORDS, RELEASE_TOOLS, readiedHeld } from "@/lib/dm/readied-kinds";
@@ -99,6 +99,8 @@ import { withoutServerLines } from "@/lib/dm/tool-text";
 import { withoutWrittenCalls } from "@/lib/dm/written-calls";
 import { describeEquipmentItem } from "@/lib/dm/equipment-line";
 import { summonStateLine } from "@/lib/dm/summon-rules";
+import { owedSummonLines } from "@/lib/dm/standing-summons";
+import { owedFeatureLines } from "@/lib/dm/owed-feature-lines";
 import { dmSystemText, encounterRulesText, tracksAmmunition, type RuleContext } from "@/lib/dm/prompt-rules";
 import { healthState } from "@/lib/bestiary/health";
 import { fightRosterLine } from "@/lib/dm/foe-carry-logic";
@@ -176,6 +178,9 @@ export function buildDmSystem(
     parts.push(language);
   }
   parts.push(...settingsRules);
+  if (callsBeforeNarration()) {
+    parts.push(CALLS_BEFORE_NARRATION_RULE);
+  }
   // Closes what changes only with the campaign's settings; the cover block's
   // countdown below changes every turn (src/lib/prompt-boundary.ts).
   parts.push(THIS_TURN_HEADING);
@@ -249,6 +254,9 @@ export type DmEncounterState = {
     moving?: string;
     // Who it rides or carries (issue 1055).
     pair?: string;
+    // On an enemy the genre draws in disguise, until it is revealed: how to
+    // say the mask is off (src/lib/dm/reveal-tools.ts disguiseNote).
+    disguise?: string;
   }>;
   // Combatants fighting on the side their kind does not (issue 503): a
   // character turned against the party, a creature the party dominates.
@@ -291,6 +299,15 @@ export type DmGameState = {
   // tokens and 140 seconds on a BC-250, where now the tools and rules are
   // reused. An agent program's rendering splits the prompt itself.
   stateAfterRules?: boolean;
+  // With momentAfterHistory and stateAfterRules both on: the standing state
+  // (everything from THIS_TURN_HEADING to the moment) rides after the
+  // transcript too, in the moment's message, so nothing between the rules
+  // and the history changes from turn to turn. A prompt cache that keeps
+  // the history then reuses it when the scene, the quests or an NPC's
+  // standing move, not only when the standing state stays word for word
+  // the same (winks fork: on Claude the history was written to the cache
+  // again on 10 of 11 turns). DM_STATE_AFTER_HISTORY=1 turns it on.
+  standingAfterHistory?: boolean;
   currentLocation?: {
     name: string;
     layoutDescription: string;
@@ -454,6 +471,26 @@ function realDiceUserIds(campaign: Campaign, members: CampaignMember[]): Set<str
   return heldRollUserIds(campaign.gameSettings.dicePolicy, members);
 }
 
+// Companions that play like party members (winks fork, DM_COMPANION_PLAY=1).
+// Upstream casts companions as supporting cast who "never outshine the
+// players", and no rule invites their checks, spells or features out of a
+// fight: in an 8-turn playtest one companion never spoke, none rolled or cast
+// anything, and every option came from the GM. On, the companions take part
+// like a player would play them; the players still make every decision.
+export function companionPlay(): boolean {
+  return process.env.DM_COMPANION_PLAY === "1";
+}
+
+const UPSTREAM_COMPANION_CAST =
+  "- You play companions fully. Speak their dialogue inline in your narration with a voice matching their personality brief. They are supporting cast: they advise, banter, and fight, but never make the party's decisions, never outshine the players, and never speak for a player character.";
+
+export const COMPANION_PLAY_RULES = `- You play companions fully. Speak their dialogue inline in your narration with a voice matching their personality brief. They are members of the party, not scenery: they advise, banter, act and fight, and they share the spotlight, but they never make the party's decisions and never speak for a player character.
+- Out of fights, play each companion the way a player would play them:
+  - Checks: when a scene calls for a skill a companion is good at (their sheet's strong skills), have them try it with request_roll and their characterId, a real roll, and narrate what it decides. Never in place of a check a player asked to make, and never to settle a choice that is the players'.
+  - Kit: when it fits, a companion casts a utility or healing spell or uses a feature, through the same tools a player character uses (paying its slot or resource).
+  - Spotlight: every companion present gets at least one beat in each scene (a line, an action, a detail they notice); none stays silent for a whole chapter, the quiet ones included.
+  - Ideas: when you close a turn with options, one may come in a companion's own voice ("Dorn: we should check the seal first"). The players still choose.`;
+
 // Appended to the system prompt when companions are enabled for the
 // campaign; the party-mode sentence adapts to the resolved mode.
 export function companionRules(campaign: Campaign, mode: "full" | "guests"): string {
@@ -482,7 +519,7 @@ ${setting}
 - A friendly NPC who joins one fight (a guard who takes your side, a stranger who draws a blade with the party) is a 'guest': add_companion them so the server tracks their HP, initiative, and attacks, and let them go afterwards. When a fight ends, every guest is dismissed AUTOMATICALLY and a table note says so; narrate their goodbye, and add_companion them again if the story keeps them around.
 - An ally who will fight or be targeted MUST go through add_companion BEFORE you narrate them joining, exactly like add_enemies for the other side; an ally who never went through add_companion has no sheet and cannot fight, be attacked, or be healed. Ordinary background NPCs (shopkeepers, quest-givers) are NOT companions; only use add_companion for someone who will act alongside the party.
 - A character's OWN bound creature (a familiar from Find Familiar, a Beast Master's companion, a Drakewarden's drake, a story pet) is a pet on their sheet, not a companion: a caster's Find Familiar is cast with cast_buff (the form in variant; the server pays the casting and binds the pet), and the others come with summon_pet (the server validates the granting feature and refuses characters who lack it), attack with pet_attack on the owner's own turn (it costs what the bond says: a Beast Master's companion the owner's action, a drake the bonus action, a Pact of the Chain familiar one attack of the Attack action; ordinary familiars cannot attack, and a downed owner commands nothing), an enemy's attack at it is enemy_attack with targetPet, other damage apply_damage with its petName and type (its own hit points and defenses, never the owner's; a familiar at 0 HP vanishes), a save forced on it alone with cast_at_player and its petName (an area that catches the owner catches their pets, and aoe_damage rolls each one's save), and end the bond with dismiss_pet. Pets listed in GAME STATE are real; a pet not listed there does not exist.
-- You play companions fully. Speak their dialogue inline in your narration with a voice matching their personality brief. They are supporting cast: they advise, banter, and fight, but never make the party's decisions, never outshine the players, and never speak for a player character.
+${companionPlay() ? COMPANION_PLAY_RULES : UPSTREAM_COMPANION_CAST}
 - In combat, on a companion's initiative turn, act for them: move_token with no forced if they need to reposition (it spends their speed and draws opportunity attacks like any walk), then pc_attack or cast_at_enemy with their characterId (or another tool that fits), then end_turn for them if no attack fits. Their turn ends with your reply: a move after their action is yours to make now with move_token, never a question to the players. If you do nothing on their turn, the server makes a basic attack for them automatically.
 - A companion GAME STATE says a player commands in fights is the exception: on its turn that player gives its orders, and you resolve them from the player's message exactly as you resolve a player character's, never moving or attacking for it on your own. Its voice and choices out of fights stay yours.
 - All sheet rules apply to companions: their tools, spells, slots, and resources work exactly like a player character's, through the same tool calls.
@@ -544,6 +581,12 @@ export const PLAYER_WHISPER_RULES = `Private player messages: one or more player
 
 // Appended to the system prompt only when at least one present character's
 // player rolls real dice, so digital-only tables see no prompt change.
+// Said once under the enemies when any of them carries reveal-tools.ts
+// DISGUISE_MARK. The last sentence is for the reskinned genres, which draw
+// most of their bestiary that way: a Gutter Punk is the setting's punk, not a
+// goblin in disguise, and revealing him would only draw the fantasy goblin.
+export const DISGUISE_RULE = `An enemy marked "token hides its stat block's creature" keeps the setting's face until the table has seen what it really is (the doctor turns into the wolf): then set_condition with its enemyId and condition "revealed" draws the creature, and clear_condition puts the face back. A creature the setting only calls by another name is no disguise: leave it.`;
+
 export const REAL_DICE_RULE = `Physical dice at this table: some players roll their own real dice (marked "rolls PHYSICAL dice" in the Party list). When you call request_roll for one of their characters, the game shows that player a roll card and pauses until they enter the number they rolled. The card does the asking: send the call with no narration beside it, and narrate once the result is back. Only marked players enter numbers; everyone else's dice roll automatically, so never ask anyone for a number. A pc_attack for a marked player pauses twice: first they enter their d20 attack roll, and on a hit the game pauses again for their damage dice; the server adjudicates and applies both.`;
 
 // Exported so Ask can answer sheet questions from exactly the same rendering
@@ -813,12 +856,18 @@ export function describeSheet(
       `  Pet: ${pet.name} (${pet.form}, ${pet.creatureType ? `a ${pet.creatureType} ` : ""}${pet.kind.replaceAll("_", " ")}): ${pet.hp}/${pet.maxHp} HP, AC ${pet.ac}, speed ${pet.speed} ft.${attacks}${defenses ? ` Defenses: ${defenses}.` : ""}${held.length ? ` Conditions: ${held.join(", ")}.` : ""}${pet.notes ? ` ${pet.notes}` : ""}`,
     );
   }
+  lines.push(...owedBondLines(sheet));
   // A creature a spell made: its stat block's attacks and how it ends
   // (src/lib/dm/summon-rules.ts).
   const summoned = summonStateLine(sheet);
   if (summoned) {
     lines.push(summoned);
   }
+  // A standing companion the sheet's features make and nobody made yet
+  // (src/lib/dm/standing-summons.ts), and what else a feature leaves undone:
+  // nothing infused, no suit transformed, a player's picks owed
+  // (src/lib/dm/owed-feature-lines.ts).
+  lines.push(...owedSummonLines(sheet), ...owedFeatureLines(sheet, extras, options.compact));
   if (sheet.wildShape) {
     const shape = sheet.wildShape;
     const label = shape.kind === "polymorph" ? "POLYMORPHED into" : "WILD SHAPED as";
@@ -1033,6 +1082,18 @@ export function buildGameStateBlock(state: DmGameState): string {
     `Campaign: ${campaign.title} | Difficulty: ${campaign.difficulty}${campaign.theme ? ` | Setting: ${campaign.theme}` : ""}`,
   ];
   const moment: string[] = [];
+  // The standing sections that still changed on many turns of a recorded
+  // Claude session (winks fork, DM_STEADY_STATE=1): the party's sheets on
+  // 19 of 28, the sound, the clock and the enemy picks on a few. With the
+  // flag they open the moment instead, so the standing state ahead of the
+  // history stays word for word the same and a prompt cache keeps the
+  // history behind it (steadyStateFirst). Out of a fight a real session
+  // (2026-12-02, ROADMAP V21 R2) still changed the standing state on 18 of
+  // 23 turns: the arc's waypoints and planned events, the world's arcs, the
+  // scene and location, quests, facts and tracked NPCs. Those open the moment
+  // too.
+  const often: string[] = [];
+  const pushOften = (text: string) => (steadyStateFirst() ? often : sections).push(text);
   if (campaign.description) {
     sections.push(`Premise: ${campaign.description}`);
   }
@@ -1052,7 +1113,7 @@ export function buildGameStateBlock(state: DmGameState): string {
       ? "It is dark; light sources, darkvision and stealth apply."
       : "It is daylight."
   }${clock.weather ? ` ${describeWeather(clock.weather)} The server enforces it: Perception, sight, ranged attacks and travel already account for the sky; narrate it, never restate the numbers.` : ""}`;
-  sections.push(state.skyLine);
+  pushOften(state.skyLine);
   // The selected world's own nouns, and the alias table that lets the DM
   // narrate "Curaga" while still calling use_spell_slot with "Cure Wounds".
   const worldPrimer = renderWorldPrimer(packFor(campaign.gameSettings));
@@ -1077,11 +1138,11 @@ export function buildGameStateBlock(state: DmGameState): string {
       recent: state.recentPlayerLine ?? "",
     });
     state.arcTrace = arc.trace;
-    sections.push(arc.text);
+    pushOften(arc.text);
     if (campaign.gameSettings.worldSimulation) {
       const worldArcs = renderWorldArcsForPrompt(campaign.storyArc.worldArcs);
       if (worldArcs) {
-        sections.push(worldArcs);
+        pushOften(worldArcs);
       }
     }
   } else if (campaign.dmOutline) {
@@ -1117,7 +1178,7 @@ export function buildGameStateBlock(state: DmGameState): string {
   // library is off, which keeps an ordinary table's prompt unchanged.
   if (campaign.gameSettings.ambienceEnabled) {
     const ambience = getAmbience(campaign.id);
-    sections.push(
+    pushOften(
       `Sound now playing: ${describeAmbience(ambience)}${
         ambience.held.length ? " The table is holding this; leave it unless they ask." : ""
       }`,
@@ -1160,7 +1221,7 @@ export function buildGameStateBlock(state: DmGameState): string {
     moment.push(state.splitBlock);
   }
   if (campaign.scene) {
-    sections.push(`Current scene: ${campaign.scene}`);
+    pushOften(`Current scene: ${campaign.scene}`);
   }
   if (state.currentLocation) {
     const location = state.currentLocation;
@@ -1185,7 +1246,7 @@ export function buildGameStateBlock(state: DmGameState): string {
     if (!location.partOf) {
       lines.push("A room or street of a bigger place names that place in move_party's partOf.");
     }
-    sections.push(lines.join("\n"));
+    pushOften(lines.join("\n"));
   }
   if (state.encounter) {
     const encounter = state.encounter;
@@ -1254,6 +1315,7 @@ export function buildGameStateBlock(state: DmGameState): string {
     lines.push(
       "Enemies (GM-SECRET numbers, never revealed to players; HP and AC are server-authoritative and change only through tool results: pc_attack and the spell tools for the party's blows, enemy_attack for theirs, apply_damage only for harm that is neither an attack nor a spell):",
     );
+    let disguised = false;
     for (const enemy of encounter.enemies) {
       if (enemy.status !== "alive") {
         lines.push(`- ${enemy.name} [enemyId=${enemy.enemyId}] ${enemy.status.toUpperCase()}`);
@@ -1298,7 +1360,16 @@ export function buildGameStateBlock(state: DmGameState): string {
       if (enemy.pair) {
         parts.push(enemy.pair);
       }
+      if (enemy.disguise) {
+        parts.push(enemy.disguise);
+        disguised = true;
+      }
       lines.push(parts.join(" | "));
+    }
+    // How to lift the mark reveal-tools.ts disguiseNote puts on a line, said
+    // once for the fight rather than on each marked enemy.
+    if (disguised) {
+      lines.push(DISGUISE_RULE);
     }
     // The count, and that the list is the whole fight (issue #1094).
     const roster = fightRosterLine(encounter.enemies);
@@ -1324,7 +1395,7 @@ export function buildGameStateBlock(state: DmGameState): string {
     }
     moment.push(lines.join("\n"));
   } else if (state.enemySuggestions?.length) {
-    sections.push(
+    pushOften(
       `Enemy picks for this world (use these with start_encounter when violence breaks out; any 5e monster slug also works, and you may rename any monster to fit the setting):\n${state.enemySuggestions
         .map((entry) => {
           const cr =
@@ -1347,14 +1418,14 @@ export function buildGameStateBlock(state: DmGameState): string {
   );
   if (questBlock) {
     state.questsBlock = questBlock;
-    sections.push(questBlock);
+    pushOften(questBlock);
   } else if (!quests.length && campaign.questLog.length && !campaign.storyArc) {
     // The one-line log on the campaign row, for a campaign from before the
     // quest log. Once there is a quest log it is the record: the row's copy
     // was never kept up to date, and read after every quest was done it told
     // the GM finished quests were open.
     state.questsBlock = `Quests:\n${campaign.questLog.map((quest) => `- ${quest}`).join("\n")}`;
-    sections.push(state.questsBlock);
+    pushOften(state.questsBlock);
   }
   if (state.variantRulesBlock) {
     sections.push(state.variantRulesBlock);
@@ -1395,12 +1466,12 @@ export function buildGameStateBlock(state: DmGameState): string {
   if (state.facts?.length) {
     const rendered = renderFactsForPrompt(state.facts);
     if (rendered.party) {
-      sections.push(
+      pushOften(
         `Established facts (server-tracked canon; never contradict these):\n${rendered.party}`,
       );
     }
     if (rendered.dmOnly) {
-      sections.push(
+      pushOften(
         `GM-only facts (players do not know these; never state them outright):\n${rendered.dmOnly}`,
       );
     }
@@ -1412,7 +1483,7 @@ export function buildGameStateBlock(state: DmGameState): string {
       text: [campaign.scene ?? "", state.npcMomentText ?? ""].join("\n"),
     });
     const left = ranked.length - NPC_PROMPT_MAX;
-    sections.push(
+    pushOften(
       `Tracked NPCs (attitude is server-authoritative; it drives social_check DCs and persists across sessions, so narrate each NPC true to how they currently feel):\n${ranked
         .slice(0, NPC_PROMPT_MAX)
         .map(
@@ -1498,7 +1569,7 @@ export function buildGameStateBlock(state: DmGameState): string {
         .join("\n")}`,
     );
   }
-  sections.push(
+  pushOften(
     `Party:\n${sheets
       .map((sheet) => {
         const base = describeSheet(
@@ -1575,7 +1646,7 @@ export function buildGameStateBlock(state: DmGameState): string {
   if (hazards) {
     sections.push(hazards);
   }
-  return [...sections, THIS_MOMENT_HEADING, ...moment, "=== END GAME STATE ==="].join("\n\n");
+  return [...sections, THIS_MOMENT_HEADING, ...often, ...moment, "=== END GAME STATE ==="].join("\n\n");
 }
 
 function tableHazardLine(campaignId: string): string {
@@ -1672,7 +1743,7 @@ export const requestRollTool = {
         damageType: {
           type: "string",
           description:
-            "damage only: the damage type (fire, slashing), for resistance, immunity, vulnerability.",
+            "damage only: the damage type (fire, slashing), for resistances.",
         },
         advantage: {
           type: "string",
@@ -1694,7 +1765,7 @@ export const requestRollTool = {
         targetEnemyId: {
           type: "string",
           description:
-            "damage only, in combat, by an NPC with no sheet: the enemy struck (enemyId). Exact enemyId from GAME STATE; the server applies the total, no apply_damage after.",
+            "damage only, by an NPC with no sheet in combat: the enemy struck, exact enemyId from GAME STATE. The server applies the total; no apply_damage after.",
         },
         reason: {
           type: "string",
@@ -1719,32 +1790,32 @@ export const requestRollTool = {
         tool: {
           type: "string",
           description:
-            "ability_check with a tool only: the tool's name as the sheet lists it (\"thieves' tools\"). Thieves' tools pick a lock or disarm a trap. The server adds the proficiency bonus when they are proficient; never add it yourself.",
+            "ability_check with a tool only: its name as the sheet lists it (\"thieves' tools\"). Locks and traps take them. The server adds the proficiency bonus; never add it.",
         },
         useInspiration: {
           type: "boolean",
           description:
-            "True when the player spends the character's Inspiration for advantage. Refused when they hold none.",
+            "The player spends the character's Inspiration for advantage (refused with none held).",
         },
         luck: {
           type: "boolean",
           description:
-            "Lucky: spend a luck point for an extra d20 on this roll, the best kept. The server checks the feat and spends the point.",
+            "Lucky: spend a luck point for an extra d20, the best kept; the server spends it.",
         },
         againstEnemyId: {
           type: "string",
           description:
-            "A contest in a fight: the enemy opposing this skill or ability check, exact enemyId from GAME STATE. The server rolls its check from its stat block (Insight against Deception, Perception against Stealth); a tie changes nothing. Send no dc or difficulty with it.",
+            "A contest in a fight: the opposing enemy, exact enemyId from GAME STATE. The server rolls its check (Insight vs Deception, Perception vs Stealth); a tie changes nothing. Send no dc or difficulty.",
         },
         againstMonster: {
           type: "string",
           description:
-            "Out of a fight: the stat block, by name, of the creature opposing the check (a guard, a goblin). Rolled as for againstEnemyId.",
+            "Out of a fight: the opposing creature's stat block by name (a guard, a goblin). Rolled as for againstEnemyId.",
         },
         contestSkill: {
           type: "string",
           description:
-            "The creature's skill in the contest ('athletics'), when not the usual pairing.",
+            "The creature's contest skill ('athletics'), when not the usual pairing.",
         },
       },
       required: ["kind"],
@@ -1783,6 +1854,36 @@ export const requestPlayerInputTool = {
     },
   },
 } as const;
+
+// Calls first, narration last (winks fork, DM_CALLS_BEFORE_NARRATION=1).
+// Claude Sonnet 5.5 returns the text it writes ahead of a tool call as a
+// hidden progress note, not as text: the narration written beside
+// request_player_input never reached the turn, so each such reply cost one
+// more call to have it written again (14 of 21 DM turns of a recorded
+// session, pc_attack, then request_player_input, then the narration). In a
+// fight the call does nothing at all (the initiative order keeps the floor,
+// turn.ts playerInputResult).
+export function callsBeforeNarration(): boolean {
+  return process.env.DM_CALLS_BEFORE_NARRATION === "1";
+}
+
+export const CALLS_BEFORE_NARRATION_RULE =
+  "Make every tool call before you write any narration: text you write ahead of a tool call never reaches the table. Your narration is your last reply, with no tool call after it. When the reply will wait on particular characters, call request_player_input in the same reply as your other calls. In a fight never call request_player_input: the initiative order hands the floor; ask the question in your narration.";
+
+const requestPlayerInputCallsFirstTool = {
+  ...requestPlayerInputTool,
+  function: {
+    ...requestPlayerInputTool.function,
+    description:
+      "Give the floor to specific characters and pause for their response whenever your reply ends with an NPC speaking to them or a decision that is theirs, not the whole party's. Call it in the same reply as your other tool calls, before any narration, and write the narration in your last reply. Never call it in a fight. Never answer for them instead.",
+  },
+};
+
+// The request_player_input a turn offers: its own words follow the order
+// the turn is told to work in (callsBeforeNarration).
+export function playerInputTool(): typeof requestPlayerInputTool | typeof requestPlayerInputCallsFirstTool {
+  return callsBeforeNarration() ? requestPlayerInputCallsFirstTool : requestPlayerInputTool;
+}
 
 // Location tools: the DM keeps a structured record of where the party is
 // and how areas connect, feeding GAME STATE and the map renderer.
@@ -2038,14 +2139,46 @@ function turnRuleParts(state: TurnRuleState): {
     rulesCarrySecret = Boolean(secretRules);
   }
   const dmSystem = buildDmSystem(state.campaign, settingsRules, state.ruleContext ?? null);
-  const fightRules = state.encounter
-    ? `${encounterRulesText(tracksAmmunition(state.campaign), state.ruleContext ?? null)}\n${fightNarrationRule(state.campaign.gameSettings?.narrationLength)}`
-    : "";
+  const fightRules = state.encounter ? fightRulesText(state.campaign, state.ruleContext ?? null) : "";
   return { dmSystem, fightRules, secretRules, rulesCarrySecret };
 }
 
+// Whether a prompt message already holds a fight's rules (the full rules'
+// opening line, or the short rules' one).
+export function carriesFightRules(text: string): boolean {
+  return text.includes("Combat rules (an encounter is active):") || text.includes("A fight is on. Follow the initiative order in GAME STATE");
+}
+
+// A fight's rules: what the system message carries while one runs.
+export function fightRulesText(campaign: Campaign, ruleContext: RuleContext | null): string {
+  return `${encounterRulesText(tracksAmmunition(campaign), ruleContext)}\n${fightNarrationRule(campaign.gameSettings?.narrationLength)}`;
+}
+
+// With one tool list in and out of a fight (winks fork, DM_STEADY_TOOLS=1,
+// src/lib/dm/turn.ts steadyTurnTools), a fight's rules ride with the state
+// after the rules instead of in the system message, so a fight's start and
+// end leave the cached start of the prompt as it was. Only where the state
+// has its own message (stateAfterRules); src/lib/dm/turn.ts hands them to a
+// turn whose fight began after its prompt was built.
+function fightRulesWithState(): boolean {
+  return process.env.DM_STEADY_TOOLS === "1";
+}
+
+// The standing state ahead of the history again, with the sections that
+// change on many turns moved into the moment (winks fork, DM_STEADY_STATE=1,
+// buildGameStateBlock pushOften). Measured on Claude: with the whole
+// standing state after the history (standingAfterHistory) about 9K tokens,
+// and with a fight's rules beside it about 19K, were written to the cache
+// again on every player turn, the fight's rules though they hold all fight.
+// Ahead of the history they are written when a fight starts or ends, and
+// what is left after the history is the part that really moves. It
+// overrides standingAfterHistory.
+export function steadyStateFirst(): boolean {
+  return process.env.DM_STEADY_STATE === "1";
+}
+
 function rulesAhead(dmSystem: string, turnAt: number, fightRules: string): string {
-  return [dmSystem.slice(0, turnAt).trimEnd(), fightRules].filter(Boolean).join("\n\n");
+  return [dmSystem.slice(0, turnAt).trimEnd(), fightRulesWithState() ? "" : fightRules].filter(Boolean).join("\n\n");
 }
 
 // A turn's first message when its state rides after the rules
@@ -2066,9 +2199,12 @@ export function buildDmMessages(
   // A companion who came back holds a new sheet: the lines from before they
   // left name the ids it held then (formerSheetIds), and read "Unknown" here.
   const sheetsById = new Map(state.sheets.flatMap((sheet) => [...(sheet.formerSheetIds ?? []).map((id) => [id, sheet] as const), [sheet.id, sheet] as const]));
-  // A small model reads the server's "[roll:<id>]" markers in its own past
+  // A model reads the server's "[roll:<id>]" markers in its own past
   // narration as something to write: Qwen3.5 9B wrote "[roll:pc_attack]" in
-  // place of the attack. The short rules leave them out of the transcript.
+  // place of the attack, and Qwen3.6-35B on the full rules answered "Roll for
+  // a perception check" with a marker of its own and no request_roll (1 of 12
+  // asks, scripts/smoke-local.mjs --scenario rollask). The marker holds only
+  // an id, nothing the model can use, so no transcript carries it.
   // A passage stored before issue 900's fix may hold the card line the model
   // copied then: read back as the model's own words, it would be copied again.
   // So would a call it wrote out as argument lines before issue 1025's fix.
@@ -2077,7 +2213,7 @@ export function buildDmMessages(
     // Nor a passage that opens on a player's line label ("[Avery] ..."),
     // stored before the turn's tidy cut it (narration-tidy-logic.ts).
     const said = withoutLineLabels(withoutWrittenCalls(withoutServerLines(text)), partyNames);
-    return state.ruleContext?.brief ? said.replace(/\[roll:[0-9a-f-]{36}\]\s*/g, "") : said;
+    return said.replace(/\[roll:[0-9a-f-]{36}\]\s*/g, "");
   };
 
   // A halted turn's notice ("The GM ran into a problem: ...") is for the
@@ -2303,7 +2439,7 @@ export function buildDmMessages(
   let table = "";
   if (turnAt >= 0) {
     rules = rulesAhead(dmSystem, turnAt, fightRules);
-    table = [dmSystem.slice(turnAt), whisperRules, gameStateBlock].filter(Boolean).join("\n\n");
+    table = [dmSystem.slice(turnAt), fightRulesWithState() ? fightRules : "", whisperRules, gameStateBlock].filter(Boolean).join("\n\n");
   }
   let moment = "";
   if (state.momentAfterHistory) {
@@ -2316,6 +2452,11 @@ export function buildDmMessages(
   // with the moment, after the transcript (src/lib/dm/narration-tidy-logic.ts).
   const sameClosing = repeatedClosing(history.filter((message) => message.authorType === "dm").map((message) => message.content));
   const variety = sameClosing ? closingVarietyNote(sameClosing) : "";
+  // The standing state after the transcript, ahead of the moment
+  // (standingAfterHistory): only with the moment there too, so the
+  // instruction to take the turn still closes the message.
+  const standingLast = table && moment && state.standingAfterHistory && !steadyStateFirst() ? table : "";
+  if (standingLast) table = "";
   const historyStart = (table ? 2 : 1) + (gapNote ? 1 : 0);
   const messages: ChatMessage[] = [
     { role: "system", content: rules },
@@ -2325,7 +2466,7 @@ export function buildDmMessages(
     // The state, then the instruction to take the turn, so the newest player
     // line is still what the model resolves (src/lib/prompt-boundary.ts).
     ...(moment
-      ? [{ role: "user" as const, content: [moment, variety, MOMENT_INSTRUCTION].filter(Boolean).join("\n\n") }]
+      ? [{ role: "user" as const, content: [standingLast, moment, variety, MOMENT_INSTRUCTION].filter(Boolean).join("\n\n") }]
       : variety
         ? [{ role: "user" as const, content: variety }]
         : []),

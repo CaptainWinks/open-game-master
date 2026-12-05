@@ -7,6 +7,7 @@ import { emptyTurnLine, type EmptyTurnPlayer } from "@/lib/dm/empty-turn";
 import { noteToolCallHealth } from "@/lib/tool-call-health";
 import { foesAboutBlock, lastFightBlock } from "@/lib/dm/foe-return";
 import { legendaryLairLines } from "@/lib/dm/legendary-tools";
+import { owedBondLines } from "@/lib/dm/pet-build";
 import { defaultSide } from "@/lib/dm/combat-sides-logic";
 import { combatantsOf } from "@/lib/dm/combatant";
 import { manualTraits } from "@/lib/dm/monster-traits";
@@ -203,8 +204,11 @@ import { itemsReadable, openItems, readItemMoves, settleItemClaims } from "@/lib
 import { unrecordedItemsPrompt, type EngineItemCall } from "@/lib/dm/item-claims-logic";
 import type { ItemClaim } from "@/lib/dm/item-read-logic";
 import { exchangeWords } from "@/lib/dm/story-moves";
+import { THIS_TURN_HEADING } from "@/lib/prompt-boundary";
 import {
   buildDmMessages,
+  carriesFightRules,
+  fightRulesText,
   type DmGameState,
   companionRules,
   relationshipRules,
@@ -212,9 +216,9 @@ import {
   completeBeatTool,
   firstMovePartyTool,
   movePartyTool,
+  playerInputTool,
   recallStoryTool,
   recordEventTool,
-  requestPlayerInputTool,
   requestRollTool,
   sendWhisperTool,
   updateLocationTool,
@@ -250,6 +254,7 @@ import { renderVariantRules } from "@/lib/dm/rules-logic";
 import { storyContextTokens, storyEndpointUnreachable, storyWindowAssumed } from "@/lib/model-client";
 import { restoreMentionedNpcs } from "@/lib/dm/npc-archive";
 import { handleRecallStory } from "@/lib/dm/recall";
+import { disguiseNote } from "@/lib/dm/reveal-tools";
 import { handleSearchLore, searchLoreTool } from "@/lib/dm/lore-search";
 import { handleReadCard, readCardTool } from "@/lib/dm/prep-card-tool";
 import { countPrepCards } from "@/lib/db/prep-cards";
@@ -506,6 +511,8 @@ export function buildEncounterState(campaignId: string, sheets: CharacterSheet[]
   const enemies = listEnemies(encounter.id);
   const due = enemiesOwedTurn(encounter);
   const board = getBattleMapForEncounter(encounter.id);
+  // For the line of an enemy the genre draws in disguise (reveal-tools.ts).
+  const genre = getCampaignById(campaignId)?.genre;
   const lair = encounter.legendary.lair ? legendaryLairLines(enemies) : [];
   // The bonus swing the acting hero's Attack action earned (issue 966): told
   // here, the turn's end waits for it rather than the narration's say-so.
@@ -596,6 +603,7 @@ export function buildEncounterState(campaignId: string, sheets: CharacterSheet[]
       // A rider is carried: its movement is its mount's, told on the pair's line.
       ...(enemy.ridesEnemyId ? {} : enemyMoving(encounter, enemy, board)),
       ...pairNote(enemies, enemy),
+      ...(genre ? disguiseNote({ genre }, enemy) : {}),
     })),
     ...sidesForState(encounter),
     map: buildMapText(encounter.id, sheets),
@@ -1072,6 +1080,9 @@ async function openTurn(
       // The state keeps its place before the transcript, as its own message
       // (src/lib/dm/prompt.ts stateAfterRules).
       stateAfterRules: campaign.settings.textProvider !== "harness",
+      // And the standing state after the transcript as well (winks fork,
+      // src/lib/dm/prompt.ts standingAfterHistory).
+      standingAfterHistory: process.env.DM_STATE_AFTER_HISTORY === "1",
       currentLocation: currentLocation
         ? {
             name: currentLocation.name,
@@ -1739,9 +1750,39 @@ export function dmTurnTools(
   imageEnabled: boolean,
   leanTools: boolean,
 ): unknown[] {
+  return steadyTurnTools()
+    ? steadyToolList(turnToolsFor(campaign, false, imageEnabled, leanTools), turnToolsFor(campaign, true, imageEnabled, leanTools))
+    : turnToolsFor(campaign, inEncounter, imageEnabled, leanTools);
+}
+
+// One list in and out of a fight (winks fork, DM_STEADY_TOOLS=1): the list
+// rides at the very start of the prompt, so the swap a fight's start and
+// end made wrote the whole prompt to a provider's cache again (tools, rules
+// and history, ~$0.30 a fight on Claude). The fight-only tools refuse
+// themselves outside a fight ("No active encounter ... start_encounter
+// first"), and resting, shopping and the world tools refuse themselves in
+// one, so offering both sides changes what the model sees, not what it can
+// do; an agent program is handed the same whole catalogue already
+// (dmTurnToolCatalogue).
+export function steadyTurnTools(): boolean {
+  return process.env.DM_STEADY_TOOLS === "1";
+}
+
+function steadyToolList(outside: unknown[], inside: unknown[]): unknown[] {
+  const named = (tool: unknown) => (tool as ToolDefLike).function?.name;
+  const seen = new Set(outside.map(named));
+  return [...outside, ...inside.filter((tool) => !seen.has(named(tool)))];
+}
+
+function turnToolsFor(
+  campaign: Campaign,
+  inEncounter: boolean,
+  imageEnabled: boolean,
+  leanTools: boolean,
+): unknown[] {
   return [
     requestRollTool,
-    requestPlayerInputTool,
+    playerInputTool(),
     // One move_party from the first scene on. The list rides in the prompt's
     // first message, and a narrator that keeps the prompt's start reads the
     // whole prompt again when it changes: the shorter tool of a table with no
@@ -1880,7 +1921,9 @@ export function profileSignals(campaign: Campaign, sheets: readonly CharacterShe
     shopOpen: !inEncounter && Boolean(shopsBlock(campaign)),
     mounts: Object.keys(getMounts(campaign.id)).length > 0,
     trackedNpcs: !inEncounter && listNpcs(campaign.id).some((npc) => !npc.archived && !npc.companionSheetId),
-    pets: sheets.some((sheet) => (sheet.pets?.length ?? 0) > 0),
+    // A bond a feature owes and nobody made yet opens the tools that make it
+    // (pet-build.ts owedBondLines).
+    pets: sheets.some((sheet) => (sheet.pets?.length ?? 0) > 0 || owedBondLines(sheet).length > 0),
     scene: !inEncounter && Boolean(getSceneTracker(campaign.id)),
     quests: !inEncounter && listQuests(campaign.id).length > 0,
     legendary: encounter
@@ -2058,8 +2101,8 @@ function handleMoreTools(campaign: Campaign, turn: DmTurn, imageEnabled: boolean
 // bridge refuses any call the loop is not offering at that moment.
 export function dmTurnToolCatalogue(campaign: Campaign, imageEnabled: boolean, leanTools: boolean): unknown[] {
   return [
-    ...dmTurnTools(campaign, false, imageEnabled, leanTools),
-    ...dmTurnTools(campaign, true, imageEnabled, leanTools),
+    ...turnToolsFor(campaign, false, imageEnabled, leanTools),
+    ...turnToolsFor(campaign, true, imageEnabled, leanTools),
   ];
 }
 
@@ -2270,6 +2313,9 @@ async function runAdvance(context: TurnContext, turn: DmTurn) {
   // One shot at a reply that was only the model's plan, not narration (the
   // reader's aside claims: src/lib/dm/claims-logic.ts).
   let planNudged = false;
+  // One shot at a reply that wrote a roll as text and called nothing
+  // (writtenRollCorrection).
+  let rollTextNudged = false;
   // One shot at a reply that wrote the story arc's bookkeeping instead of
   // making the calls it stands for (arcBookkeepingPrompt, issue 941).
   let arcNudged = false;
@@ -2314,6 +2360,17 @@ async function runAdvance(context: TurnContext, turn: DmTurn) {
     // not even then when keepsToolsThroughFightStart covers it.
     const encounterNow = getActiveEncounter(campaignId);
     const inEncounter = Boolean(encounterNow);
+    // With one tool list for both sides of a fight, its rules ride with the
+    // state (src/lib/dm/prompt.ts fightRulesWithState), which a fight begun
+    // in this turn's calls is not in yet: they come as an update, once.
+    // Opened by the turn heading, so the guards that read the transcript's
+    // figures pass it over as they pass the state over (engine-boundary.ts).
+    if (inEncounter && steadyTurnTools() && !turn.conversation.some((message) => typeof message.content === "string" && carriesFightRules(message.content))) {
+      turn.conversation.push({
+        role: "user",
+        content: `${THIS_TURN_HEADING}\n[GAME STATE UPDATE] A fight began this turn. Its rules hold until it ends:\n\n${fightRulesText(campaign, null)}`,
+      });
+    }
     const sentBefore = sentTools;
     const keptTools: unknown[] | null =
       !compact &&
@@ -2930,6 +2987,22 @@ async function runAdvance(context: TurnContext, turn: DmTurn) {
 
     if (!needsFollowUp) {
       saveDmTurn(turn);
+      // A roll written as text ("[roll:...]") with no call beside it was a
+      // roll the model meant and never made: the marker was cut, and the
+      // turn went on to narrate the check with no dice (Qwen3.6-35B, asked
+      // "Roll for a perception check"). Sent back once while its tools are
+      // still open, to make the roll; whatever it told beside the marker is
+      // held back for the telling that follows the dice.
+      if (!finalCall && !rollTextNudged && !toolCalls.length && turn.callIndex < MAX_MODEL_CALLS - 1 && withoutRollMarkers(replyText) !== replyText) {
+        rollTextNudged = true;
+        if (narration && turn.narrationParts[turn.narrationParts.length - 1] === narration) {
+          holdBack();
+        }
+        turn.conversation.push({ role: "assistant", content: visibleText || "", ...carried });
+        turn.conversation.push({ role: "user", content: WRITTEN_ROLL_CORRECTION });
+        saveDmTurn(turn);
+        continue;
+      }
       // A note to itself ("I will set the landing first") is not narration
       // and ends nothing; none of it was kept. Send the model once to do
       // what it planned and narrate. A model that plans again keeps no
@@ -4038,6 +4111,11 @@ function planCorrection(toolsClosed: boolean): string {
       : "Do it now: call the tools the scene needs, then narrate the moment to the players"
   }, ending on what they decide next. Never describe your own next steps to the table.`;
 }
+
+// Sent once a turn when a reply wrote a roll as text and made no call. It
+// leaves the choice to the model: a moment that needs no dice is narrated.
+export const WRITTEN_ROLL_CORRECTION =
+  "[System] That reply wrote a roll as text, which rolls nothing and was deleted. If the moment needs dice, call request_roll (or the check tool that fits) now and narrate from its result; if it needs none, narrate it.";
 
 async function narrateAfterToolLeak(context: TurnContext, turn: DmTurn, repeated = false) {
   const { campaign, sheets } = context;
