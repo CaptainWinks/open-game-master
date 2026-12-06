@@ -8,33 +8,24 @@
 // their characterId, in the turn-to-turn part of the prompt, ahead of the
 // tool calls.
 
+export type NudgeSkill = { label: string; bonus: number };
+
 export type NudgeCompanion = {
   id: string;
   name: string;
-  skills: Record<string, number>;
+  skills: NudgeSkill[];
 };
 
-// The companion to give a beat: one with no roll among the recent rolls,
-// rotating on the newest roll so the same one is not named every turn once
-// they have had theirs. Null when every companion here rolled lately.
+// The companion to give a beat: the first, in party order, with no roll
+// among the recent rolls. Once they have rolled they drop out for a while
+// and the next quiet one is named. Null when every companion here rolled
+// lately.
 export function pickNudgeCompanion(
   companions: NudgeCompanion[],
   recentRollCharacterIds: Array<string | null>,
-  newestRollId: string | null,
 ): NudgeCompanion | null {
   const rolled = new Set(recentRollCharacterIds.filter(Boolean));
-  const quiet = companions.filter((companion) => !rolled.has(companion.id));
-  if (!quiet.length) return null;
-  const ordered = [...quiet].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const turn = newestRollId ? [...newestRollId].reduce((sum, char) => sum + char.charCodeAt(0), 0) : 0;
-  return ordered[turn % ordered.length];
-}
-
-function skillLabel(skill: string): string {
-  return skill
-    .split(/_|(?=[A-Z])/)
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
-    .join(" ");
+  return companions.find((companion) => !rolled.has(companion.id)) ?? null;
 }
 
 function signed(value: number): string {
@@ -42,10 +33,10 @@ function signed(value: number): string {
 }
 
 export function companionNudgeText(companion: NudgeCompanion): string {
-  const best = Object.entries(companion.skills)
-    .sort((a, b) => b[1] - a[1])
+  const best = [...companion.skills]
+    .sort((a, b) => b.bonus - a.bonus)
     .slice(0, 3)
-    .map(([skill, bonus]) => `${skillLabel(skill)} ${signed(bonus)}`)
+    .map((skill) => `${skill.label} ${signed(skill.bonus)}`)
     .join(", ");
   return [
     `Companion beat this turn: ${companion.name} [${companion.id}] has not rolled lately.`,

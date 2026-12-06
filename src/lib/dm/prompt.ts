@@ -1646,8 +1646,12 @@ export function buildGameStateBlock(state: DmGameState): string {
   if (companionPlay() && !state.encounter) {
     const present = sheets
       .filter((sheet) => sheet.isCompanion && !heroFell(sheet) && !state.elsewhere?.has(sheet.id))
-      .map((sheet) => ({ id: sheet.id, name: sheet.name, skills: computeSheetDerived(sheet).skills }));
-    const pick = pickNudgeCompanion(present, recentRolls.map((roll) => roll.characterId), recentRolls.at(-1)?.id ?? null);
+      .map((sheet) => ({
+        id: sheet.id,
+        name: sheet.name,
+        skills: Object.entries(computeSheetDerived(sheet).skills).map(([skill, bonus]) => ({ label: findSkill(skill)?.name ?? skill, bonus })),
+      }));
+    const pick = pickNudgeCompanion(present, recentRolls.map((roll) => roll.characterId));
     if (pick) {
       moment.push(companionNudgeText(pick));
     }
