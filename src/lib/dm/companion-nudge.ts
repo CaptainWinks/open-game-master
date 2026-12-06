@@ -25,13 +25,16 @@ export function pickNudgeCompanion(
   const rolled = new Set(recentRollCharacterIds.filter(Boolean));
   const quiet = companions.filter((companion) => !rolled.has(companion.id));
   if (!quiet.length) return null;
-  const ordered = [...quiet].sort((a, b) => a.name.localeCompare(b.name));
+  const ordered = [...quiet].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const turn = newestRollId ? [...newestRollId].reduce((sum, char) => sum + char.charCodeAt(0), 0) : 0;
   return ordered[turn % ordered.length];
 }
 
 function skillLabel(skill: string): string {
-  return skill.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^./, (first) => first.toUpperCase());
+  return skill
+    .split(/_|(?=[A-Z])/)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(" ");
 }
 
 function signed(value: number): string {

@@ -15,7 +15,7 @@ function test(name, fn) {
   console.log(`ok: ${name}`);
 }
 
-const dorn = { id: "d1", name: "Dorn", skills: { athletics: 5, perception: 3, stealth: -1, sleightOfHand: 0 } };
+const dorn = { id: "d1", name: "Dorn", skills: { athletics: 5, perception: 3, stealth: -1, sleight_of_hand: 0 } };
 const mercia = { id: "m1", name: "Mercia", skills: { medicine: 5, insight: 5, religion: 2 } };
 
 test("a companion who rolled lately is not named", () => {
