@@ -9,6 +9,7 @@ import type { Campaign } from "@/lib/db/campaigns";
 import { sceneIds } from "@/lib/ambience/catalog";
 import type { CampaignMessage } from "@/lib/db/messages";
 import type { StoredRoll } from "@/lib/db/rolls";
+import { companionNudgeText, pickNudgeCompanion } from "@/lib/dm/companion-nudge";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { ADVENTURE_BEGINS_NOTE, haltedTurnPrefix, LEAD_NOTE_PREFIX, OPENING_SCENE_CUE, type CampaignMember } from "@/lib/campaign-types";
 import { heldHandsOf } from "@/lib/dice/held-rolls";
@@ -1639,6 +1640,17 @@ export function buildGameStateBlock(state: DmGameState): string {
   );
   if (rollLines.length) {
     moment.push(`${RECENT_ROLLS_HEADING}\n${rollLines.join("\n")}`);
+  }
+  // One named companion beat a turn out of a fight (winks fork,
+  // DM_COMPANION_PLAY=1, src/lib/dm/companion-nudge.ts).
+  if (companionPlay() && !state.encounter) {
+    const present = sheets
+      .filter((sheet) => sheet.isCompanion && !heroFell(sheet) && !state.elsewhere?.has(sheet.id))
+      .map((sheet) => ({ id: sheet.id, name: sheet.name, skills: computeSheetDerived(sheet).skills }));
+    const pick = pickNudgeCompanion(present, recentRolls.map((roll) => roll.characterId), recentRolls.at(-1)?.id ?? null);
+    if (pick) {
+      moment.push(companionNudgeText(pick));
+    }
   }
   if (state.pins?.length) {
     // Unconditional and unfiltered by design: the table asked for these to be
