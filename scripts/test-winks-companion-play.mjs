@@ -46,6 +46,7 @@ await test("on: companions check, cast, share the spotlight and offer ideas; pla
     assert.ok(rules.includes(COMPANION_PLAY_RULES), "the rules are in");
     assert.ok(!/never outshine the players/.test(rules), "supporting-cast line replaced");
     assert.match(rules, /request_roll and their characterId/);
+    assert.match(rules, /roll it, do not narrate it as a success/, "uncertain companion deeds are rolled");
     assert.match(rules, /never make the party's decisions and never speak for a player character/);
     assert.match(rules, /The players still choose/);
     assert.match(rules, /In combat, on a companion's initiative turn/, "the rest of upstream's rules stay");
