@@ -1,7 +1,7 @@
 "use client";
 
 import { romanceCueAllowed } from "@/lib/dm/director-logic";
-import { gmTurnCompanion, gmTurnDominated, initiativeCharacter, selectedCharacter, typedReactors as typedReactorsOf } from "@/lib/player-characters";
+import { borrowedCharacters, gmTurnCompanion, gmTurnDominated, initiativeCharacter, selectedCharacter, typedReactors as typedReactorsOf } from "@/lib/player-characters";
 import { useTableThemeControl, useThemePrefs } from "@/lib/theme-mode";
 import { EquipmentArtProvider } from "@/components/ui/EquipmentArtProvider";
 import { ThemeOrnaments } from "@/components/ThemeOrnaments";
@@ -11,7 +11,7 @@ import { CoordinationPanel } from "@/app/campaigns/[campaignId]/CoordinationPane
 import { CorrectionReasonChips } from "@/components/CorrectionReasonChips";
 import { haptic, useEffectsRoot, useTurnChime } from "@/lib/effects-mode";
 import { levelForXp } from "@/lib/srd";
-import { hostOffers, transcribesVoice, useCapabilities } from "@/lib/use-capabilities";
+import { hostOffers, useCapabilities } from "@/lib/use-capabilities";
 import { fallenHero, heroJoinLevel } from "@/lib/characters/fallen-logic";
 import { SceneTitle } from "@/components/SceneTitle";
 import { askConcentrationSwap, isConcentrationQuestion } from "@/components/concentration-prompt";
@@ -58,12 +58,9 @@ import { Composer, type InputKind } from "@/app/campaigns/[campaignId]/Composer"
 import { composerGate } from "@/app/campaigns/[campaignId]/composerGate";
 import { DiceOverlay, type OverlayRoll } from "@/app/campaigns/[campaignId]/DiceOverlay";
 import { secretAudience } from "@/lib/dice/secret-audience";
-import {
-  requestMotionAccess,
-  supportsShake,
-  useShakeToRoll,
-  writeShakeToRoll,
-} from "@/lib/dice/shake-to-roll";
+import { diceChoiceLabel, dicePatchBody } from "@/lib/dice/dice-choice-words";
+import { sameDiceForAll } from "@/lib/dice/held-rolls";
+import { supportsShake, useShakeToRoll } from "@/lib/dice/shake-to-roll";
 import type { CampaignMessage } from "@/lib/db/messages";
 import {
   beatCadence,
@@ -142,12 +139,13 @@ const tablePieces = {
   FallenHeroBanner: preloadable(() => import("@/app/campaigns/[campaignId]/CharacterGate").then((module) => module.FallenHeroBanner)),
   DiceLookDialog: preloadable(() => import("@/components/DiceLookEditor").then((module) => module.DiceLookDialog)),
   DiceTrayDialog: preloadable(() => import("@/app/campaigns/[campaignId]/DiceTrayDialog").then((module) => module.DiceTrayDialog)),
+  MyDiceDialog: preloadable(() => import("@/app/campaigns/[campaignId]/MyDiceDialog").then((module) => module.MyDiceDialog)),
   LoreCheckDialog: preloadable(() => import("@/app/campaigns/[campaignId]/LoreCheckDialog").then((module) => module.LoreCheckDialog)),
   RenarrateDialog: preloadable(() => import("@/app/campaigns/[campaignId]/RenarrateDialog").then((module) => module.RenarrateDialog)),
   LabelSheet: preloadable(() => import("@/app/campaigns/[campaignId]/LabelSheet").then((module) => module.LabelSheet)),
   ReportProblemDialog: preloadable(() => import("@/components/ReportProblemDialog").then((module) => module.ReportProblemDialog)),
 };
-const { HelpDialog, GuidedTour, CharacterGate, FallenHeroBanner, DiceLookDialog, DiceTrayDialog, LoreCheckDialog, RenarrateDialog, LabelSheet, ReportProblemDialog } = tablePieces;
+const { HelpDialog, GuidedTour, CharacterGate, FallenHeroBanner, DiceLookDialog, DiceTrayDialog, MyDiceDialog, LoreCheckDialog, RenarrateDialog, LabelSheet, ReportProblemDialog } = tablePieces;
 const { BattleMapPanel } = panels;
 
 // True from the first time `open` is true: a dialog mounts then and stays.
@@ -214,6 +212,9 @@ function subscribeDicePref(callback: () => void) {
 // No reaction waits on the GM: the same empty list each render, so the Hand's
 // memos that read it keep their cards.
 const NO_SENT_REACTIONS: string[] = [];
+// One empty list for everyone who holds nobody else's character, so the
+// memos that read it do not see a new one on every delta.
+const NO_BORROWED: ReturnType<typeof borrowedCharacters> = [];
 
 // The play table. Header, the story column, the docked context column and
 // the dialogs that float over all three. What lives here is the state the
@@ -351,6 +352,8 @@ export function SessionView({
   const openDiceLook = useCallback(() => setDiceLookOpen(true), []);
   const [diceTrayOpen, setDiceTrayOpen] = useState(false);
   const openDiceTray = useCallback(() => setDiceTrayOpen(true), []);
+  const [myDiceOpen, setMyDiceOpen] = useState(false);
+  const openMyDice = useCallback(() => setMyDiceOpen(true), []);
   const [helpOpen, setHelpOpen] = useState(false);
   const openHelp = useCallback(() => setHelpOpen(true), []);
   // "Report a problem" (issue #459) is opened from Help, by the server's
@@ -365,45 +368,35 @@ export function SessionView({
   const diceTrayMounted = useOpenedOnce(diceTrayOpen);
   const tourMounted = useOpenedOnce(tour !== null);
 
-  // Shake to roll is a device preference; while it is on here, this
-  // member's rolls are held at the campaign so the phone can release them.
-  // Synced on arrival and when the switch moves, never on member updates,
-  // so two open devices cannot chase each other's flag.
+  // Who rolls this player's dice is their choice at this table (the dice
+  // picker, src/lib/dice/held-rolls.ts). Shake to roll is a device
+  // preference, and before there was a picker it was the way to ask for
+  // rolls to wait: so a device with it on gives digital dice to a player who
+  // has never chosen their dice here, as it always did. Asked on arrival and
+  // when the switch moves, never on member updates, so two open devices
+  // cannot chase each other, and never to undo a choice the player made.
   const shakeOn = useShakeToRoll();
   const [canShake] = useState(() => supportsShake());
-  const toggleShake = useCallback(() => {
-    if (shakeOn) {
-      writeShakeToRoll(false);
-      return;
-    }
-    void requestMotionAccess().then((granted) => writeShakeToRoll(granted));
-  }, [shakeOn]);
-  const shake = useMemo(
-    () => ({ supported: canShake, on: shakeOn, onToggle: toggleShake }),
-    [canShake, shakeOn, toggleShake],
-  );
-  const myHoldRolls =
-    state.members.find((member) => member.userId === me?.id)?.holdRolls ?? null;
-  const myHoldRollsRef = useRef<boolean | null>(null);
+  const myMember = state.members.find((member) => member.userId === me?.id) ?? null;
+  const neverChoseDice = myMember ? !myMember.diceRolls && !myMember.holdRolls && !myMember.useRealDice : null;
+  const neverChoseDiceRef = useRef<boolean | null>(null);
   useEffect(() => {
-    myHoldRollsRef.current = myHoldRolls;
-  }, [myHoldRolls]);
+    neverChoseDiceRef.current = neverChoseDice;
+  }, [neverChoseDice]);
   const campaignIdForShake = campaign?.id ?? null;
   useEffect(() => {
-    if (
-      !canShake ||
-      !campaignIdForShake ||
-      myHoldRollsRef.current === null ||
-      myHoldRollsRef.current === shakeOn
-    ) {
+    if (!canShake || !shakeOn || !campaignIdForShake || neverChoseDiceRef.current !== true) {
       return;
     }
     void fetch(`/api/campaigns/${campaignIdForShake}/members/me`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ holdRolls: shakeOn }),
+      body: JSON.stringify(dicePatchBody(sameDiceForAll("digital"))),
     }).catch(() => undefined);
   }, [canShake, shakeOn, campaignIdForShake]);
+  const myDiceMounted = useOpenedOnce(myDiceOpen);
+  // A member with a character of their own has dice to choose.
+  const rollsOwnDice = Boolean(myMember && state.sheets.some((sheet) => sheet.userId === myMember.userId && !sheet.isCompanion));
 
   const { narration, ambience } = useTableAudio(state);
   // Narration that was not read aloud, and the way to ask for it again
@@ -454,6 +447,8 @@ export function SessionView({
   const testWorkshopId = state.testFight?.workshopId ?? "";
   // The screen's own sentences speak the interface's language.
   const t = useT();
+  const myDiceLabel = diceChoiceLabel(t, myMember);
+  const myDice = useMemo(() => (rollsOwnDice ? { label: myDiceLabel, onOpen: openMyDice } : null), [rollsOwnDice, myDiceLabel, openMyDice]);
   const headerExit = useMemo(
     () =>
       testWorkshopId
@@ -558,7 +553,38 @@ export function SessionView({
     initiativeCharacter(sheets, me?.id ?? "", turnCharacterId(state.encounter)) ??
     (gmCompanions ? gmTurnCompanion(sheets, turnCharacterId(state.encounter)) : null) ??
     heldHero;
-  const actingSheet = turnSheet ?? mySheet;
+  // Somebody else's character this player holds for a while (issue 997,
+  // src/lib/lent-character-logic.ts). In a fight its turn is theirs like
+  // any turn; outside one they say which of the two they are playing
+  // (PlayAsPicker). Until they do, a spotlight that names the borrowed hero
+  // and not their own already answers as the one it waits on.
+  const borrowed = useMemo(
+    () => (hostOffers(capabilities, "lentCharacters") ? borrowedCharacters(sheets, me?.id ?? "") : NO_BORROWED),
+    [capabilities, sheets, me?.id],
+  );
+  const [playAsChoice, setPlayAsChoice] = useState<string | null>(null);
+  const spotlitIds = campaign?.floor?.mode === "spotlight" ? campaign.floor.characterIds : undefined;
+  const spotlitBorrowed =
+    spotlitIds && !(mySheet && spotlitIds.includes(mySheet.id)) ? borrowed.find((sheet) => spotlitIds.includes(sheet.id)) : undefined;
+  const playAsSheet = borrowed.find((sheet) => sheet.id === playAsChoice) ?? spotlitBorrowed ?? null;
+  const actingSheet = turnSheet ?? playAsSheet ?? mySheet;
+  const playAsPicker = useMemo(
+    () =>
+      // While a fight holds the floor the turn says who acts.
+      borrowed.length && !turnSheet && campaign?.floor?.mode !== "initiative"
+        ? {
+            own: mySheet?.name ?? "",
+            borrowed: borrowed.map((sheet) => ({
+              id: sheet.id,
+              name: sheet.name,
+              owner: state.members.find((member) => member.userId === sheet.userId)?.username ?? "",
+            })),
+            value: playAsSheet?.id ?? null,
+            onChange: setPlayAsChoice,
+          }
+        : undefined,
+    [borrowed, turnSheet, campaign?.floor?.mode, mySheet?.name, state.members, playAsSheet?.id],
+  );
   // Speaking as, for a reaction typed in the box (issue 685): the box speaks
   // for the hero whose turn it is, so words for another of the person's
   // heroes (or a companion they command) went out as the wrong one. Offered
@@ -721,8 +747,8 @@ export function SessionView({
   const enemyTurns = state.encounter?.enemyTurns === true;
   const gate = useMemo(
     () =>
-      composerGate(t, { floor, sheets, meUserId: meId, kind, myName, leadPrivate, openingNarrationPlaying, enemyTurns, playsTurn: gmPlaysTurn }),
-    [t, floor, sheets, meId, kind, myName, leadPrivate, openingNarrationPlaying, enemyTurns, gmPlaysTurn],
+      composerGate(t, { floor, sheets, meUserId: meId, kind, myName, leadPrivate, openingNarrationPlaying, enemyTurns, playsTurn: gmPlaysTurn, actingId: actingSheet?.id }),
+    [t, floor, sheets, meId, kind, myName, leadPrivate, openingNarrationPlaying, enemyTurns, gmPlaysTurn, actingSheet?.id],
   );
   // A mid-game joiner without a character is gated to creation first. The DM
   // runs no character, so the gate must never catch them.
@@ -793,14 +819,6 @@ export function SessionView({
     void fetch(`/api/campaigns/${campaignId}/safety/x-card`, { method: "POST" });
   }, [campaignId]);
 
-  // The voice dock's props as one object with a stable identity, so the
-  // memoized header only re-renders when the call itself changes. Who is
-  // speaking is not here: the dock reads it from the live store.
-  const voiceSettings = campaign?.gameSettings?.voice;
-  const turnEnforcement = voiceSettings?.turnEnforcement ?? "soft";
-  const sayRangeRule = Boolean(voiceSettings?.rules?.sayRange);
-  // Nothing records or announces a transcript the server cannot write.
-  const transcribe = Boolean(voiceSettings?.transcribe) && transcribesVoice(capabilities);
   // End the session, or start the next (issue 586), for whoever steers the
   // story or the party lead, at a campaign in play on a host that has it.
   // A test fight is its author's prep, not a table that meets.
@@ -857,6 +875,8 @@ export function SessionView({
   // A player whose heroes have all fallen keeps the table and is offered a
   // new hero above the composer (src/lib/characters/fallen-logic.ts), once
   // the host has said its seat doors let them in; an older one refuses the seat.
+  // The level here is the fallen hero's own; the banner asks the door for the
+  // one the new hero joins at, which is the party's once it has passed that.
   const offersFallen = caps.needsCharacter && campaign?.status === "active" && capabilities !== null && hostOffers(capabilities, "fallenHeroes");
   const tableStartLevel = campaign?.startingLevel ?? 1;
   const fallen = useMemo(() => {
@@ -869,39 +889,6 @@ export function SessionView({
   }, [offersFallen, sheets, meId, tableStartLevel]);
   // The fallen hero cannot act: the box says what it is for until the new one joins.
   const fallenPlaceholder = fallen && kind !== "ooc" ? t("{name} has fallen. Use OOC for table talk until your new hero joins.", { name: fallen.name }) : null;
-  const floorUserIds =
-    floor.mode === "spotlight" || floor.mode === "initiative" ? floor.userIds : EMPTY_IDS;
-  const voice = useMemo(
-    () => ({
-      campaignId: campaignId ?? "",
-      meUserId: meId,
-      roster: state.voiceRoster,
-      floorMode: floor.mode,
-      floorUserIds,
-      turnEnforcement,
-      adjudicates: caps.adjudicates,
-      steersStory,
-      sayRangeRule,
-      transcribe,
-      audibilityVersion: state.voiceAudibilityVersion,
-      meshSignal: state.voiceMeshSignal,
-    }),
-    [
-      campaignId,
-      meId,
-      state.voiceRoster,
-      floor.mode,
-      floorUserIds,
-      turnEnforcement,
-      caps.adjudicates,
-      steersStory,
-      sayRangeRule,
-      transcribe,
-      state.voiceAudibilityVersion,
-      state.voiceMeshSignal,
-    ],
-  );
-
   const releaseFloor = useCallback(async () => {
     // The floor this screen showed (floor-expect-logic.ts): a release that
     // lands after the floor moved would skip the next turn instead.
@@ -1397,12 +1384,11 @@ export function SessionView({
         title={campaign.title}
         scene={sceneWithWords(campaign.scene, campaign.party, sheets)}
         user={me}
-        voice={voice}
         dice3d={dice3d}
         onToggleDice3d={toggleDice3d}
         onCustomizeDice={openDiceLook}
         onRollDice={openDiceTray}
-        shake={shake}
+        myDice={myDice}
         ttsEnabled={Boolean(campaign.gameSettings?.ttsEnabled)}
         narration={narration}
         ambienceEnabled={Boolean(campaign.gameSettings?.ambienceEnabled)}
@@ -1619,6 +1605,7 @@ export function SessionView({
                     onSnoozeStory={snoozeStory}
                     onSubmit={submit}
                     speakingAs={reactAsPicker}
+                    playAs={playAsPicker}
                     reactionsSent={reactionsSent}
                     onReactionSent={markReactionSent}
                   />
@@ -1704,6 +1691,15 @@ export function SessionView({
         <LabelSheet campaignId={campaign.id} label={openedLabel} onClose={() => setOpenedLabel(null)} />
       ) : null}
       {diceLookMounted ? <DiceLookDialog open={diceLookOpen} onOpenChange={setDiceLookOpen} /> : null}
+      {myDiceMounted && myMember ? (
+        <MyDiceDialog
+          open={myDiceOpen}
+          onOpenChange={setMyDiceOpen}
+          campaignId={campaign.id}
+          member={myMember}
+          realDiceAllowed={campaign.gameSettings?.dicePolicy === "real_allowed"}
+        />
+      ) : null}
       {diceTrayMounted ? (
       <DiceTrayDialog
         open={diceTrayOpen}

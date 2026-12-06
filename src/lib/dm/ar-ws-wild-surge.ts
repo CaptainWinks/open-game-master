@@ -21,6 +21,7 @@
 //
 // Called by authored-spend-effects.ts resolveSpendEffect (kind wild_magic_surge; the barbarian's Wild Surge is kind wild_surge).
 
+import { featureParts, featureUsed, saveSaid } from "@/lib/roll-parts";
 import { classSaveDc } from "@/lib/dm/command-undead";
 import { getActiveEncounter, getEnemy, listEnemies } from "@/lib/db/encounters";
 import { getSheetById, listSheets } from "@/lib/db/sheets";
@@ -31,7 +32,7 @@ import { creditFeatureTeleport } from "@/lib/dm/feature-teleport";
 import { rollCharacterSave, rollEnemySave } from "@/lib/dm/forced-save";
 import { applyPcDamage } from "@/lib/dm/pc-damage";
 import { regainHitPoints } from "@/lib/dm/regain";
-import { rollCard, sheetAttacker } from "@/lib/dm/roll-card";
+import { rollCard, sheetAttacker, wordedCard } from "@/lib/dm/roll-card";
 import { hurtEnemy } from "@/lib/dm/spell-aura";
 import type { ToolError } from "@/lib/dm/tool-errors";
 import { computeSheetDerived } from "@/lib/srd";
@@ -141,15 +142,15 @@ function burst(ctx: SpendContext, entry: SurgeEntry, effect: Extract<SurgeEntry[
   if (!foes.length && !friends.length) {
     return [`Nobody else stands within ${effect.rangeFt} feet of ${sheet.name}.`];
   }
-  const rolled = rollCard(campaign, ctx.turn, sheet.id, "damage", `${ctx.spend.name}: ${entry.name}`, effect.dice, sheetAttacker(sheet)).total;
+  const rolled = wordedCard(campaign, ctx.turn, sheet.id, "damage", featureParts(`${ctx.spend.name}: ${entry.name}`), effect.dice, sheetAttacker(sheet)).total;
   const lines: string[] = [];
   for (const enemy of foes) {
-    const save = rollEnemySave(campaign.id, enemy, effect.save, dc, { magical: true, record: { turn: ctx.turn ?? undefined, detail: `${enemy.displayName}: ${effect.save.toUpperCase()} save against ${ctx.spend.name}` } });
+    const save = rollEnemySave(campaign.id, enemy, effect.save, dc, { magical: true, record: { turn: ctx.turn ?? undefined, save: saveSaid("against", featureUsed(ctx.spend.name)) } });
     const amount = save.success ? Math.floor(rolled / 2) : rolled;
     lines.push(amount > 0 ? hurtEnemy(campaign, encounter, getEnemy(enemy.id) ?? enemy, amount, effect.type, ctx.spend.name) : `${enemy.displayName} takes no damage.`);
   }
   for (const friend of friends) {
-    const save = rollCharacterSave(campaign, ctx.turn, friend, effect.save, dc, `${friend.name}: ${effect.save.toUpperCase()} save against ${ctx.spend.name}`);
+    const save = rollCharacterSave(campaign, ctx.turn, friend, effect.save, dc, saveSaid("against", featureUsed(ctx.spend.name), { named: true }));
     const amount = save.success ? Math.floor(rolled / 2) : rolled;
     const out = amount > 0 ? applyPcDamage(campaign, ctx.turnId, getSheetById(friend.id) ?? friend, { amount, type: effect.type, reason: `${ctx.spend.name}: ${entry.name}` }) : null;
     lines.push(`${friend.name} ${save.success ? "saves" : "fails"} and takes ${amount} ${effect.type} damage${out && typeof out.hp === "string" ? ` (HP ${out.hp})` : ""}.`);

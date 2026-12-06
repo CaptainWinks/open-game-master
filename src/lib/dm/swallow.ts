@@ -45,6 +45,7 @@ import { applyPcDamage } from "@/lib/dm/pc-damage";
 import { withOpportunityTurn } from "@/lib/dm/opportunity-strike";
 import { publicDie } from "@/lib/dm/between-io";
 import { rollEnemySave } from "@/lib/dm/forced-save";
+import { dieParts, dieSaid, foeTarget, nameTarget, saveSaid, sheetTarget } from "@/lib/roll-parts";
 import { currentActor, turnInHand } from "@/lib/dm/acting-party";
 import { textKey } from "@/lib/language/text-logic";
 import { isConditionNamed } from "@/lib/srd/feature-names";
@@ -322,7 +323,9 @@ export function swallowTurnStart(campaign: Campaign, enemy: EncounterEnemy, hurt
     if ((sheet && sheet.deathSaves?.dead) || (row && row.status !== "alive")) {
       continue;
     }
-    const amount = publicDie(campaign, sheet, acid.dice, `${inside.name}: ${acid.type} inside ${enemy.displayName}`);
+    // Who is inside, by the name the swallower's own list gives them.
+    const who = sheet ? sheetTarget({ id: sheet.id, name: inside.name }) : row ? { ...foeTarget(row), name: inside.name } : nameTarget(inside.kind === "sheet" ? "sheet" : "enemy", inside.name);
+    const amount = publicDie(campaign, sheet, acid.dice, dieParts(dieSaid("inside", { of: foeTarget(enemy), type: acid.type }), who));
     if (sheet) {
       withOpportunityTurn(campaign.id, (turn) => applyPcDamage(campaign, turn.id, getSheetById(sheet.id) ?? sheet, { amount, type: acid.type, reason: `swallowed by ${enemy.displayName}` }));
     } else if (row) {
@@ -528,7 +531,7 @@ export function swallowTurnEnd(campaign: Campaign, encounter: Encounter): string
         continue;
       }
       const when = turn === enemyId ? "on its own turn" : "this turn";
-      const roll = rollEnemySave(campaign.id, swallower, "con", regurgitate.dc, { record: { detail: `${swallower.displayName}: holding down what it swallowed (CON save)` } });
+      const roll = rollEnemySave(campaign.id, swallower, "con", regurgitate.dc, { record: { save: saveSaid("swallowed") } });
       if (roll.success) {
         lines.push(`${swallower.displayName} took ${amount} damage from inside ${when} and keeps it down (CON save ${roll.total} vs DC ${regurgitate.dc}).`);
         continue;

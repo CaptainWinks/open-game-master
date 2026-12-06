@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { capsFor, isErrorResponse, requireMember } from "@/lib/campaign-api";
 import { listSheets } from "@/lib/db/sheets";
-import { actingSheetFor } from "@/lib/character-seat";
+import { actingSheetFor, lentRefusal } from "@/lib/character-seat";
+import { borrows } from "@/lib/lent-character-logic";
 import { listRollsVisibleTo } from "@/lib/db/rolls";
 import { hiddenFromSeat } from "@/lib/table-delivery";
 import { rollExpression, type Advantage } from "@/lib/dice";
@@ -11,7 +12,7 @@ import { rollExtrasFor, spendRollCarriers } from "@/lib/dm/forced-save";
 import { resolveRollExpression, type RollArgs } from "@/lib/dm/rolls";
 import { moteAfterRoll, moteOf, type HeldMote } from "@/lib/dm/authored-mote";
 import { recordRoll } from "@/lib/dm/roll-record";
-import type { RollParts } from "@/lib/roll-parts";
+import type { RollParts, RollSaid } from "@/lib/roll-parts";
 import { refuseDuringBreak } from "@/lib/dm/table-break";
 import { ABILITIES } from "@/lib/schemas/sheet";
 
@@ -56,7 +57,9 @@ export async function GET(
   }
   const caps = capsFor(context);
   const ownedCharacterIds = listSheets(campaignId)
-    .filter((sheet) => sheet.userId === context.user.id)
+    // A character this player holds for another rolls in front of them,
+    // behind the screen included (issue 997).
+    .filter((sheet) => sheet.userId === context.user.id || borrows(sheet, context.user.id))
     .map((sheet) => sheet.id);
   return Response.json({
     rolls: hiddenFromSeat(campaignId, caps.fullMap, listRollsVisibleTo(campaignId, caps, ownedCharacterIds, 20)),
@@ -84,11 +87,18 @@ export async function POST(
   if (input.characterId && !sheet) {
     return Response.json({ error: "That is not one of your characters." }, { status: 404 });
   }
+  // A character somebody plays for its own player rolls from their hands.
+  const lent = lentRefusal(sheet, context.user.id);
+  if (lent) {
+    return Response.json({ error: lent }, { status: 409 });
+  }
 
   let expression: string;
   let kind: "skill_check" | "saving_throw" | "ability_check" | "custom" = "custom";
-  let detail = "";
-  let parts: RollParts | undefined;
+  // What the roll says of itself: loose dice from the tray say nothing, and
+  // a named check or save says what the resolver says it is, in fields that
+  // make its words (src/lib/dm/rolls.ts `said`).
+  let said: RollSaid<RollParts> = { detail: "" };
   let advantage: Advantage = "none";
   // What a named roll spends (a held Bardic Inspiration die, Guidance, a
   // Help), and a Creation bard's mote riding that die: settled once the dice
@@ -160,8 +170,7 @@ export async function POST(
       );
     }
     expression = resolved.expression;
-    detail = resolved.detail;
-    parts = resolved.parts;
+    said = resolved.said;
     spent = resolved.spendInspiration;
     mote = moteOf(sheet, spent);
   }
@@ -191,8 +200,7 @@ export async function POST(
     characterId: sheet?.id ?? null,
     requestedBy: dmSeat ? "dm" : "player",
     kind,
-    detail,
-    ...(parts ? { parts } : {}),
+    ...said,
     advantage,
     result,
     visibility: input.secret ? (dmSeat ? "dm" : "self") : "public",

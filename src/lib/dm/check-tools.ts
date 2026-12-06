@@ -1,4 +1,5 @@
 import { recordRoll } from "@/lib/dm/roll-record";
+import { checkParts, checkSaid, saidCheckParts, sheetTarget } from "@/lib/roll-parts";
 import { dungeonDelverNotices, hasDungeonDelver } from "@/lib/srd/feat-combat";
 import { CHECK_KEY_PROPERTIES, CHECK_SENSES, named, NONE } from "@/lib/dm/roll-about";
 import { CHECK_KEY_FIELDS } from "@/lib/dm/roll-args";
@@ -10,7 +11,8 @@ import type { DmTurn } from "@/lib/db/dm-turns";
 import { computeSheetDerived, SRD_SKILLS } from "@/lib/srd";
 import { dcForDifficulty, difficultyOfDc, normalizeDifficulty } from "@/lib/srd/dc";
 import { strictnessShift } from "@/lib/dm/safety-logic";
-import { resolveRollExpression, resolveSheetRef } from "@/lib/dm/rolls";
+import { resolveRollExpression, resolveSheetRef, rollsMade } from "@/lib/dm/rolls";
+import { getActiveEncounter } from "@/lib/db/encounters";
 import { itemCheckRiders } from "@/lib/srd/item-check-riders";
 import { heldDieWaits, rollExtrasFor, spendRollCarriers } from "@/lib/dm/forced-save";
 import { rollCharacterD20 } from "@/lib/dm/character-roll";
@@ -33,6 +35,9 @@ import { obscuredFor, silencedImmunity } from "@/lib/dm/zone-rules";
 import { senseCheckFailure } from "@/lib/srd/sense-checks";
 import { sightRotPenalty } from "@/lib/srd/afflictions";
 import { badArguments, type ToolError, type ToolResult } from "@/lib/dm/tool-errors";
+import { deedUnasked, swayUnasked } from "@/lib/dm/player-word";
+import { companionCheckRefusal } from "@/lib/dm/companion-question";
+import { deedCheck, swaySkill } from "@/lib/dm/player-word-logic";
 import { npcDeceiver, seeThroughActs } from "@/lib/dm/scheme-tools";
 
 // Two exploration-pillar tools that were pure narration before: a group skill
@@ -103,7 +108,7 @@ export const checkTools: ToolDef[] = [
     function: {
       name: "check_notice",
       description:
-        "Decide who PASSIVELY notices a hidden thing the party is not actively searching for. The unconscious notice nothing, and the pace and the light count for Perception.",
+        "Who PASSIVELY notices a hidden thing the party is not searching for; pace, light and unconsciousness count. A sneaking hero being seen is their Stealth roll instead.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -239,6 +244,21 @@ export function handleGroupCheck(
     return { error: "No valid characters for the group check; use characterIds from GAME STATE.", retry: true };
   }
   const kind = args.skill ? "skill_check" : "ability_check";
+  // A group's check is each participant's attempt, held to the words as
+  // request_roll holds one character's (invoke-roll.ts): a question sways
+  // no one and chooses no climb (issue 1189: "How do we get up there?" rolled
+  // the whole party's Athletics).
+  // Nor does a companion asked only what they can cast roll in place of the
+  // spell (issue 1214, companion-question.ts).
+  const unasked =
+    (swaySkill(args.skill)
+      ? targets.map((sheet) => swayUnasked(campaign.id, turn, sheet, args.skill)).find(Boolean)
+      : deedCheck({ kind, skill: args.skill, ability: args.ability })
+        ? deedUnasked(campaign.id, turn, targets, args.skill)
+        : null) ?? targets.map((sheet) => companionCheckRefusal(campaign, turn.id, getSheetById(sheet.id) ?? sheet)).find(Boolean);
+  if (unasked) {
+    return unasked;
+  }
   // A trait a participant holds that a field the model left unnamed would
   // call on, asked for before anyone rolls, as request_roll asks
   // (src/lib/srd/roll-keys.ts).
@@ -253,10 +273,10 @@ export function handleGroupCheck(
     }
     // The light a participant stands in decides a check by sight, read only
     // when the call names the sense (invoke-roll.ts asks request_roll alike).
-    const unlit = args.by === undefined ? targets.filter((sheet) => lightHangsOnSense(rollerLight(campaign.id, getSheetById(sheet.id) ?? sheet), args.skill, Boolean(dimLightSpares(sheet)))) : [];
+    const unlit = args.by === undefined ? targets.filter((sheet) => lightHangsOnSense(rollerLight(campaign.id, getSheetById(sheet.id) ?? sheet, args.seenIn), args.skill, Boolean(dimLightSpares(sheet)))) : [];
     if (unlit.length) {
       return {
-        error: `${unlit.map((sheet) => sheet.name).join(" and ")} ${unlit.length > 1 ? "stand" : "stands"} in dim light or darkness, which a check by sight reads. Name ${askedFields([{ field: "by", values: [...CHECK_SENSES] }])}, as the fiction is, and send the check again. Nothing was rolled.`,
+        error: `${unlit.map((sheet) => sheet.name).join(" and ")} ${unlit.length > 1 ? "stand" : "stands"} in dim light or darkness, which a check by sight reads. Name ${askedFields([{ field: "by", values: [...CHECK_SENSES] }])}, as the fiction is, and seenIn if what they look at lies in other light (a lit room seen from the dark), and send the check again. Nothing was rolled.`,
         retry: true,
       };
     }
@@ -286,7 +306,7 @@ export function handleGroupCheck(
     const resolved = resolveRollExpression(
       rollArgs,
       sheet,
-      { ...rollExtrasFor(campaign, sheet, rollArgs.kind), keepHeldDie: waits },
+      { ...rollExtrasFor(campaign, sheet, rollArgs.kind), ...(args.seenIn ? { light: rollerLight(campaign.id, sheet, args.seenIn) } : {}), keepHeldDie: waits },
     );
     if ("error" in resolved || "autoFail" in resolved) {
       // An auto-fail (paralysis) or an unresolvable skill counts as a failed
@@ -296,14 +316,16 @@ export function handleGroupCheck(
     }
     // An inspiration die or a held Help is spent by the roll it rides.
     spendRollCarriers(campaign.id, sheet.id, resolved.spendInspiration);
+    // "Aria: group stealth check", said in fields: the check is the skill or
+    // the ability the resolver says it is, by its id.
+    const parts = saidCheckParts(resolved.parts ?? checkParts({ ability: args.ability }), checkSaid("group"), sheetTarget(sheet));
     // Each player's own d20 (src/lib/dm/character-roll.ts): a seat on
     // physical dice rolls theirs (issue #896), and the group is settled once
     // every roll is in.
     const rolled = rollCharacterD20(campaign, sheet, {
       kind,
       expression: resolved.expression,
-      detail: `${sheet.name}: group ${args.skill ?? args.ability} check`,
-      parts: resolved.parts,
+      parts,
       dc: dc.dc,
       ...(args.reason ? { reason: args.reason } : {}),
       settleHeldDie: waits,
@@ -313,8 +335,7 @@ export function handleGroupCheck(
       characterId: sheet.id,
       requestedBy: "dm",
       kind,
-      detail: `${sheet.name}: group ${args.skill ?? args.ability} check`,
-      parts: resolved.parts,
+      parts,
       dc: dc.dc,
       result: rolled,
       turn,
@@ -407,6 +428,9 @@ function passiveModifier(
   const rot = sense === "insight" ? 0 : sightRotPenalty(sheet.conditions);
   return swing + (effect.effectBonus ?? 0) + items.bonus - rot;
 }
+
+export const OWN_STEALTH_NOTE =
+  "This settles only what the party notices. Whether a character of the party is seen or heard as they sneak or hide is their own Stealth: request_roll kind skill_check skill stealth, againstMonster naming who watches, before you narrate it.";
 
 export function handleCheckNotice(
   campaign: Campaign,
@@ -569,6 +593,12 @@ export function handleCheckNotice(
         : `applied says why some cannot notice it, and every other passive ${sense} is under DC ${dc.dc}`;
   // Whoever beat an NPC's act sees through it, and only their player is told.
   const seenThrough = deceiver && noticers.length ? seeThroughActs(campaign, turn, deceiver.name, noticers) : [];
+  // The party's passive scores decide what the party notices, never whether
+  // the party is noticed. A hero sneaking back into a searched bandit camp
+  // got two check_notice calls and no Stealth roll, and the narration let the
+  // sneak succeed (issue 1226). Out of a fight, until the turn has rolled a
+  // Stealth check, the result says where the sneak goes.
+  const ownStealth = turn.actor === "ai" && !getActiveEncounter(campaign.id) && !rollsMade(Array.isArray(turn.conversation) ? turn.conversation : [], sheets).some((roll) => roll.skill === "stealth");
   return {
     ok: true,
     sense,
@@ -581,6 +611,7 @@ export function handleCheckNotice(
     ...(contest ? { contest: `${contest.name} rolled ${contest.skill} ${contest.total}${contest.answering ? ": that is the DC." : `; a tie keeps it hidden, so the DC is ${contest.dc}.`}` } : {}),
     ...(shifts.length ? { applied: shifts } : {}),
     ...(seenThrough.length ? { seenThrough } : {}),
+    ...(ownStealth ? { ownStealth: OWN_STEALTH_NOTE } : {}),
     note: seenThrough.length
       ? `${seenThrough.join(" ")} Tell no one else: play the act on as before, and let those players decide what to do with it.`
       : anyNoticed

@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { rollCard } from "@/lib/dm/roll-card";
+import { wordedCard } from "@/lib/dm/roll-card";
+import { initiativeParts } from "@/lib/roll-parts";
 import { allocateSeq, campaignSeats, countPartySlots, type Campaign } from "@/lib/db/campaigns";
 import { createSheet, listSheets, markSheetAsCompanion, recordFormerSheetIds, setCompanionCommander } from "@/lib/db/sheets";
 import { defaultCommander } from "@/lib/dm/companion-command";
@@ -41,7 +42,7 @@ import { classGrantsFor, offeredBackgrounds, workshopClassIdNamed } from "@/lib/
 import { tableAuthors } from "@/lib/db/homebrew";
 import { abilityPriority, companionBackground, companionSkillPicks, skillIdOf } from "@/lib/srd/companion-build";
 import { startingKitFor } from "@/lib/srd/starting-kit";
-import { legalCompanionSheet } from "@/lib/dm/companion-level";
+import { legalCompanionSheet, settleCompanionPicks } from "@/lib/dm/companion-level";
 import { portraitStatus, queueCompanionPortrait } from "@/lib/portrait";
 import { settingClassIds } from "@/lib/classes";
 import { TOLD_GENDER_HELP, TOLD_GENDERS, toldGender } from "@/lib/gender";
@@ -49,6 +50,7 @@ import { attractionFromTold, TOLD_ATTRACTION } from "@/lib/attraction";
 import { companionNpcFor, lastingCompanion, rememberDepartingSheet } from "@/lib/db/companion-npcs";
 import { getNpcByName, type Npc } from "@/lib/db/npcs";
 import { returningCompanion, settleReturn } from "@/lib/dm/companion-return";
+import { rosterCompanion } from "@/lib/dm/authored-companion";
 import { presetFor, packFor } from "@/lib/worlds/preset";
 import { packIds } from "@/lib/worlds/reskin-logic";
 import {
@@ -334,9 +336,10 @@ export function handleAddCompanion(
   const cap =
     kind === "guest" ? campaign.gameSettings.maxGuests : campaign.gameSettings.maxCompanions;
   if (existing.length >= cap) {
-    const label = kind === "guest" ? "guest ally" : "companion";
+    const one = existing.length === 1;
+    const label = kind === "guest" ? (one ? "guest ally" : "guest allies") : one ? "companion" : "companions";
     return {
-      error: `The party already has ${existing.length} ${label}${existing.length === 1 ? "" : "s"} (limit ${cap}): ${existing.map((sheet) => sheet.name).join(", ")}. One is dismissed before another joins. Ask the players which.`,
+      error: `The party already has ${existing.length} ${label} (limit ${cap}): ${existing.map((sheet) => sheet.name).join(", ")}. One is dismissed before another joins. Ask the players which.`,
       retry: true,
     };
   }
@@ -357,6 +360,23 @@ export function handleAddCompanion(
         note: `They are back with the sheet they left with${back.leftAtLevel !== back.level ? `, brought from level ${back.leftAtLevel} to ${back.level}` : ""}, and every bond with them picks up where it stopped. ${hadEncounter ? "They have an initiative slot and a map token. " : ""}Narrate their return in their own voice.`,
       };
     }
+  }
+
+  // One the table's authors wrote for its Party roster joins as written (a guest ally is in no library).
+  const roster = kind === "party" ? rosterCompanion(campaign, args.name, args.level ?? partyAverageLevel(sheets)) : null;
+  if (roster && "error" in roster) {
+    return roster;
+  }
+  if (roster) {
+    const { sheet, hadEncounter } = finalizeNewCompanion(campaign, args.level ?? partyAverageLevel(sheets), roster.input, kind, args.personality, roster.libraryCharacterId);
+    return {
+      ok: true,
+      characterId: sheet.id,
+      name: sheet.name,
+      fromRoster: true,
+      summary: `${sheet.name} joins from the Party roster: a level ${sheet.level} ${classWords(sheet.class)}, as written. HP ${sheet.maxHp}, AC ${sheet.ac}.`,
+      note: `${hadEncounter ? "They have an initiative slot and a map token. " : ""}Their sheet is the one the roster holds; the class and personality sent were not needed. Introduce them in their own voice.`,
+    };
   }
 
   const preset = presetFor(campaign.gameSettings);
@@ -576,6 +596,8 @@ export function finalizeNewCompanion(
   const botUser = createCompanionUser(input.name);
   const created = createSheet(campaign.id, botUser.id, level, input, libraryCharacterId, { companion: true });
   const marked = markSheetAsCompanion(created.id, kind, personality) ?? created;
+  // The class features' picks it owes, a fighting style or invocations.
+  settleCompanionPicks(campaign, marked.id);
   // At a one-player table the AI runs, a party companion follows that player
   // in fights (src/lib/dm/companion-command.ts).
   const commanded = setCompanionCommander(marked.id, defaultCommander(campaign, kind)) ?? marked;
@@ -618,6 +640,9 @@ export function finalizeNewCompanion(
       personality,
       appearance: input.appearance,
       ancestry: input.racialChoices?.ancestry,
+      // A GM-written companion's backstory is its brief, already the
+      // personality; a built one's is its own.
+      backstory: input.backstory && input.backstory !== personality ? input.backstory : undefined,
     });
   }
 
@@ -625,7 +650,7 @@ export function finalizeNewCompanion(
   // exactly like add_enemies does for the other side.
   const encounter = getActiveEncounter(campaign.id);
   if (encounter) {
-    const initiative = rollCard(campaign, null, sheet.id, "initiative", "initiative", characterInitiativeExpression(campaign, sheet, abilityMod(sheet.abilities.dex)), null).total;
+    const initiative = wordedCard(campaign, null, sheet.id, "initiative", initiativeParts(), characterInitiativeExpression(campaign, sheet, abilityMod(sheet.abilities.dex)), null).total;
     const entry: OrderEntry = {
       kind: "pc",
       characterId: sheet.id,

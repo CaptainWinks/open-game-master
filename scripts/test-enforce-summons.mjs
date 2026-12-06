@@ -887,7 +887,7 @@ await test("GAME STATE shows a summoned creature with its attacks, who made it a
   const { world, sheets: [druid] } = await board([DRUID(["Conjure Animals"])], [{ x: 3, y: 4 }]);
   await world.invoke("cast_buff", { characterId: druid.id, spell: "Conjure Animals", level: 3, variant: "wolf" });
   const [wolf] = summonsOf(world, "Conjure Animals");
-  const text = describeSheet(world.sheet(wolf.id), "nobody", false);
+  const text = describeSheet(world.sheet(wolf.id), "nobody");
   assert.match(text, /Summoned Wolf/);
   assert.match(text, /Bite \+4 \(2d4\+2 piercing\)/);
   assert.match(text, /concentration/);
@@ -978,6 +978,48 @@ await test("Each summoned creature's stat block matches the content pack's SRD b
     compared += 1;
   }
   assert.ok(compared >= 110, `only ${compared} blocks compared`);
+});
+
+// A companion a feature keeps standing is made by the feature's own free spend
+// out of a fight (src/lib/dm/standing-summons.ts). GAME STATE showed one only
+// once it existed, so a Battle Smith made at 3rd level went without the
+// steel defender, its Deflect Attack and its Arcane Jolt until a player
+// thought to ask; a packmaster without the bonded beast the same.
+await test("A standing companion its holder has not made is named in GAME STATE until the feature's spend makes it.", async () => {
+  const { describeSheet } = await import("../src/lib/dm/prompt.ts");
+  const { STANDING_SUMMONS } = await import("../src/lib/dm/standing-summons.ts");
+  const { authoredSpendFor } = await import("../src/lib/srd/authored-effects.ts");
+  const world = await openWorld();
+  const holders = [
+    ["Steel Defender", world.addHero({ class: "artificer", subclass: "Battle Smith", level: 3, maxHp: 24 })],
+    ["Bonded Beast", world.addHero({ class: "packmaster", level: 1, maxHp: 12 })],
+  ];
+  for (const [name, hero] of holders) {
+    const owed = () => describeSheet(world.sheet(hero.id), "Ori").split("\n").filter((line) => line.startsWith(`  ${name}: `));
+    assert.equal(owed().length, 1, `${name} is owed`);
+    assert.match(owed()[0], new RegExp(`use_resource "${name}"`));
+    const made = await world.invoke("use_resource", { characterId: hero.id, resource: name, reason: "test" });
+    assert.equal(made.ok, true, made.error);
+    assert.deepEqual(owed(), [], `${name} made`);
+  }
+  // Each name is a spend some feature holds: a renamed feature would leave
+  // its line silent.
+  for (const name of STANDING_SUMMONS) {
+    const holder = { rigger: "Drone Companion", vermin_lord: "Favored of the Swarm", machinist: "Clockwork Familiar" };
+    const classId = Object.keys(holder).find((id) => holder[id] === name);
+    if (!classId) continue;
+    const hero = world.addHero({ class: classId, level: 11, maxHp: 80 });
+    // The feature as the class grants it, whichever path a build took.
+    if (!world.sheet(hero.id).features.some((feature) => feature.name === name)) {
+      world.patch(hero.id, { features: [...world.sheet(hero.id).features, { name, source: "class" }] });
+    }
+    assert.ok(authoredSpendFor(world.sheet(hero.id), name), `${classId} holds ${name}`);
+    assert.ok(describeSheet(world.sheet(hero.id), "Ori").includes(`  ${name}: `), `${name} is owed`);
+  }
+  // A character with no such feature is owed nothing.
+  const fighter = world.addHero({ class: "fighter", level: 5, maxHp: 44 });
+  assert.doesNotMatch(describeSheet(world.sheet(fighter.id), "Ori"), /has none out yet/);
+  world.close();
 });
 
 closeTables();

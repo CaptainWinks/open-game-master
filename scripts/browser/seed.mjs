@@ -930,6 +930,45 @@ const regionTables = {};
   }
 }
 
+// A table of three whose third player is away (scenario lent-character,
+// issue 997): the lead's Ilse, the player's Kara, and Dunmore, whose own
+// player never signs in. The lead hands Dunmore to somebody for the night.
+// One per viewport: the scenario changes who plays him.
+const LENT_TITLE = "The Empty Chair";
+const lentTables = {};
+{
+  const away = world.addUser("away");
+  for (const viewport of ["desktop", "phone"]) {
+    const table = campaigns.createCampaign(world.owner.id, {
+      title: `${LENT_TITLE} (${viewport})`,
+      description: "Three at the table, one of them away tonight.",
+      theme: "high-fantasy",
+      maxPlayers: 4,
+      startingLevel: 3,
+      difficulty: "normal",
+      gameSettings: { ttsEnabled: false },
+    });
+    for (const user of [player, away]) {
+      const seated = campaigns.joinByInviteCode(user.id, campaigns.getCampaignById(table.id).inviteCode);
+      if (seated.error) {
+        throw new Error(`${user.username} could not join ${table.title}: ${seated.error}`);
+      }
+    }
+    campaigns.setCampaignStatus(table.id, "active");
+    const ilse = sheets.createSheet(table.id, world.owner.id, 3, heroInput({ name: "Ilse Marrow", class: "cleric", level: 3 }));
+    const kara = sheets.createSheet(table.id, player.id, 3, heroInput({ name: "Kara Venn", class: "rogue", level: 3 }));
+    const dunmore = sheets.createSheet(table.id, away.id, 3, heroInput({ name: "Dunmore", class: "fighter", level: 3 }));
+    messages.insertCampaignMessage({
+      campaignId: table.id,
+      seq: campaigns.allocateSeq(table.id),
+      authorType: "dm",
+      speech: [],
+      content: "Rain on the shutters of the Gilded Heron. Three chairs at the corner table, and a map nobody has unrolled yet.",
+    });
+    lentTables[viewport] = { id: table.id, ilse: ilse.id, kara: kara.id, dunmore: dunmore.id, away: away.username };
+  }
+}
+
 for (const user of [world.owner, player, ...tourAccounts]) {
   setUserPassword(user.id, await hashPassword(PASSWORD), false);
 }
@@ -1246,6 +1285,164 @@ const enemyTurns = {};
     }
     maps.setTokenHidden(maps.getTokenByRef(board.id, unseen.id).id, true);
     enemyTurns[viewport] = { id: table.id, hero: hero.id, heroName: hero.name, seen: seen.displayName, unseen: unseen.displayName };
+  }
+}
+
+// A person's horror table in a fight with a monster the genre presents as a
+// person, per viewport: The Good Doctor fights as a werewolf and his token is
+// a person until the GM reveals him (reveal_enemy).
+const revealTables = {};
+{
+  const { invokeEngine } = await import("../../src/lib/dm/invoke.ts");
+  for (const viewport of ["desktop", "phone"]) {
+    const table = campaigns.createCampaign(world.owner.id, {
+      title: `Reveal Table (${viewport})`,
+      description: "A horror table whose doctor is not what he seems.",
+      theme: "horror",
+      maxPlayers: 6,
+      startingLevel: 5,
+      difficulty: "normal",
+      gameSettings: { ttsEnabled: false, dmMode: "human", genre: "horror" },
+    });
+    const seated = campaigns.joinByInviteCode(player.id, campaigns.getCampaignById(table.id).inviteCode);
+    if ("error" in seated) {
+      throw new Error(`could not seat the player at the reveal table: ${seated.error}`);
+    }
+    campaigns.setCampaignStatus(table.id, "active");
+    sheets.createSheet(table.id, player.id, 5, heroInput({ name: "Wren Hale", class: "fighter", level: 5 }));
+    const started = await invokeEngine(campaigns.getCampaignById(table.id), { kind: "human", userId: world.owner.id }, {
+      name: "start_encounter",
+      args: { enemies: [{ monster: "werewolf", name: "The Good Doctor", race: "human", gender: "male" }] },
+    });
+    if (!started.ok) {
+      throw new Error(`the reveal table's fight did not start: ${started.error}`);
+    }
+    revealTables[viewport] = { id: table.id, doctor: "The Good Doctor" };
+  }
+}
+
+// A person's horror table in a fight with a villain planned ahead in the
+// Cast, per viewport: Sister Anne has a stat block to fight with and a face
+// painted for her, and the table has neither met her nor heard her name. The
+// face stands in for one the image model painted: a picture the tree
+// already ships, so the scenario needs no image backend.
+const castPortraitTables = {};
+{
+  const { invokeEngine } = await import("../../src/lib/dm/invoke.ts");
+  const npcs = await import("../../src/lib/db/npcs.ts");
+  const encounterRows = await import("../../src/lib/db/encounters.ts");
+  const { normalizeNpcDraft } = await import("../../src/lib/npcs/forge.ts");
+  // A Cast portrait is a path under /uploads (src/lib/uploads.ts), so the
+  // stand-in is copied to where a painted or uploaded face is kept.
+  const portrait = "/uploads/seeded-cast-portrait.webp";
+  const publicDir = path.resolve(import.meta.dirname, "../../public");
+  fs.mkdirSync(path.join(publicDir, "uploads"), { recursive: true });
+  fs.copyFileSync(path.join(publicDir, "assets/placeholders/npc/horror-priest.webp"), path.join(publicDir, portrait));
+  // A second person, registered through the AI GM's own door (upsertNpc: a
+  // name and a look, no stat block) and fielded under his name.
+  const namedPortrait = "/uploads/seeded-cast-portrait-named.webp";
+  fs.copyFileSync(path.join(publicDir, "assets/placeholders/npc/horror-cult-elder.webp"), path.join(publicDir, namedPortrait));
+  for (const viewport of ["desktop", "phone"]) {
+    const table = campaigns.createCampaign(world.owner.id, {
+      title: `Cast Portrait Table (${viewport})`,
+      description: "A horror table whose sister was painted before the fight.",
+      theme: "horror",
+      maxPlayers: 6,
+      startingLevel: 8,
+      difficulty: "normal",
+      gameSettings: { ttsEnabled: false, dmMode: "human", genre: "horror" },
+    });
+    const seated = campaigns.joinByInviteCode(player.id, campaigns.getCampaignById(table.id).inviteCode);
+    if ("error" in seated) {
+      throw new Error(`could not seat the player at the cast portrait table: ${seated.error}`);
+    }
+    campaigns.setCampaignStatus(table.id, "active");
+    sheets.createSheet(table.id, player.id, 8, heroInput({ name: "Wren Hale", class: "fighter", level: 8 }));
+    const draft = normalizeNpcDraft({ name: "Sister Anne", attitude: "hostile", statBlock: "werewolf", race: "elf", gender: "Female" });
+    if (!("draft" in draft)) {
+      throw new Error(`the cast portrait table's villain was refused: ${draft.error}`);
+    }
+    const anne = npcs.createNpcFromDraft(table.id, draft.draft);
+    npcs.setNpcPortrait(anne.id, portrait);
+    const malk = npcs.upsertNpc({ campaignId: table.id, name: "Brother Malk", attitude: "hostile", race: "human", gender: "Male" });
+    npcs.setNpcPortrait(malk.id, namedPortrait);
+    const started = await invokeEngine(campaigns.getCampaignById(table.id), { kind: "human", userId: world.owner.id }, {
+      name: "start_encounter",
+      args: { enemies: [{ monster: "Sister Anne" }, { monster: "cultist", name: "Brother Malk" }] },
+    });
+    if (!started.ok) {
+      throw new Error(`the cast portrait table's fight did not start: ${started.error}`);
+    }
+    const fielded = encounterRows.listEnemies(encounterRows.getActiveEncounter(table.id).id);
+    const enemy = fielded.find((entry) => entry.npcId === anne.id);
+    if (!enemy) {
+      throw new Error("Sister Anne did not join the fight as her Cast record");
+    }
+    const named = fielded.find((entry) => entry.npcId === malk.id);
+    if (!named) {
+      throw new Error("Brother Malk, fielded under his name, did not join the fight as his Cast record");
+    }
+    castPortraitTables[viewport] = { id: table.id, name: "Sister Anne", npcId: anne.id, enemyId: enemy.id, portrait, namedEnemyId: named.id, namedPortrait };
+  }
+}
+
+// A person's table in a fight where two combatants are in another form, per
+// viewport: a druid with a portrait of her own who went into the fight as a
+// wolf (Wild Shape), and an ogre a Polymorph turned into a goat. The ogre's
+// swap is the two writes the cast makes on a failed save
+// (src/lib/dm/enemy-polymorph.ts), so the seed rolls no save and holds no
+// turn. The portrait stands in for an uploaded one, as the Cast's does above.
+const formTables = {};
+{
+  const { invokeEngine } = await import("../../src/lib/dm/invoke.ts");
+  const encounterRows = await import("../../src/lib/db/encounters.ts");
+  const { writeEnemyForm } = await import("../../src/lib/db/enemy-form.ts");
+  const { beastEnemyStats } = await import("../../src/lib/dm/enemy-polymorph-logic.ts");
+  const { layOnEnemy } = await import("../../src/lib/dm/spell-riders.ts");
+  const { findBeastForm } = await import("../../src/lib/srd/beast-forms.ts");
+  const portrait = "/uploads/seeded-druid-portrait.webp";
+  const publicDir = path.resolve(import.meta.dirname, "../../public");
+  fs.mkdirSync(path.join(publicDir, "uploads"), { recursive: true });
+  fs.copyFileSync(path.join(publicDir, "assets/placeholders/npc/horror-priest.webp"), path.join(publicDir, portrait));
+  for (const viewport of ["desktop", "phone"]) {
+    const table = campaigns.createCampaign(world.owner.id, {
+      title: `Form Table (${viewport})`,
+      description: "A table whose druid fights as a wolf and whose ogre was turned into a goat.",
+      theme: "high-fantasy",
+      maxPlayers: 6,
+      startingLevel: 4,
+      difficulty: "normal",
+      gameSettings: { ttsEnabled: false, dmMode: "human" },
+    });
+    const seated = campaigns.joinByInviteCode(player.id, campaigns.getCampaignById(table.id).inviteCode);
+    if ("error" in seated) {
+      throw new Error(`could not seat the player at the form table: ${seated.error}`);
+    }
+    campaigns.setCampaignStatus(table.id, "active");
+    const druid = sheets.createSheet(table.id, player.id, 4, heroInput({ name: "Wren Hale", class: "druid", level: 4, portrait: { url: portrait } }));
+    // A second hero, so one ogre is within the party's budget.
+    sheets.createSheet(table.id, world.owner.id, 4, heroInput({ name: "Kell Brand", class: "fighter", level: 4 }));
+    const gm = { kind: "human", userId: world.owner.id };
+    const shaped = await invokeEngine(campaigns.getCampaignById(table.id), gm, {
+      name: "use_resource",
+      args: { characterId: druid.id, resource: "Wild Shape", form: "wolf" },
+    });
+    if (!shaped.ok) {
+      throw new Error(`the form table's druid did not take the wolf's shape: ${shaped.error}`);
+    }
+    const started = await invokeEngine(campaigns.getCampaignById(table.id), gm, {
+      name: "start_encounter",
+      args: { enemies: [{ monster: "ogre" }] },
+    });
+    if (!started.ok) {
+      throw new Error(`the form table's fight did not start: ${started.error}`);
+    }
+    const [ogre] = encounterRows.listEnemies(encounterRows.getActiveEncounter(table.id).id);
+    writeEnemyForm(ogre.id, beastEnemyStats(findBeastForm("goat"), ogre.stats, "Polymorph", { ac: ogre.ac, maxHp: ogre.maxHp, currentHp: ogre.currentHp }));
+    if (!layOnEnemy(ogre.id, [["polymorphed", { rounds: 600, spell: "Polymorph" }]]).length) {
+      throw new Error("the form table's ogre did not take the polymorphed condition");
+    }
+    formTables[viewport] = { id: table.id, druidId: druid.id, enemyId: ogre.id, portrait };
   }
 }
 
@@ -2888,6 +3085,30 @@ for (const viewport of ["desktop", "phone"]) {
   portentTables[viewport] = { id: table.id, hero: hero.id };
 }
 
+// Who rolls a player's dice (src/lib/dice/held-rolls.ts): a table the player
+// runs, the lead's fighter on the server's dice until the scenario chooses
+// otherwise in the dice picker.
+const DIGITAL_DICE_TITLE = "Dice in Hand";
+const digitalDiceTables = {};
+for (const viewport of ["desktop", "phone"]) {
+  const table = campaigns.createCampaign(player.id, {
+    title: `${DIGITAL_DICE_TITLE} (${viewport})`,
+    description: "A gate that will not lift.",
+    theme: "high-fantasy",
+    maxPlayers: 6,
+    startingLevel: 3,
+    difficulty: "normal",
+    gameSettings: { ttsEnabled: false, dmMode: "human", dicePolicy: "real_allowed" },
+  });
+  const seated = campaigns.joinByInviteCode(world.owner.id, campaigns.getCampaignById(table.id).inviteCode);
+  if ("error" in seated) {
+    throw new Error(`could not seat the lead at the dice table: ${seated.error}`);
+  }
+  campaigns.setCampaignStatus(table.id, "active");
+  const hero = sheets.createSheet(table.id, world.owner.id, 3, heroInput({ name: "Brakka Stone", class: "fighter", level: 3 }));
+  digitalDiceTables[viewport] = { id: table.id, hero: hero.id };
+}
+
 // Watching a fight for Portent (src/lib/dm/foresight.ts): a table the AI GM
 // runs with the player steering, in a fight with one goblin, where the lead's
 // Divination wizard holds two numbers. The stops come in the AI's turns, so
@@ -3482,6 +3703,31 @@ const voiceTable = campaigns.createCampaign(world.owner.id, {
 });
 campaigns.joinByInviteCode(player.id, voiceTable.inviteCode);
 
+// Issue 1186: a lobby with voice on, the player seated with a ready hero and
+// the lead without one yet, for the call held through the character builder
+// and into play (scenario voice-builder). One per viewport, because the
+// scenario starts the adventure.
+const VOICE_BUILDER_TITLE = "Voice Builder Table";
+const voiceBuilderTables = {};
+for (const viewport of ["desktop", "phone"]) {
+  const table = campaigns.createCampaign(world.owner.id, {
+    title: `${VOICE_BUILDER_TITLE} (${viewport})`,
+    description: "A table that talks while it builds.",
+    theme: "high-fantasy",
+    maxPlayers: 4,
+    startingLevel: 1,
+    difficulty: "normal",
+    gameSettings: { ttsEnabled: false, voice: { enabled: true, transcribe: false } },
+  });
+  const seated = campaigns.joinByInviteCode(player.id, table.inviteCode);
+  if ("error" in seated) {
+    throw new Error(`could not seat the player at the voice builder table: ${seated.error}`);
+  }
+  sheets.createSheet(table.id, player.id, 1, heroInput({ name: "Wren Hale", class: "rogue", level: 1 }));
+  campaigns.setMemberReady(table.id, player.id, true);
+  voiceBuilderTables[viewport] = table.id;
+}
+
 // Audit 2026-10-26 K01: a quiet table whose music, takes and stings are
 // heard one after another (scenario ambience-takes).
 const SOUND_TITLE = "Sound Table";
@@ -3590,6 +3836,103 @@ for (const viewport of ["desktop", "phone"]) {
     content: "Ilsa falls on the barrow road, and the wights fall back into the dark. Oren kneels beside her.",
   });
   fallenTables[viewport] = table.id;
+}
+
+// A table well into its story that the lead joins while it is in play (the
+// story-so-far scenario): four closed chapters over two acts, the first act
+// ended with its recap, a fifth chapter open, and the lead a member with no
+// hero yet. The player runs it, so the lead comes in by the invite code as
+// any newcomer does. Nothing in the scenario changes it: one for both
+// viewports.
+const STORY_SO_FAR_TITLE = "The Lantern Road";
+const storySoFarTable = campaigns.createCampaign(player.id, {
+  title: STORY_SO_FAR_TITLE,
+  description: "A long road north, already four chapters old.",
+  theme: "high-fantasy",
+  maxPlayers: 4,
+  startingLevel: 3,
+  difficulty: "normal",
+  gameSettings: { ttsEnabled: false, midGameJoinOpen: true },
+});
+{
+  const chapterRows = await import("../../src/lib/db/chapters.ts");
+  const arcLogic = await import("../../src/lib/dm/arc-logic.ts");
+  const tableId = storySoFarTable.id;
+  campaigns.setCampaignStatus(tableId, "active");
+  sheets.createSheet(tableId, player.id, 3, heroInput({ name: "Maren Voss", class: "ranger", level: 3 }));
+  const narrate = (content) =>
+    messages.insertCampaignMessage({ campaignId: tableId, seq: campaigns.allocateSeq(tableId), authorType: "dm", speech: [], content }).seq;
+  const closed = [
+    {
+      act: 1,
+      title: "The Toll at Harrow Bridge",
+      line: "The warden of Harrow Bridge names his price: a song, sung true, for each traveller who crosses.",
+      summary: "Maren reached Harrow Bridge with the lantern-maker's letter and found the warden taking tolls in songs. She paid with her mother's lullaby and learned that the lanterns along the north road had been going out one by one.",
+      highlights: ["Maren paid the bridge toll with her mother's lullaby."],
+    },
+    {
+      act: 1,
+      title: "Nine Dark Lanterns",
+      line: "The ninth lantern post stands cold. Something has scraped the glass clean from the inside.",
+      summary: "North of the bridge Maren counted nine dead lanterns and tracked the thing that emptied them to a culvert under the road. It fled from her torch, and it left a child's shoe behind.",
+      highlights: ["Maren found a child's shoe where the lantern-eater had nested."],
+    },
+    {
+      act: 2,
+      title: "The Chandler's Daughter",
+      line: "In Tallow Row the chandler will not say her daughter's name, and every window is shuttered by noon.",
+      summary: "In Tallow Row the chandler admitted that her daughter Wick had walked out with the last lit lantern eleven nights ago. The town had agreed not to speak of it.",
+      highlights: ["The chandler admitted her daughter Wick took the last lit lantern north."],
+    },
+    {
+      act: 2,
+      title: "What the Fen Keeps",
+      line: "The fen takes the road a mile past the last house. A single light moves out on the water.",
+      summary:
+        "Maren followed Wick's light into the fen and found the girl alive, tending a ring of stolen flames around a drowned shrine. Wick would not leave: the lights, she said, were all that kept *the sleeper* under the water asleep.\n\nMaren promised to find another way to keep it sleeping, and Wick gave her three nights before she lit the last lantern for good.",
+      highlights: ["Wick is alive, and keeping something asleep under the fen.", "Maren has three nights to find another way."],
+    },
+  ];
+  for (const entry of closed) {
+    narrate(entry.line);
+    const seqEnd = narrate("The road waits to see what Maren does next.");
+    chapterRows.closeChapterRow(chapterRows.ensureOpenChapter(tableId).id, {
+      title: entry.title,
+      summary: entry.summary,
+      highlights: entry.highlights,
+      seqEnd,
+      act: entry.act,
+      saga: 1,
+    });
+  }
+  const open = chapterRows.ensureOpenChapter(tableId);
+  chapterRows.setChapterAct(open.id, 2, 1);
+  campaigns.setStoryArc(
+    tableId,
+    arcLogic.normalizeStoryArc({
+      premise: "STORY-SECRET the sleeper under the fen is the lantern-maker's first apprentice.",
+      antagonist: "STORY-SECRET the lantern-maker",
+      acts: 2,
+      beats: [
+        { text: "STORY-SECRET the dark lanterns lead north", status: "done", act: 1 },
+        { text: "STORY-SECRET the sleeper stirs", status: "active", act: 2 },
+      ],
+      actRecaps: [
+        {
+          act: 1,
+          sagaIndex: 1,
+          title: "The Dark Road",
+          recap: "You carried the lantern-maker's letter north, paid the warden of Harrow Bridge in song, and found the road's lanterns emptied one by one by something that fears fire.",
+        },
+      ],
+    }),
+  );
+  narrate("First night of three. Back in Tallow Row the chandler has every candle in the shop burning, and a stranger is waiting at her counter.");
+  narrate("The stranger turns as the door opens. Rain runs from a hood the colour of lamp oil.");
+  const cameIn = campaigns.joinByInviteCode(world.owner.id, campaigns.getCampaignById(tableId).inviteCode);
+  if ("error" in cameIn) {
+    throw new Error(`could not bring the lead into ${STORY_SO_FAR_TITLE} in play: ${cameIn.error}`);
+  }
 }
 
 // Issue #622: a hero lies dying outside a fight at a person's table. The GM
@@ -4491,6 +4834,30 @@ const bench2Titles = {};
     turnOf(table, maren.id);
     bench2.mountCard[viewport] = { id: table.id, rider: maps.getTokenByRef(board.id, maren.id).id, steed: { id: steed.id, name: steed.name } };
   }
+  // autofail-line (153): a human on an unlit board, asked by the AI GM for a
+  // Perception check by sight, fails it with no dice, and the engine's own
+  // line says so where the card would have been. One table per viewport.
+  bench2.autofail = {};
+  for (const viewport of ["desktop", "phone"]) {
+    const table = tableFor(`Dark Peek Table (${viewport})`, world.owner, player);
+    const wren = sheets.createSheet(table.id, world.owner.id, 5, heroInput({ name: "Wren Ashby", class: "fighter", race: "human", level: 5, maxHp: 44 }));
+    const { board, rows, place } = await fightAt(table, world.owner, [{ monster: "goblin", count: 1 }]);
+    [[wren.id, -2, 0], [named(rows, "goblin").id, 5, 0]].forEach(([refId, dx, dy]) => place(refId, dx, dy));
+    maps.setBattleMapOutdoors(board.id, false);
+    getDatabase().prepare(`UPDATE battle_maps SET ambient = 'dark', lights_json = '[]', zones_json = '[]' WHERE id = ?`).run(board.id);
+    for (const token of maps.listTokens(board.id)) {
+      maps.setTokenLight(token.id, 0);
+    }
+    const { clearLitTilesCache } = await import("../../src/lib/battlemap/lit-cache.ts");
+    clearLitTilesCache();
+    turnOf(table, wren.id);
+    const turn = createDmTurn(table.id, [], "ai");
+    const peek = await invokeEngine(campaigns.getCampaignById(table.id), { kind: "ai", turnId: turn.id }, { name: "request_roll", args: { characterId: wren.id, kind: "skill_check", skill: "perception", by: "sight", difficulty: "moderate", reason: "the chamber past the gap" } });
+    if (!peek.ok || !(peek.result?.autoFailed ?? peek.autoFailed)) {
+      throw new Error(`Wren's look in the dark did not fail outright: ${JSON.stringify(peek).slice(0, 300)}`);
+    }
+    bench2.autofail[viewport] = { id: table.id, name: wren.name };
+  }
   // hand-share (140): the turn of a companion the lead commands, on the
   // lead's own board. On a short board the turn's heading gives way, and the
   // plate still has to say whose stats it shows.
@@ -4550,6 +4917,47 @@ const bench2Titles = {};
     turnOf(table, scout.id);
     const pick = (enemy) => ({ id: enemy.id, name: enemy.displayName });
     bench2.saddle[viewport] = { id: table.id, scout: pick(scout), wolf: pick(wolf), lancer: pick(lancer), horse: pick(horse) };
+  }
+  // mounted-pair-plate (152): a table the player runs, the lead a player at
+  // it, so the plate is read as the party reads it. A goblin on a wolf, the
+  // goblin unhurt and the wolf at a third of its hit points and prone; a
+  // goblin on a Large warhorse with five conditions between the two; the
+  // lead's fighter on a warhorse on record; a paladin on the warhorse Find
+  // Steed made, hurt and poisoned. The lead's turn.
+  bench2.pairPlate = {};
+  for (const viewport of ["desktop", "phone"]) {
+    const { caster } = await import("../lib/enforce-spell-kit.mjs");
+    const table = tableFor(`Pair Plate Table (${viewport})`, player, world.owner);
+    const mara = sheets.createSheet(table.id, world.owner.id, 5, heroInput({ name: "Mara Voss", class: "fighter", level: 5, maxHp: 44 }));
+    const maren = sheets.createSheet(table.id, player.id, 5, heroInput({ name: "Maren Holt", maxHp: 44, ...caster("paladin", "cha", ["Find Steed"], [], 5, { speed: 30 }) }));
+    const cast = await invokeEngine(campaigns.getCampaignById(table.id), { kind: "human", userId: player.id }, { name: "cast_buff", args: { characterId: maren.id, spell: "Find Steed", level: 2, variant: "warhorse" } });
+    if (!cast.ok) {
+      throw new Error(`Maren's steed did not come: ${cast.error}`);
+    }
+    const steed = sheets.listSheets(table.id).find((sheet) => sheet.summon?.casterId === maren.id);
+    const { rows, place } = await fightAt(table, player, [{ monster: "goblin", mount: "wolf" }, { monster: "goblin", mount: "warhorse" }]);
+    const pairOn = (slug) => {
+      const mount = named(rows, slug);
+      const rider = rows.find((enemy) => enemy.ridesEnemyId === mount.id) ?? (() => { throw new Error(`no rider on a ${slug}`); })();
+      return { rider: { id: rider.id, name: rider.displayName }, mount: { id: mount.id, name: mount.displayName } };
+    };
+    const [wolf, horse] = [pairOn("wolf"), pairOn("warhorse")];
+    [[mara.id, -5, -2], [maren.id, -5, 2], [steed.id, -4, 2], [wolf.rider.id, 0, -1], [horse.rider.id, 2, 2]].forEach(([refId, dx, dy]) => place(refId, dx, dy));
+    for (const [rider, mountName] of [[mara, "Warhorse"], [maren, steed.name]]) {
+      turnOf(table, rider.id);
+      const up = await invokeEngine(campaigns.getCampaignById(table.id), { kind: "human", userId: player.id }, { name: "mount_up", args: { characterId: rider.id, mount: mountName } });
+      if (!up.ok) {
+        throw new Error(`${rider.name} did not mount: ${up.error}`);
+      }
+    }
+    const setFoe = (id, hp, conditions) => getDatabase().prepare("UPDATE encounter_enemies SET max_hp = 60, current_hp = ?, conditions_json = ? WHERE id = ?").run(hp, JSON.stringify(conditions), id);
+    setFoe(wolf.rider.id, 60, []);
+    setFoe(wolf.mount.id, 20, ["prone"]);
+    setFoe(horse.rider.id, 40, ["frightened", "poisoned"]);
+    setFoe(horse.mount.id, 10, ["restrained", "blinded", "deafened"]);
+    sheets.patchSheet(steed.id, { currentHp: Math.max(1, Math.floor(steed.maxHp / 3)), conditions: ["poisoned"] });
+    turnOf(table, mara.id);
+    bench2.pairPlate[viewport] = { id: table.id, wolf, horse, mara: mara.name, mount: "Warhorse", maren: maren.name, steed: steed.name };
   }
 }
 
@@ -4725,6 +5133,8 @@ const creatorAudit = {};
 const ids = {
   creatorAudit,
   fallenTables,
+  storySoFarTableId: storySoFarTable.id,
+  lentTables,
   clockTables,
   auditFields,
   audit1116,
@@ -4754,6 +5164,7 @@ const ids = {
   skippedTables,
   attractionTables,
   portentTables,
+  digitalDiceTables,
   watchTables,
   starTables,
   heldTurnTables,
@@ -4825,6 +5236,9 @@ const ids = {
   longOpening,
   fightInBuilding,
   enemyTurns,
+  revealTables,
+  castPortraitTables,
+  formTables,
   enemyMoves,
   levelTableId: levelTable.id,
   secretsTableId: secretsTable.id,
@@ -4832,6 +5246,7 @@ const ids = {
   commandTableId: commandTable.id,
   replayTableId: replayTable.id,
   voiceTableId: voiceTable.id,
+  voiceBuilderTables,
   soundTableId: soundTable.id,
   courting,
   conscience,
@@ -4863,6 +5278,7 @@ const ids = {
     [commandTable.id]: COMMAND_TITLE,
     [replayTable.id]: REPLAY_TITLE,
     [voiceTable.id]: VOICE_TITLE,
+    ...Object.fromEntries(Object.entries(voiceBuilderTables).map(([viewport, id]) => [id, `${VOICE_BUILDER_TITLE} (${viewport})`])),
     [soundTable.id]: SOUND_TITLE,
     ...Object.fromEntries(Object.entries(courting).map(([viewport, table]) => [table.id, `${COURTING_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.entries(conscience).map(([viewport, table]) => [table.id, `${CONSCIENCE_TITLE} (${viewport})`])),
@@ -4873,6 +5289,8 @@ const ids = {
     ...Object.fromEntries(Object.entries(farScout).map(([viewport, table]) => [table.id, `${FAR_SCOUT_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.values(weekly).map((table) => [table.id, table.title])),
     ...Object.fromEntries(Object.entries(fallenTables).map(([viewport, id]) => [id, `The Fallen Watch (${viewport})`])),
+    [storySoFarTable.id]: STORY_SO_FAR_TITLE,
+    ...Object.fromEntries(Object.entries(lentTables).map(([viewport, table]) => [table.id, `${LENT_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.entries(clockTables).map(([viewport, table]) => [table.id, `Clock Table (${viewport})`])),
     ...Object.fromEntries(Object.entries(auditFields).map(([viewport, table]) => [table.id, `Audit Fields Table (${viewport})`])),
     ...audit1116Titles,
@@ -4897,6 +5315,7 @@ const ids = {
     ...Object.fromEntries(Object.entries(skippedTables).map(([viewport, table]) => [table.id, `${SKIPPED_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.entries(attractionTables).map(([viewport, table]) => [table.id, `${ATTRACTION_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.entries(portentTables).map(([viewport, table]) => [table.id, `${PORTENT_TITLE} (${viewport})`])),
+    ...Object.fromEntries(Object.entries(digitalDiceTables).map(([viewport, table]) => [table.id, `${DIGITAL_DICE_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.entries(watchTables).map(([viewport, table]) => [table.id, `${WATCH_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.entries(starTables).map(([viewport, table]) => [table.id, `${STAR_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.entries(heldTurnTables).map(([viewport, table]) => [table.id, `${HELD_TURN_TITLE} (${viewport})`])),
@@ -4933,6 +5352,9 @@ const ids = {
     ...Object.fromEntries(Object.entries(spotlightTables).map(([viewport, id]) => [id, `${SPOTLIGHT_TITLE} (${viewport})`])),
     ...Object.fromEntries(Object.entries(directed).map(([viewport, table]) => [table.id, `Directed Table (${viewport})`])),
     ...Object.fromEntries(Object.entries(enemyTurns).map(([viewport, table]) => [table.id, `Enemy Turn Table (${viewport})`])),
+    ...Object.fromEntries(Object.entries(revealTables).map(([viewport, table]) => [table.id, `Reveal Table (${viewport})`])),
+    ...Object.fromEntries(Object.entries(castPortraitTables).map(([viewport, table]) => [table.id, `Cast Portrait Table (${viewport})`])),
+    ...Object.fromEntries(Object.entries(formTables).map(([viewport, table]) => [table.id, `Form Table (${viewport})`])),
     ...Object.fromEntries(Object.entries(enemyMoves).map(([viewport, table]) => [table.id, `Enemy Moves Table (${viewport})`])),
     ...Object.fromEntries(Object.entries(dominate).flatMap(([viewport, table]) => [[table.id, `Dominate Table (${viewport})`], [table.heldId, `Held Table (${viewport})`]])),
   },

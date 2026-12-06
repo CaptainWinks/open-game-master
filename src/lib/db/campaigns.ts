@@ -1,5 +1,6 @@
 import { randomInt } from "node:crypto";
 import { getDatabase, nowIso, parseJson } from "@/lib/db/core";
+import { diceFlagsOf, readDiceChoices, type DiceChoices } from "@/lib/dice/held-rolls";
 import { normalizeSettings, scrubStorySettings } from "@/lib/db/settings";
 import { configuredDefaultStorySettings } from "@/lib/runtime-defaults";
 import { normalizeGameSettings, type GameSettings, type TableLanguage } from "@/lib/schemas/game-settings";
@@ -40,6 +41,12 @@ export type SpotlightFloor = {
   prompt: string;
   // Releases only when every spotlighted user appears here.
   respondedUserIds: string[];
+  // Under "All active" (gameSettings.multiCharacter) the characters named,
+  // each answering for itself, as one player may field several of them
+  // (issue 1185, src/lib/dm/spotlight-logic.ts). The spotlight then releases
+  // once every one of these has answered; absent elsewhere.
+  characterIds?: string[];
+  respondedCharacterIds?: string[];
 };
 // Active combat: the floor follows the initiative order. userIds is the
 // current-turn PC's player; the order itself lives on the encounter row and
@@ -182,11 +189,20 @@ function normalizeSpotlight(raw: unknown): SpotlightFloor | null {
           (id) => typeof id === "string" && floor.userIds.includes(id),
         )
       : [];
+    const characterIds = Array.isArray(floor.characterIds) ? floor.characterIds.filter((id) => typeof id === "string") : [];
     return {
       mode: "spotlight",
       userIds: floor.userIds,
       prompt: String(floor.prompt ?? ""),
       respondedUserIds: responded,
+      ...(characterIds.length
+        ? {
+            characterIds,
+            respondedCharacterIds: Array.isArray(floor.respondedCharacterIds)
+              ? floor.respondedCharacterIds.filter((id) => typeof id === "string" && characterIds.includes(id))
+              : [],
+          }
+        : {}),
     };
   }
   return null;
@@ -527,11 +543,17 @@ function storedPartyOrder(raw: string | null): string[] {
   return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
 }
 
+// The player's own choice of dice by kind of roll, or null until they make
+// one (src/lib/dice/held-rolls.ts).
+export function storedDiceRolls(raw: string | null | undefined): DiceChoices | null {
+  return raw ? readDiceChoices(parseJson<unknown>(raw, null)) : null;
+}
+
 export function listMembers(campaignId: string): CampaignMember[] {
   const rows = getDatabase()
     .prepare(
       `
-        SELECT m.user_id, u.username, u.avatar_json, m.role, m.ready, m.use_real_dice, m.hold_rolls, m.muted, m.active_character_id, m.party_order_json, m.joined_at
+        SELECT m.user_id, u.username, u.avatar_json, m.role, m.ready, m.use_real_dice, m.hold_rolls, m.dice_rolls_json, m.muted, m.active_character_id, m.party_order_json, m.joined_at
         FROM campaign_members m
         JOIN users u ON u.id = m.user_id
         WHERE m.campaign_id = ?
@@ -546,13 +568,16 @@ export function listMembers(campaignId: string): CampaignMember[] {
     ready: number;
     use_real_dice: number;
     hold_rolls: number;
+    dice_rolls_json: string | null;
     muted: number;
     active_character_id: string | null;
     party_order_json: string | null;
     joined_at: string;
   }>;
 
-  return rows.map((row) => ({
+  return rows.map((row) => {
+    const diceRolls = storedDiceRolls(row.dice_rolls_json);
+    return {
     userId: row.user_id,
     username: row.username,
     avatar: parseJson<{ url: string } | null>(row.avatar_json, null),
@@ -560,11 +585,13 @@ export function listMembers(campaignId: string): CampaignMember[] {
     ready: Boolean(row.ready),
     useRealDice: Boolean(row.use_real_dice),
     holdRolls: Boolean(row.hold_rolls),
+    ...(diceRolls ? { diceRolls } : {}),
     muted: Boolean(row.muted),
     activeCharacterId: String(row.active_character_id ?? ""),
     partyOrder: storedPartyOrder(row.party_order_json),
     joinedAt: row.joined_at,
-  }));
+    };
+  });
 }
 
 export function getMember(campaignId: string, userId: string): CampaignMember | null {
@@ -943,6 +970,11 @@ export function setHumanDm(campaignId: string, userId: string | null): boolean {
     nowIso(),
     campaignId,
   );
+  // A GM seat holds no party slot, so it plays nobody's character for them
+  // (issue 997, src/lib/lent-character-logic.ts): what they held goes back.
+  if (userId) {
+    db.prepare(`UPDATE character_sheets SET played_by = NULL WHERE campaign_id = ? AND played_by = ?`).run(campaignId, userId);
+  }
   return true;
 }
 
@@ -961,6 +993,11 @@ export function setAssistantDm(campaignId: string, userId: string | null): boole
     nowIso(),
     campaignId,
   );
+  // A GM seat holds no party slot, so it plays nobody's character for them
+  // (issue 997, src/lib/lent-character-logic.ts): what they held goes back.
+  if (userId) {
+    db.prepare(`UPDATE character_sheets SET played_by = NULL WHERE campaign_id = ? AND played_by = ?`).run(campaignId, userId);
+  }
   return true;
 }
 
@@ -1021,6 +1058,18 @@ export function setMemberPartyOrder(campaignId: string, userId: string, order: r
   getDatabase()
     .prepare(`UPDATE campaign_members SET party_order_json = ? WHERE campaign_id = ? AND user_id = ?`)
     .run(order.length ? JSON.stringify(order) : "", campaignId, userId);
+  touchCampaign(campaignId);
+}
+
+// Who throws each kind of this player's rolls. The two flags are written
+// with it, so a screen older than the picker (and every reader of the
+// columns) sees what the choice comes to: physical when any kind is, held
+// when any kind is digital.
+export function setMemberDiceRolls(campaignId: string, userId: string, choices: DiceChoices) {
+  const flags = diceFlagsOf(choices);
+  getDatabase()
+    .prepare(`UPDATE campaign_members SET dice_rolls_json = ?, use_real_dice = ?, hold_rolls = ? WHERE campaign_id = ? AND user_id = ?`)
+    .run(JSON.stringify(choices), flags.useRealDice ? 1 : 0, flags.holdRolls ? 1 : 0, campaignId, userId);
   touchCampaign(campaignId);
 }
 

@@ -7,7 +7,7 @@ import { GameIcon } from "@/components/ui/GameIcon";
 import { spellGlyphIcon } from "@/lib/battlemap/spell-glyph-table";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
-import { PIXEL_ICONS, ui } from "@/lib/ui";
+import { ui } from "@/lib/ui";
 import { PageSection, PageShell } from "@/components/PageShell";
 import { EmptyState } from "@/components/EmptyState";
 import { InfoDialog } from "@/components/ui/InfoDialog";
@@ -25,7 +25,7 @@ import { CategoryRail } from "@/app/reference/CategoryRail";
 import { ResultBadges, type BadgeRow } from "@/app/reference/ResultBadges";
 import { needsNote } from "@/lib/content/levelup-logic";
 import { MAX_COMPARE, type CompareKind } from "@/lib/reference/compare";
-import { textKey } from "@/lib/language/text-logic";
+import { nameSearch } from "@/lib/language/text-logic";
 import { useLocale, useT } from "@/lib/locale";
 import { contentName } from "@/lib/content/names";
 import type { MessageKey } from "@/lib/messages-logic";
@@ -182,14 +182,8 @@ export default function ReferencePage() {
 
   const terms = glossaryTerms();
   const filteredTerms = useMemo(() => {
-    const needle = textKey(query);
-    if (!needle) {
-      return terms;
-    }
-    return terms.filter(
-      (term) =>
-        textKey(term.term).includes(needle) || textKey(term.fr ?? "").includes(needle) || textKey(term.short).includes(needle),
-    );
+    const found = nameSearch(query);
+    return terms.filter((term) => found(term.term, term.fr ?? "", term.short) !== null);
   }, [terms, query]);
 
   useEffect(() => {
@@ -344,7 +338,6 @@ export default function ReferencePage() {
 
   return (
     <PageShell
-      icon={PIXEL_ICONS.support}
       glyph="tab-reference"
       title={t("Rules reference")}
       blurb={t("Look something up, line things up side by side, run the numbers, or ask.")}

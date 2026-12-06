@@ -4,6 +4,7 @@
 // (src/lib/dm/afflictions.ts, src/lib/dm/lifestyle.ts).
 
 import { recordRoll } from "@/lib/dm/roll-record";
+import { forcedSaveParts, saveParts, sheetTarget, type SaveSaid, type WordedParts } from "@/lib/roll-parts";
 import type { SystemGlyph } from "@/lib/system-glyphs";
 import { allocateSeq, type Campaign } from "@/lib/db/campaigns";
 import { getClock, setClock } from "@/lib/db/clock";
@@ -89,7 +90,9 @@ export type SaveOutcome = { success: boolean; total: number; failBy: number; aut
 export function characterSave(
   campaign: Campaign,
   sheet: CharacterSheet,
-  input: { ability: Ability; dc: number; detail: string; against?: SaveAgainstValue; advantage?: boolean },
+  // Its words: what the site says of the save in fields (`said`, issue
+  // #1064, src/lib/roll-parts.ts saveSaid). No caller writes a sentence.
+  input: { ability: Ability; dc: number; against?: SaveAgainstValue; advantage?: boolean; said: SaveSaid },
 ): SaveOutcome {
   const args = {
     kind: "saving_throw",
@@ -109,29 +112,30 @@ export function characterSave(
   spendRollCarriers(campaign.id, sheet.id, resolved.spendInspiration);
   // The player's own save (src/lib/dm/character-roll.ts; WAVE1 R5): on
   // physical dice they roll it.
-  const outcome = rollCharacterD20(campaign, sheet, { kind: "saving_throw", expression: resolved.expression, detail: input.detail, parts: resolved.parts, dc: input.dc, settleHeldDie: waits });
+  const parts = forcedSaveParts(resolved.parts ?? saveParts(input.ability), input.said, input.said.named ? sheetTarget(sheet) : null);
+  const outcome = rollCharacterD20(campaign, sheet, { kind: "saving_throw", expression: resolved.expression, parts, dc: input.dc, settleHeldDie: waits });
   recordRoll({
     campaignId: campaign.id,
     characterId: sheet.id,
     requestedBy: "dm",
     kind: "saving_throw",
-    detail: input.detail.slice(0, 200),
-    parts: resolved.parts,
+    parts,
     dc: input.dc,
     result: outcome,
   });
   return { success: outcome.total >= input.dc, total: outcome.total, failBy: Math.max(0, input.dc - outcome.total), autoFailed: false };
 }
 
-// A die the table sees, for a duration or a DC drop.
-export function publicDie(campaign: Campaign, sheet: CharacterSheet | null, expression: string, detail: string): number {
+// A die the table sees, for a duration or a DC drop. `parts`: what it says
+// of itself, in fields (issue #1064, src/lib/roll-parts.ts dieParts).
+export function publicDie(campaign: Campaign, sheet: CharacterSheet | null, expression: string, parts: WordedParts): number {
   const outcome = rollExpression(expression);
   recordRoll({
     campaignId: campaign.id,
     characterId: sheet?.id ?? null,
     requestedBy: "dm",
     kind: "custom",
-    detail: detail.slice(0, 200),
+    parts,
     result: outcome,
     // Thrown here, on the server's dice.
     landing: null,

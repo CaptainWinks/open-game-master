@@ -19,13 +19,17 @@ import { isConditionNamed } from "@/lib/srd/feature-names";
 import { enemyAttackProfile } from "@/lib/dm/enemy-profile";
 import { findMonsterSpell, slotFor, spellUsesLeft, spendSlot, spendSpellUse, type AbilityLedger } from "@/lib/dm/monster-abilities";
 import { tilesBetween } from "@/lib/dm/attack-spatial";
-import { dmRoll } from "@/lib/dm/roll-card";
+import { wordedDmRoll } from "@/lib/dm/roll-card";
+import { checkSaid, foeCheckParts } from "@/lib/roll-parts";
 import type { ConditionMetaMap } from "@/lib/dm/condition-logic";
 
-// The AC a block's Parry adds, or null when it has none.
+// The AC a block's Parry adds, or null when it has none. Its name ends with
+// the book's full stop or the colon the workshop's trait form teaches
+// ("Parry: The knight adds 2 to its AC"): read only after a full stop, a
+// Parry written by hand was never taken.
 export function parryBonus(stats: { traits?: string[] }): number | null {
   for (const line of stats.traits ?? []) {
-    const found = /^reaction:\s*parry\b[^.]*\.\s*[^.]*?\badds (\d{1,2}) to its ac\b/i.exec(line.trim());
+    const found = /^reaction:\s*parry\b[^.:]*[.:]\s*[^.]*?\badds (\d{1,2}) to its ac\b/i.exec(line.trim());
     if (found) {
       return Number(found[1]);
     }
@@ -188,7 +192,7 @@ export function enemyCounterspell(
       const score = enemy.stats.abilities?.[ability] ?? 10;
       const mod = Math.floor((score - 10) / 2);
       const dc = 10 + level;
-      const rolled = dmRoll(campaignId, turn, "ability_check", `${enemy.displayName}: Counterspell against ${spell} (${ability.toUpperCase()} check, DC ${dc})`, `1d20${mod >= 0 ? "+" : ""}${mod}`);
+      const rolled = wordedDmRoll(campaignId, turn, "ability_check", foeCheckParts(enemy, { ability }, checkSaid("counterspell_dc", { from: spell, dc })), `1d20${mod >= 0 ? "+" : ""}${mod}`);
       countered = rolled.total >= dc;
       check = ` (${ability.toUpperCase()} check ${rolled.total} against DC ${dc})`;
     }
