@@ -183,12 +183,12 @@ await test("the owner changes the four lines in play, nobody else does, and they
 await test("the GM reads them every turn beside the backstory, and a blank panel says nothing", () => {
   const hero = world.addHero({ name: "Tamsin" });
   world.patch(hero.id, { persona: MIRA });
-  const line = describeSheet(world.sheet(hero.id), "owner", false, {});
+  const line = describeSheet(world.sheet(hero.id), "owner", {});
   assert.match(line, /Personality: trait "I hum old hymns when I am nervous\."; ideal "Mercy\. Everyone deserves one more chance\."; bond "The temple that raised me burned, and I will rebuild it\."; flaw "I trust anyone who shares my faith, far too quickly\."/);
   world.patch(hero.id, { persona: { trait: "", ideal: "Freedom.", bond: "", flaw: "" } });
-  assert.match(describeSheet(world.sheet(hero.id), "owner", false, {}), /Personality: ideal "Freedom\."\n|Personality: ideal "Freedom\."$/m);
+  assert.match(describeSheet(world.sheet(hero.id), "owner", {}), /Personality: ideal "Freedom\."\n|Personality: ideal "Freedom\."$/m);
   world.patch(hero.id, { persona: { trait: "", ideal: "", bond: "", flaw: "" } });
-  assert.doesNotMatch(describeSheet(world.sheet(hero.id), "owner", false, {}), /Personality:/);
+  assert.doesNotMatch(describeSheet(world.sheet(hero.id), "owner", {}), /Personality:/);
 });
 
 await test("the builder asks on the Identity step, the sheet shows them and its owner edits them, on hosts that keep them", async () => {
@@ -201,7 +201,7 @@ await test("the builder asks on the Identity step, the sheet shows them and its 
   assert.match(read("src/app/characters/[characterId]/SheetSections.tsx"), /<PersonaLines persona=\{sheet\.persona\}/);
   const fields = read("src/app/characters/builder/PersonalityFields.tsx");
   // Labelled for screen readers, finger-sized, a line of one's own.
-  assert.match(fields, /aria-label=\{`\$\{PERSONA_LABELS\[key\]\}, in your own words`\}/);
+  assert.match(fields, /aria-label=\{t\("\{field\}, in your own words", \{ field: t\(PERSONA_LABELS\[key\]\) \}\)\}/);
   assert.match(fields, /min-h-10/);
   assert.match(fields, /Write my own/);
   const { SERVER_FEATURES } = await import("../src/lib/capabilities.ts");

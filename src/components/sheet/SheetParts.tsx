@@ -17,7 +17,8 @@ import { useLocale, useT } from "@/lib/locale";
 import { wearingIsExplicit } from "@/lib/srd/armor";
 import { isTack, onMount } from "@/lib/srd/tack";
 import { oneOfKind, wornButIdle } from "@/lib/srd/wear-slots";
-import { magicItemBonus, rowName, srdNameWithBonus } from "@/lib/srd/item-row";
+import { rowName, srdNameWithBonus } from "@/lib/srd/item-row";
+import { carriedItemLabel } from "@/lib/content/item-labels";
 import { backgroundFeatureName, classFeatureName, contentName, speciesTraitName } from "@/lib/content/names";
 import { matchWeapon } from "@/lib/srd/weapons";
 import { cardArtwork } from "@/lib/battlemap/card-art";
@@ -34,7 +35,7 @@ import { inventoryItemIcon } from "@/lib/inventory-art-logic";
 type Ability = (typeof ABILITIES)[number];
 
 // The abilities' names as message keys (sheet.ability.*), read with the
-// component's own translator; the tile's eyebrow keeps the short code.
+// component's own translator; the tile's eyebrow reads the localized short code.
 const ABILITY_KEYS: Record<Ability, string> = {
   str: "Strength",
   dex: "Dexterity",
@@ -42,6 +43,15 @@ const ABILITY_KEYS: Record<Ability, string> = {
   int: "Intelligence",
   wis: "Wisdom",
   cha: "Charisma",
+};
+
+const ABILITY_SHORT: Record<Ability, string> = {
+  str: "STR",
+  dex: "DEX",
+  con: "CON",
+  int: "INT",
+  wis: "WIS",
+  cha: "CHA",
 };
 
 // How a score reads at a glance: a weakness is dim, an ordinary score plain,
@@ -133,7 +143,7 @@ export function AbilityTiles({
             title={t(ABILITY_KEYS[ability])}
           >
             <GameIcon icon={{ kind: "glyph", key: `ability-${ability}` }} size="size-9" className="mx-auto" />
-            <p className="eyebrow mt-1 text-[10px] text-stone-400">{ability}</p>
+            <p className="eyebrow mt-1 text-[10px] text-stone-400">{t(ABILITY_SHORT[ability], { context: "sheet.ability.short" })}</p>
             <p className="sheet-ability-mod">{formatModifier(mods[ability])}</p>
             <p className="sheet-ability-score">{abilities[ability]}</p>
             {saves ? (
@@ -369,7 +379,7 @@ export function EquipmentChips({
     const idle = explicit ? wornButIdle(item, equipment) : null;
     if (idle) return t("worn, not in effect: {kind} at a time", { kind: oneOfKind(idle) ?? t("none", { context: "sheet.training.none" }) });
     if (item.equipped && item.layered) return t("worn beside another, on the GM's say");
-    return item.equipped ? (matchWeapon(item) ? "in hand" : t("worn")) : null;
+    return item.equipped ? (matchWeapon(item) ? t("in hand") : t("worn")) : null;
   };
   return (
     <InfoChipList
@@ -378,11 +388,7 @@ export function EquipmentChips({
         return {
           id: item.name,
           grab: grab?.(index) ?? false,
-          name: (() => {
-            const shown = contentName("items", rowName(item), locale);
-            const bonus = magicItemBonus(item.name);
-            return `${bonus ? `${shown} +${bonus}` : shown}${item.qty > 1 ? ` x${item.qty}` : ""}`;
-          })(),
+          name: `${carriedItemLabel(item, locale)}${item.qty > 1 ? ` x${item.qty}` : ""}`,
           icon: cardArtwork({ kind: "item" as const, key: item.name, family: "item-gear" }),
           lead: { icon: inventoryItemIcon(item), label: ITEM_CATEGORY_LABEL[category], tone: category, style: itemToneStyle(category, "chip") },
           note:

@@ -1,5 +1,7 @@
+import { seatHolds } from "@/lib/dice/held-rolls";
 import { swearOath } from "@/lib/dm/oathbow";
 import { getFoe } from "@/lib/dm/sheet-foe";
+import { unknownCombatantRef } from "@/lib/dm/combatant";
 import { holdsFeature } from "@/lib/srd/feature-names";
 import { distantStrikeSquare, distantStrikeTeleport } from "@/lib/dm/distant-strike";
 import { endRageBound } from "@/lib/dm/rage-bound";
@@ -244,6 +246,15 @@ export const pcAttackTool: ToolDef = {
   },
 };
 
+// An attack sent with no target is answered with the foes standing, as one
+// aimed at a name nobody has is (pc-attack-gate.ts): its schema's
+// "(targetEnemyId: missing)" named nobody to aim at, on the commonest call of
+// a fight (audit 2026-12-06, A4). Null when the call names one.
+export function targetLeftOut(campaignId: string, encounter: Encounter, raw: unknown): ToolError | null {
+  const sent = (raw as { targetEnemyId?: unknown } | null)?.targetEnemyId;
+  return typeof sent === "string" && sent.trim() ? null : unknownCombatantRef(campaignId, encounter, "targetEnemyId", undefined);
+}
+
 export const pcAttackArgsSchema = z.object({
   characterId: z.string(),
   targetEnemyId: z.string(),
@@ -347,7 +358,7 @@ export function handlePcAttack(
   }
   const parsed = pcAttackArgsSchema.safeParse(raw);
   if (!parsed.success) {
-    return invalidArguments("Invalid arguments: pc_attack needs characterId and targetEnemyId.", parsed.error, raw);
+    return targetLeftOut(campaign.id, encounter, raw) ?? invalidArguments("Invalid arguments: pc_attack needs characterId and targetEnemyId.", parsed.error, raw);
   }
   const staleSheet = resolveSheetRef(parsed.data.characterId, sheets, sheetsById);
   const sheet = staleSheet ? (getSheetById(staleSheet.id) ?? staleSheet) : null;
@@ -475,9 +486,10 @@ function attackFrom(
   }
   const strike = { ...strikeToHit(plan), ...strikeDamage(plan) };
 
-  // Physical dice: park the to-hit roll for the player; the submit route
-  // adjudicates it and, on a hit, parks the damage roll too.
-  if (realDiceUserIds.has(sheet.userId)) {
+  // The player rolls their own attacks (digital or physical dice): park the
+  // to-hit roll for them; the submit route adjudicates it and, on a hit,
+  // parks the damage roll too.
+  if (seatHolds(realDiceUserIds, sheet.userId, "attack")) {
     const parked = parkPcAttack(plan, strike, toolCallId, mote);
     return engine.mayWait ? { [PC_ATTACK_PARKED]: true, [PC_ATTACK_WAITS]: parked.id } : { [PC_ATTACK_PARKED]: true };
   }

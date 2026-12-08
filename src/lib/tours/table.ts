@@ -10,8 +10,7 @@
 // where they are showing.
 import type { TourStep } from "@/lib/tours/logic";
 
-export const PLAYER_TOUR_ID = "table-player";
-export const DM_TOUR_ID = "table-dm";
+export { PLAYER_TOUR_ID, DM_TOUR_ID } from "./table-ids.ts";
 
 export const PLAYER_TOUR: TourStep[] = [
   {
@@ -164,7 +163,7 @@ export const PLAYER_TOUR: TourStep[] = [
     id: "dice",
     title: "Dice",
     titleFr: "Les dés",
-    body: "Every roll is made by the server, never invented, and the latest one flashes up over the story with its total. This menu turns the tumbling 3D dice on or off, opens the editor for your own dice colours, and on a phone lets you shake to roll.",
+    body: "Every roll is made by the server, never invented, and the latest one flashes up over the story with its total. This menu turns the tumbling 3D dice on or off, opens the editor for your own dice colours, and lets you choose who rolls your dice: the server, or you, on screen or with real dice.",
     bodyFr: "Chaque lancer est fait par le serveur, jamais inventé, et le dernier clignote au-dessus du récit avec son total. Ce menu allume ou éteint les dés 3D qui culbutent, ouvre l’éditeur de tes couleurs de dés, et sur un téléphone permet de secouer pour lancer.",
     anchors: ["header-dice"],
   },

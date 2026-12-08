@@ -11,6 +11,8 @@
 // Before this every one of them fell to use_reaction's last branch: the
 // reaction was spent and the effect was "resolved from its own text".
 
+import { wordedCard } from "@/lib/dm/roll-card";
+import { dieSaid, featureParts, featureUsed, foeTarget, ownDieParts, recordedUsed, rolledAgainParts, saveSaid, sheetTarget } from "@/lib/roll-parts";
 import { bothBonded, teleportBeside } from "@/lib/dm/protective-bond";
 import { SOUL_TRINKET, gainTrinket } from "@/lib/dm/mt-mr-trinkets";
 import { rollSurge } from "@/lib/dm/mt-fb-wild-surge";
@@ -38,7 +40,7 @@ import {
   type AuthoredReaction,
   type HeldAuthored,
 } from "@/lib/srd/authored-effects";
-import { addSheetCondition, rollCard } from "@/lib/dm/action-common";
+import { addSheetCondition } from "@/lib/dm/action-common";
 import { pcResistances, removeConditions, type ConditionMetaMap } from "@/lib/dm/condition-logic";
 import { immuneToCondition } from "@/lib/dm/damage-logic";
 import { applyEnemyDamage, publishEncounter } from "@/lib/dm/enemy-damage";
@@ -50,7 +52,6 @@ import { answerKey, answerLabel, answeredBy, attackerFoeId, carryCuts, critTurns
 import { vowedFoe } from "@/lib/srd/vow-of-enmity";
 import { ENTROPIC_EDGE, reachAtLevel } from "@/lib/dm/reaction-kinds";
 import { answerSave, kindOf, MENTAL, openSaves, openTriggers, recordTrigger, savedIt, type LastSave, damageDealtBy } from "@/lib/dm/last-save";
-import { rollAgainst } from "@/lib/roll-labels";
 import { applyPcDamage, blowDefenses, meetDefenses } from "@/lib/dm/pc-damage";
 import { ownTurnOf } from "@/lib/dm/held-turn";
 import { stopReaches } from "@/lib/dm/chronal-shift";
@@ -226,7 +227,7 @@ export function rollHitAgainAtDisadvantage(
       ? swing.natural
       : swing.advantage === "advantage"
         ? (swing.faces[0] ?? swing.natural)
-        : Math.min(swing.natural, rollCard(ctx.campaign, ctx.turn, null, "attack", rollAgainst(`${swing.attack ?? hit.record.attack} again, at disadvantage (${name})`, ctx.sheet.name), "1d20", rerollAttacker(hit.record)).total);
+        : Math.min(swing.natural, wordedCard(ctx.campaign, ctx.turn, null, "attack", rolledAgainParts(dieSaid("again_disadvantage", { from: recordedUsed(hit.record.attacker, swing.attack ?? hit.record.attack) }), name, sheetTarget(ctx.sheet)), "1d20", rerollAttacker(hit.record)).total);
   const total = swing.total - swing.natural + kept;
   const missed = kept !== 20 && (kept === 1 || total < swing.vsAc);
   if (!missed) {
@@ -539,7 +540,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
         reduction = 5 * (ctx.args.level ?? 1);
       } else {
         const expression = does.amount === "psionic_int" ? `${psionicDie(held.level)}+${modsOf(holder).int}` : resolveFormula(does.amount, held.level, modsOf(holder));
-        reduction = Math.max(0, rollCard(ctx.campaign, ctx.turn, holder.id, "custom", `${holder.name}: ${reaction.name}`, expression, null).total);
+        reduction = Math.max(0, wordedCard(ctx.campaign, ctx.turn, holder.id, "custom", ownDieParts(reaction.name, sheetTarget(holder)), expression, null).total);
         rolled = `${expression}: ${reduction}`;
       }
       const corrected = hit.record.swings.map((entry, at) => (at === hit.index ? cutBlow(entry, does.amount === "half" && !does.whole ? "half" : reduction) : entry));
@@ -581,7 +582,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
           return { error: `${ctx.sheet.name} holds no Bardic Inspiration die to add to their AC. Nothing was spent.`, refused: "rules" };
         }
         const die = /\((d\d+)\)/i.exec(spentDie)![1];
-        bonus = rollCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", `${ctx.sheet.name}: ${reaction.name}`, `1${die}`, null).total;
+        bonus = wordedCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", ownDieParts(reaction.name, sheetTarget(ctx.sheet)), `1${die}`, null).total;
       } else if (typeof does.amount === "number") {
         bonus = does.amount;
       } else if (typeof does.amount === "object") {
@@ -620,7 +621,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
       const unseenStriker = does.attackerWithinFt && reaction.sees === "attacker" ? unseenRefusal(encounter?.id, ctx.sheet, hit.record.attacker, reaction.name) : null;
       if (unseenStriker) return unseenStriker;
       if (typeof does.amount === "object") {
-        bonus = rollCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", `${ctx.sheet.name}: ${reaction.name}`, does.amount.die, null).total;
+        bonus = wordedCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", ownDieParts(reaction.name, sheetTarget(ctx.sheet)), does.amount.die, null).total;
       }
       growBeastForm(ctx.campaign.id, ctx.sheet.id, tail);
       const missed = swing.natural !== 20 && swing.total < swing.vsAc + bonus;
@@ -697,7 +698,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
       }
       // One d20 in place of the die that counted, even from a roll with advantage:
       // the new roll is the one used, so the other die does not save the hit.
-      const natural = rollCard(ctx.campaign, ctx.turn, null, "attack", rollAgainst(`${swing.attack ?? hit.record.attack} again (${reaction.name})`, ally.name), "1d20", rerollAttacker(hit.record)).total;
+      const natural = wordedCard(ctx.campaign, ctx.turn, null, "attack", rolledAgainParts(dieSaid("again", { from: recordedUsed(hit.record.attacker, swing.attack ?? hit.record.attack) }), reaction.name, sheetTarget(ally)), "1d20", rerollAttacker(hit.record)).total;
       const total = swing.total - swing.natural + natural;
       const lands = natural === 20 || (natural !== 1 && total >= swing.vsAc);
       if (!lands) {
@@ -851,7 +852,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
       const save = rollEnemySave(ctx.campaign.id, enemy, does.save.ability, dc, {
         magical: true,
         origin: { ref: holder.id },
-        record: { turn: ctx.turn, detail: `${enemy.displayName}: ${does.save.ability.toUpperCase()} save against ${reaction.name}` },
+        record: { turn: ctx.turn, save: saveSaid("against", featureUsed(reaction.name)) },
       });
       const amount = save.success ? Math.floor(dealt / 2) : dealt;
       const out: Record<string, unknown> = { dealt, save: `${save.total ?? "failed"} vs DC ${dc}`, amount };
@@ -910,7 +911,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
       }
       const formula = resolveFormula(does.amount, held.level, modsOf(holder));
       const expression = wrath ? String(maximumOf(formula)) : formula;
-      let amount = rollCard(ctx.campaign, ctx.turn, holder.id, "damage", rollAgainst(reaction.name, enemy.displayName), expression, { kind: "sheet", id: holder.id, name: holder.name }).total;
+      let amount = wordedCard(ctx.campaign, ctx.turn, holder.id, "damage", featureParts(reaction.name, foeTarget(enemy)), expression, { kind: "sheet", id: holder.id, name: holder.name }).total;
       const out: Record<string, unknown> = { rolled: `${expression}: ${amount}`, ...(does.orType ? { type } : {}), ...(wrath ? { destructiveWrath: WRATH_NOTE } : {}) };
       if (does.save) {
         const dc = saveDc(holder, does.save.dcAbility);
@@ -918,7 +919,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
           magical: true,
           // A DEX save takes the cover between the feature's holder and it.
           origin: { ref: holder.id },
-          record: { turn: ctx.turn, detail: `${enemy.displayName}: ${does.save.ability.toUpperCase()} save against ${reaction.name}` },
+          record: { turn: ctx.turn, save: saveSaid("against", featureUsed(reaction.name)) },
         });
         out.save = `${save.total ?? "failed"} vs DC ${dc}`;
         if (save.success && !does.save.damageRegardless) {
@@ -1054,7 +1055,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
         resist: bindsWorthResisting([condition]),
         against: condition,
         origin: { ref: ctx.sheet.id },
-        record: { turn: ctx.turn, detail: `${enemy.displayName}: ${does.save.toUpperCase()} save against ${reaction.name}` },
+        record: { turn: ctx.turn, save: saveSaid("against", featureUsed(reaction.name)) },
       });
       if (save.success) {
         return { applied: `${enemy.displayName} resists (${does.save.toUpperCase()} ${save.total} vs DC ${dc}).` };
@@ -1095,7 +1096,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
       const target = allyOf(ctx) ?? ctx.sheet;
       const hit = lastHitOn(ctx, target, label);
       if ("error" in hit) return hit;
-      const die = rollCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", `${ctx.sheet.name}: ${reaction.name}`, does.die, null).total;
+      const die = wordedCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", ownDieParts(reaction.name, sheetTarget(ctx.sheet)), does.die, null).total;
       const swing = hit.record.swings[hit.index];
       if (swing.natural === 20 || swing.total - die >= swing.vsAc) {
         return { rolled: die, applied: `The attack falls to ${swing.total - die} and still hits AC ${swing.vsAc}.` };
@@ -1165,7 +1166,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
           resist: bindsWorthResisting(["charmed"]),
           against: "charmed",
           origin: { ref: ctx.sheet.id },
-          record: { turn: ctx.turn, detail: `${attacker.displayName}: ${does.save.ability.toUpperCase()} save against ${reaction.name}` },
+          record: { turn: ctx.turn, save: saveSaid("against", featureUsed(reaction.name)) },
         });
         if (save.success) {
           // A character on the foes' side takes it on their sheet (patchEnemyConditions).
@@ -1264,7 +1265,7 @@ function resolve(ctx: Ctx, found: Found): ToolResult | ToolError {
           return { error: `${reaction.name} answers the creature under ${ctx.sheet.name}'s ${does.vsMark}, and this hit came from another. Nothing was spent.`, refused: "rules" };
         }
       }
-      const die = rollCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", `${ctx.sheet.name}: ${reaction.name}`, does.die, null).total;
+      const die = wordedCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", ownDieParts(reaction.name, sheetTarget(ctx.sheet)), does.die, null).total;
       if (die < does.min) {
         return { rolled: die, applied: `${does.die}: ${die}, under ${does.min}; the hit still lands.` };
       }

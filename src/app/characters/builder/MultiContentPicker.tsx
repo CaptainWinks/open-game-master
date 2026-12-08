@@ -3,11 +3,13 @@
 import { Check, Loader2, Plus, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
+import { BookLine } from "@/components/ui/BookLine";
 import { InfoButton } from "@/components/ui/InfoDialog";
 import { describeContentEntry, spellSummary } from "@/lib/help";
 import { useContentSearch, type PickerEntry } from "./useContentSearch";
+import { contentName } from "@/lib/content/names";
 import { textKey } from "@/lib/language/text-logic";
-import { useT, useTp } from "@/lib/locale";
+import { useLocale, useT, useTp } from "@/lib/locale";
 
 // `level` rides along for spells, so a cantrip picked here lands in the
 // cantrip list rather than among the levelled spells.
@@ -37,6 +39,7 @@ export default function MultiContentPicker({
 }) {
   const t = useT();
   const tp = useTp();
+  const locale = useLocale();
   const { query, setQuery, results, setResults, open, setOpen, loading, unavailable, failed, unadmitted } =
     useContentSearch(kind, extraParams);
   const [pending, setPending] = useState<MultiPick[]>([]);
@@ -109,6 +112,7 @@ export default function MultiContentPicker({
             const key = textKey(entry.name);
             const alreadyOn = selectedLower.has(key);
             const picked = pendingLower.has(key);
+            const shown = entry.source === "homebrew" ? entry.name : contentName(kind, entry, locale);
             return (
               <li
                 key={entry.slug}
@@ -121,17 +125,21 @@ export default function MultiContentPicker({
                   type="button"
                   disabled={alreadyOn}
                   onClick={() => togglePending(entry)}
-                  className="flex grow items-center justify-between gap-2 px-3 py-1.5 text-left text-sm"
+                  className="flex min-w-0 grow items-center justify-between gap-2 px-3 py-1.5 text-left text-sm"
                 >
-                  <span className="flex items-center gap-1.5">
-                    {picked || alreadyOn ? (
-                      <Check className="size-3.5 shrink-0 text-amber-200" />
-                    ) : (
-                      <Plus className="size-3.5 shrink-0 text-stone-600" />
-                    )}
-                    <span className={cn(entry.source === "homebrew" && "text-amber-300")}>
-                      {entry.name}
+                  <span className="flex min-w-0 flex-col">
+                    <span className="flex items-center gap-1.5">
+                      {picked || alreadyOn ? (
+                        <Check className="size-3.5 shrink-0 text-amber-200" />
+                      ) : (
+                        <Plus className="size-3.5 shrink-0 text-stone-600" />
+                      )}
+                      <span className={cn(entry.source === "homebrew" && "text-amber-300")}>
+                        {shown}
+                      </span>
                     </span>
+                    {/* A homebrew row already says so on its right. */}
+                    {entry.source === "homebrew" ? null : <BookLine entry={entry} className="truncate pl-5 text-[0.875rem]" />}
                   </span>
                   <span className="shrink-0 text-xs text-stone-500">
                     {alreadyOn
@@ -142,7 +150,7 @@ export default function MultiContentPicker({
                   </span>
                 </button>
                 <InfoButton
-                  label={entry.name}
+                  label={shown}
                   meta={kind === "spells" ? spellSummary(entry.data) : undefined}
                   text={describeContentEntry(entry.data)}
                   reference={entry.source === "homebrew" ? undefined : { kind, slug: entry.slug }}
@@ -159,13 +167,13 @@ export default function MultiContentPicker({
                 onClick={addCustom}
                 className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-sm text-amber-300 hover:bg-stone-800"
               >
-                <Plus className="size-3.5 shrink-0" /> Add &quot;{trimmedQuery}&quot; as custom
+                <Plus className="size-3.5 shrink-0" /> {t('Add "{name}" as custom', { name: trimmedQuery })}
               </button>
             </li>
           ) : null}
           {failed ? (
             <li role="alert" className="px-3 py-1.5 text-xs text-amber-300/90">
-              Could not reach the server to search; type again to retry, or add entries by name.
+              {t("Could not reach the server to search; type again to retry, or add entries by name.")}
             </li>
           ) : unavailable ? (
             <li className="px-3 py-1.5 text-xs text-stone-500">
@@ -181,30 +189,33 @@ export default function MultiContentPicker({
       ) : null}
       {pending.length ? (
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-          {pending.map((pick) => (
-            <span
-              key={pick.name}
-              className="flex items-center gap-1 rounded-full bg-stone-800 px-2 py-0.5 text-xs text-stone-200"
-            >
-              {pick.name}
-              <button
-                type="button"
-                onClick={() =>
-                  setPending((picks) => picks.filter((entry) => entry.name !== pick.name))
-                }
-                aria-label={t("Remove {name}", { name: pick.name })}
-                className="text-stone-500 hover:text-red-400"
+          {pending.map((pick) => {
+            const shown = contentName(kind, pick, locale);
+            return (
+              <span
+                key={pick.name}
+                className="flex items-center gap-1 rounded-full bg-stone-800 px-2 py-0.5 text-xs text-stone-200"
               >
-                <X className="size-3" />
-              </button>
-            </span>
-          ))}
+                {shown}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPending((picks) => picks.filter((entry) => entry.name !== pick.name))
+                  }
+                  aria-label={t("Remove {name}", { name: shown })}
+                  className="text-stone-500 hover:text-red-400"
+                >
+                  <X className="size-3" />
+                </button>
+              </span>
+            );
+          })}
           <button
             type="button"
             onClick={commit}
             className="rounded-full bg-amber-300 px-2.5 py-0.5 text-xs font-medium text-stone-950 hover:bg-amber-200"
           >
-            Add {pending.length}
+            {t("Add {count}", { count: pending.length })}
           </button>
         </div>
       ) : null}

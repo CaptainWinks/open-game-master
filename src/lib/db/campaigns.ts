@@ -1,9 +1,10 @@
 import { randomInt } from "node:crypto";
 import { getDatabase, nowIso, parseJson } from "@/lib/db/core";
+import { clearDeparture, getDeparture, restoreSeat } from "@/lib/db/departures";
+import { diceFlagsOf, readDiceChoices, type DiceChoices } from "@/lib/dice/held-rolls";
 import { normalizeSettings, scrubStorySettings } from "@/lib/db/settings";
 import { configuredDefaultStorySettings } from "@/lib/runtime-defaults";
 import { normalizeGameSettings, type GameSettings, type TableLanguage } from "@/lib/schemas/game-settings";
-import type { ProbedLanguage } from "@/lib/embedding-language-logic";
 import { normalizeCampaignKind, type CampaignKind } from "@/lib/workshop/kind";
 import type {
   CampaignCover,
@@ -40,6 +41,12 @@ export type SpotlightFloor = {
   prompt: string;
   // Releases only when every spotlighted user appears here.
   respondedUserIds: string[];
+  // Under "All active" (gameSettings.multiCharacter) the characters named,
+  // each answering for itself, as one player may field several of them
+  // (issue 1185, src/lib/dm/spotlight-logic.ts). The spotlight then releases
+  // once every one of these has answered; absent elsewhere.
+  characterIds?: string[];
+  respondedCharacterIds?: string[];
 };
 // Active combat: the floor follows the initiative order. userIds is the
 // current-turn PC's player; the order itself lives on the encounter row and
@@ -182,11 +189,20 @@ function normalizeSpotlight(raw: unknown): SpotlightFloor | null {
           (id) => typeof id === "string" && floor.userIds.includes(id),
         )
       : [];
+    const characterIds = Array.isArray(floor.characterIds) ? floor.characterIds.filter((id) => typeof id === "string") : [];
     return {
       mode: "spotlight",
       userIds: floor.userIds,
       prompt: String(floor.prompt ?? ""),
       respondedUserIds: responded,
+      ...(characterIds.length
+        ? {
+            characterIds,
+            respondedCharacterIds: Array.isArray(floor.respondedCharacterIds)
+              ? floor.respondedCharacterIds.filter((id) => typeof id === "string" && characterIds.includes(id))
+              : [],
+          }
+        : {}),
     };
   }
   return null;
@@ -465,10 +481,10 @@ export function listCampaignsForUser(userId: string): CampaignSummary[] {
   });
 }
 
-// Every campaign still in play whose table language is not English, for the
-// admin page's warning when the embedding model cannot read it
+// Every campaign still in play, for the admin page's warning when the
+// embedding model is unavailable or cannot read the table language
 // (src/lib/embedding-language.ts). An ended campaign recalls nothing more.
-export type CampaignLanguage = { id: string; title: string; language: ProbedLanguage };
+export type CampaignLanguage = { id: string; title: string; language: TableLanguage };
 
 export function listCampaignLanguages(): CampaignLanguage[] {
   const rows = getDatabase()
@@ -478,9 +494,9 @@ export function listCampaignLanguages(): CampaignLanguage[] {
        ORDER BY title`,
     )
     .all() as { id: string; title: string; game_settings_json: string }[];
-  return rows.flatMap((row) => {
+  return rows.map((row) => {
     const language = normalizeGameSettings(parseJson(row.game_settings_json, {})).tableLanguage;
-    return language === "english" ? [] : [{ id: row.id, title: row.title, language }];
+    return { id: row.id, title: row.title, language };
   });
 }
 
@@ -502,6 +518,13 @@ export function getCampaignForUser(campaignId: string, userId: string): Campaign
   const campaign = mapCampaign(row);
   campaign.role = row.owner_user_id === userId ? "owner" : "player";
   return campaign;
+}
+
+// Every table in play, whatever its kind: what a starting server walks to put
+// right what the last process held in memory (src/lib/dm/restart-recovery.ts).
+export function listActiveCampaignIds(): string[] {
+  const rows = getDatabase().prepare(`SELECT id FROM campaigns WHERE status = 'active'`).all() as Array<{ id: string }>;
+  return rows.map((row) => row.id);
 }
 
 export function getCampaignById(campaignId: string): Campaign | null {
@@ -527,11 +550,17 @@ function storedPartyOrder(raw: string | null): string[] {
   return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
 }
 
+// The player's own choice of dice by kind of roll, or null until they make
+// one (src/lib/dice/held-rolls.ts).
+export function storedDiceRolls(raw: string | null | undefined): DiceChoices | null {
+  return raw ? readDiceChoices(parseJson<unknown>(raw, null)) : null;
+}
+
 export function listMembers(campaignId: string): CampaignMember[] {
   const rows = getDatabase()
     .prepare(
       `
-        SELECT m.user_id, u.username, u.avatar_json, m.role, m.ready, m.use_real_dice, m.hold_rolls, m.muted, m.active_character_id, m.party_order_json, m.joined_at
+        SELECT m.user_id, u.username, u.avatar_json, m.role, m.ready, m.use_real_dice, m.hold_rolls, m.dice_rolls_json, m.muted, m.active_character_id, m.party_order_json, m.joined_at
         FROM campaign_members m
         JOIN users u ON u.id = m.user_id
         WHERE m.campaign_id = ?
@@ -546,13 +575,16 @@ export function listMembers(campaignId: string): CampaignMember[] {
     ready: number;
     use_real_dice: number;
     hold_rolls: number;
+    dice_rolls_json: string | null;
     muted: number;
     active_character_id: string | null;
     party_order_json: string | null;
     joined_at: string;
   }>;
 
-  return rows.map((row) => ({
+  return rows.map((row) => {
+    const diceRolls = storedDiceRolls(row.dice_rolls_json);
+    return {
     userId: row.user_id,
     username: row.username,
     avatar: parseJson<{ url: string } | null>(row.avatar_json, null),
@@ -560,11 +592,13 @@ export function listMembers(campaignId: string): CampaignMember[] {
     ready: Boolean(row.ready),
     useRealDice: Boolean(row.use_real_dice),
     holdRolls: Boolean(row.hold_rolls),
+    ...(diceRolls ? { diceRolls } : {}),
     muted: Boolean(row.muted),
     activeCharacterId: String(row.active_character_id ?? ""),
     partyOrder: storedPartyOrder(row.party_order_json),
     joinedAt: row.joined_at,
-  }));
+    };
+  });
 }
 
 export function getMember(campaignId: string, userId: string): CampaignMember | null {
@@ -585,7 +619,10 @@ export function findCampaignByInviteCode(inviteCode: string): Campaign | null {
 // free. Registration asks this before it takes a code as vouching for a
 // signup, so a code from a long-ended campaign is not a standing invitation
 // to make accounts; joining asks it too, so the two never disagree.
-function admitsByRow(row: CampaignRow): string | null {
+// `returning`: a player who left this table and may come back (issue 997,
+// src/lib/db/departures.ts). Their character is already part of the story,
+// so a table that takes no newcomers mid-game still takes them back.
+function admitsByRow(row: CampaignRow, returning = false): string | null {
   // Only a campaign seats players. A workshop is one person's prep, and a
   // test fight is its author's alone (issue 553): neither is a table a code
   // can bring anyone to, whatever its status says.
@@ -596,7 +633,7 @@ function admitsByRow(row: CampaignRow): string | null {
   if (row.status === "ended") {
     return "That campaign has ended.";
   }
-  if (row.status === "active") {
+  if (row.status === "active" && !returning) {
     const gameSettings = normalizeGameSettings(parseJson(row.game_settings_json, {}));
     if (!gameSettings.midGameJoinOpen) {
       return "That campaign has already started.";
@@ -621,10 +658,13 @@ export function campaignAdmits(inviteCode: string): { campaign: Campaign } | { e
   return refused ? { error: refused } : { campaign: mapCampaign(row) };
 }
 
+// `returned`: the player had left this table and is seated again, their
+// departure cleared, so the characters they left are in play once more
+// (the caller tells the table: src/lib/dm/leave-table.ts returnToTable).
 export function joinByInviteCode(
   userId: string,
   inviteCode: string,
-): { campaign: Campaign } | { error: string } {
+): { campaign: Campaign; returned?: boolean } | { error: string } {
   const db = getDatabase();
   const row = db
     .prepare(`${CAMPAIGN_SELECT} WHERE c.invite_code = ?`)
@@ -639,18 +679,32 @@ export function joinByInviteCode(
     return { campaign: existing };
   }
 
-  const refused = admitsByRow(row);
+  // A player removed from the table is refused at its code until whoever
+  // decides there lets them back; one who left by themselves never is.
+  const departure = getDeparture(row.id, userId);
+  if (departure && !departure.mayRejoin) {
+    return { error: "You were removed from that table. Ask whoever runs it to let you back in." };
+  }
+
+  const refused = admitsByRow(row, Boolean(departure));
   if (refused) {
     return { error: refused };
   }
 
-  db.prepare(
-    `INSERT INTO campaign_members (campaign_id, user_id, role, ready, joined_at) VALUES (?, ?, 'player', 0, ?)`,
-  ).run(row.id, userId, nowIso());
+  db.transaction(() => {
+    db.prepare(
+      `INSERT INTO campaign_members (campaign_id, user_id, role, ready, joined_at) VALUES (?, ?, 'player', 0, ?)`,
+    ).run(row.id, userId, nowIso());
+    if (departure) {
+      // The seat as they left it, the lead's mute with it.
+      restoreSeat(row.id, userId);
+      clearDeparture(row.id, userId);
+    }
+  })();
   touchCampaign(row.id);
 
   const campaign = getCampaignForUser(row.id, userId);
-  return campaign ? { campaign } : { error: "Failed to join campaign." };
+  return campaign ? { campaign, ...(departure ? { returned: true } : {}) } : { error: "Failed to join campaign." };
 }
 
 export function setMemberReady(campaignId: string, userId: string, ready: boolean) {
@@ -943,6 +997,11 @@ export function setHumanDm(campaignId: string, userId: string | null): boolean {
     nowIso(),
     campaignId,
   );
+  // A GM seat holds no party slot, so it plays nobody's character for them
+  // (issue 997, src/lib/lent-character-logic.ts): what they held goes back.
+  if (userId) {
+    db.prepare(`UPDATE character_sheets SET played_by = NULL WHERE campaign_id = ? AND played_by = ?`).run(campaignId, userId);
+  }
   return true;
 }
 
@@ -961,6 +1020,11 @@ export function setAssistantDm(campaignId: string, userId: string | null): boole
     nowIso(),
     campaignId,
   );
+  // A GM seat holds no party slot, so it plays nobody's character for them
+  // (issue 997, src/lib/lent-character-logic.ts): what they held goes back.
+  if (userId) {
+    db.prepare(`UPDATE character_sheets SET played_by = NULL WHERE campaign_id = ? AND played_by = ?`).run(campaignId, userId);
+  }
   return true;
 }
 
@@ -995,6 +1059,17 @@ export function setPartyLead(campaignId: string, userId: string): boolean {
   return true;
 }
 
+// The lead's seat given up by a member who is leaving the table (issue
+// 997): empty, it is the campaign owner's again (mapCampaign), who can
+// hand it to someone else. False when they did not hold it.
+export function clearPartyLead(campaignId: string, userId: string): boolean {
+  return (
+    getDatabase()
+      .prepare(`UPDATE campaigns SET party_lead_user_id = NULL, updated_at = ? WHERE id = ? AND party_lead_user_id = ?`)
+      .run(nowIso(), campaignId, userId).changes > 0
+  );
+}
+
 export function setMemberRealDice(campaignId: string, userId: string, useRealDice: boolean) {
   getDatabase()
     .prepare(`UPDATE campaign_members SET use_real_dice = ? WHERE campaign_id = ? AND user_id = ?`)
@@ -1021,6 +1096,18 @@ export function setMemberPartyOrder(campaignId: string, userId: string, order: r
   getDatabase()
     .prepare(`UPDATE campaign_members SET party_order_json = ? WHERE campaign_id = ? AND user_id = ?`)
     .run(order.length ? JSON.stringify(order) : "", campaignId, userId);
+  touchCampaign(campaignId);
+}
+
+// Who throws each kind of this player's rolls. The two flags are written
+// with it, so a screen older than the picker (and every reader of the
+// columns) sees what the choice comes to: physical when any kind is, held
+// when any kind is digital.
+export function setMemberDiceRolls(campaignId: string, userId: string, choices: DiceChoices) {
+  const flags = diceFlagsOf(choices);
+  getDatabase()
+    .prepare(`UPDATE campaign_members SET dice_rolls_json = ?, use_real_dice = ?, hold_rolls = ? WHERE campaign_id = ? AND user_id = ?`)
+    .run(JSON.stringify(choices), flags.useRealDice ? 1 : 0, flags.holdRolls ? 1 : 0, campaignId, userId);
   touchCampaign(campaignId);
 }
 

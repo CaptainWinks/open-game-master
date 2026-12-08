@@ -6,13 +6,12 @@ import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "nod
 import path from "node:path";
 import { publishEphemeral, publishPersisted } from "@/lib/events";
 import { publishMediaStatus } from "@/lib/dm/images";
-import { stripToolText } from "@/lib/dm/tool-text";
 import { enqueueMediaJob } from "@/lib/media-queue";
 import { describeSpeechFailure, synthesizeSpeech, ttsBackend, withNarrationModel, type TtsBackend } from "@/lib/tts-backend";
 import type { Speaker, SpokenLine } from "@/lib/dm/speech";
 import { closeLiveNarration, openLiveNarration, pushLiveNarration, renderSpeech } from "@/lib/tts-render";
 import { castUnvoiced, voiceRoster, type RosterEntry } from "@/lib/tts-roster";
-import { baseCreatureName, planSpeech, speechRequests, type CastVoice } from "@/lib/tts-segments";
+import { baseCreatureName, planSpeech, speechRequests, speechText, type CastVoice } from "@/lib/tts-segments";
 import { textKey } from "@/lib/language/text-logic";
 
 // Narration TTS on the server's speech backend (src/lib/tts-backend.ts: the
@@ -25,19 +24,6 @@ import { textKey } from "@/lib/language/text-logic";
 // does, and announced with a tts_ready event; clients autoplay it
 // (latest-only) with per-user mute. A render that fails says so to the
 // table, with the reason (issue 88).
-
-function stripForSpeech(text: string): string {
-  return stripToolText(text)
-    .replace(/\[roll:[^\]]+\]/g, " ")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/[*_#>`]/g, "")
-    // Line breaks stay: who said a line depends on the paragraph it opens
-    // (src/lib/dm/speech.ts), and the voices must hear it as the
-    // transcript shows it. planSpeech flattens each part it reads.
-    .replace(/[^\S\n]+/g, " ")
-    .replace(/ ?\n\s*/g, "\n")
-    .trim();
-}
 
 export function narrationAudioPath(campaignId: string, messageId: string): string {
   return path.join(/*turbopackIgnore: true*/ process.cwd(), "public", "generated-audio", campaignId, `${messageId}.mp3`);
@@ -122,7 +108,7 @@ export function enqueueNarrationAudio(
   options: { onDemand?: boolean } = {},
 ) {
   const settings: NarrationSettings = typeof narration === "string" ? { ttsVoice: narration } : narration;
-  const speech = stripForSpeech(text);
+  const speech = speechText(text);
   // Narration switched off server-wide is not a failure: nothing is asked
   // for, so nothing is announced.
   if (!speech || ttsBackend().provider === "off") {
@@ -308,25 +294,32 @@ export function isPreviewableVoice(voice: string): boolean {
 // The clip is named for the server, model and voice together, so a clip from
 // one server is never played as the sample of another's voice, and a custom
 // voice string never becomes a file name.
-export function voicePreviewName(voice: string, backend: Pick<TtsBackend, "v1" | "model">): string {
-  return `${createHash("sha256").update(`${backend.v1}\n${backend.model}\n${voice}`).digest("hex").slice(0, 32)}.mp3`;
+export function voicePreviewName(
+  voice: string,
+  backend: Pick<TtsBackend, "v1" | "model">,
+  text = PREVIEW_LINE,
+): string {
+  const key = text === PREVIEW_LINE
+    ? `${backend.v1}\n${backend.model}\n${voice}`
+    : `${backend.v1}\n${backend.model}\n${voice}\n${text}`;
+  return `${createHash("sha256").update(key).digest("hex").slice(0, 32)}.mp3`;
 }
 
 export function voicePreviewPath(name: string): string {
   return path.join(/*turbopackIgnore: true*/ process.cwd(), "public", "generated-audio", "previews", name);
 }
 
-export function voicePreviewCached(voice: string): boolean {
-  return existsSync(voicePreviewPath(voicePreviewName(voice, ttsBackend())));
+export function voicePreviewCached(voice: string, text = PREVIEW_LINE): boolean {
+  return existsSync(voicePreviewPath(voicePreviewName(voice, ttsBackend(), text)));
 }
 
 // Resolves to the clip's file name under generated-audio/previews.
-export function renderVoicePreview(voice: string): Promise<string> {
+export function renderVoicePreview(voice: string, text = PREVIEW_LINE): Promise<string> {
   if (!isPreviewableVoice(voice)) {
     return Promise.reject(new Error(`Unknown voice: ${voice}`));
   }
   const backend = ttsBackend();
-  const name = voicePreviewName(voice, backend);
+  const name = voicePreviewName(voice, backend, text);
   const file = voicePreviewPath(name);
   if (existsSync(file)) {
     return Promise.resolve(name);
@@ -336,7 +329,7 @@ export function renderVoicePreview(voice: string): Promise<string> {
     return inFlight;
   }
   const render = (async () => {
-    const audio = await synthesizeSpeech(PREVIEW_LINE, voice, 1, backend);
+    const audio = await synthesizeSpeech(text, voice, 1, backend);
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, audio);
     return name;

@@ -8,7 +8,7 @@ import { isHaltedTurnNotice, type CampaignMember, type SessionUser } from "@/lib
 import type { CoordinationPhase } from "@/lib/dm/coordination-logic";
 import type { TableWaitView } from "@/lib/dm/table-wait-logic";
 import { coalesceRefresh } from "@/app/campaigns/[campaignId]/coalesce";
-import { createStreamWatchdog } from "@/app/campaigns/[campaignId]/streamWatchdog";
+import { createStreamNotice, createStreamWatchdog } from "@/app/campaigns/[campaignId]/streamWatchdog";
 import {
   appendDmDraft,
   clearDmDraft,
@@ -54,6 +54,7 @@ import { announceDmStatus } from "@/lib/dm-status-event";
 import { registerBrowserSpecies } from "@/lib/srd/race-id";
 import { registerBrowserSubclassExtras, type SubclassExtras } from "@/lib/srd/subclass-tables";
 import { registerBrowserTableFeats } from "@/lib/srd/feat-effects";
+import { registerBrowserFeatureEffects } from "@/lib/srd/workshop-effects";
 import type { TableBreak } from "@/lib/dm/table-break-logic";
 import { sessionHoldFrom, type SessionHold } from "@/lib/dm/session-hold-logic";
 import { registerWorkshopClasses } from "@/lib/classes/workshop-registry";
@@ -197,6 +198,7 @@ export type CampaignLocation = {
 };
 
 export type CampaignState = {
+  streamInterrupted: boolean;
   loading: boolean;
   error: string;
   // Which address answered the snapshot. The apps draw these screens over
@@ -400,6 +402,7 @@ export type CampaignState = {
 };
 
 const initialState: CampaignState = {
+  streamInterrupted: false,
   loading: true,
   error: "",
   answeredBy: "",
@@ -485,6 +488,7 @@ const initialState: CampaignState = {
 };
 
 type Action =
+  | { type: "streamInterrupted"; interrupted: boolean }
   | { type: "snapshot"; payload: Partial<CampaignState> & { lastSeq: number } }
   | { type: "notes"; notes: Note[] }
   | { type: "sideThreads"; sideThreads: SideThread[] }
@@ -549,6 +553,8 @@ function summaryAfter(
 // page only ever reaches it through useCampaignStream.
 export function campaignReducer(state: CampaignState, action: Action): CampaignState {
   switch (action.type) {
+    case "streamInterrupted":
+      return state.streamInterrupted === action.interrupted ? state : { ...state, streamInterrupted: action.interrupted };
     case "snapshot":
       return { ...state, ...action.payload, loading: false, error: "" };
     case "notes":
@@ -920,6 +926,15 @@ export function campaignReducer(state: CampaignState, action: Action): CampaignS
           next.members = upsertBy(state.members, member, (entry) => entry.userId);
           return next;
         }
+        // A player left the table or was removed (issue 997), or a removed
+        // one may use the invite code again (mayRejoin): the Gone list reads
+        // itself again either way. Their cards go with sheet_deleted.
+        case "member_left":
+          if (!payload.mayRejoin) {
+            next.members = state.members.filter((member) => member.userId !== payload.userId);
+          }
+          next.relationshipsVersion = state.relationshipsVersion + 1;
+          return next;
         case "member_updated": {
           const member = payload.member as CampaignMember | undefined;
           if (member) {
@@ -1204,6 +1219,7 @@ const PERSISTED_EVENTS = [
   "roll_result",
   "roll_pending",
   "member_joined",
+  "member_left",
   "member_ready",
   "member_updated",
   "sheet_updated",
@@ -1436,6 +1452,8 @@ export function useCampaignStream(campaignId: string) {
     boardUpRef.current = Boolean(state.battleMap);
   }, [state.battleMap]);
 
+  // Whether a snapshot has been shown, so a later unreachable refresh keeps it.
+  const shownRef = useRef(false);
   // Loads the snapshot and returns its latestSeq so the event stream can
   // start exactly where the snapshot left off. `quiet` is the stream probe:
   // a server that cannot be reached is left alone (the stream is still
@@ -1471,6 +1489,8 @@ export function useCampaignStream(campaignId: string) {
       registerPackClasses((data.packClasses ?? []) as PackClassTable[]);
       // The table's whole list: a feat its DM forgot leaves with it.
       registerBrowserTableFeats(data.feats ?? {}, campaignId, { replace: true });
+      // And the standing effects of its workshop features (an older host sends none).
+      registerBrowserFeatureEffects(data.featureEffects, campaignId);
       dispatch({
         type: "snapshot",
         payload: {
@@ -1525,9 +1545,14 @@ export function useCampaignStream(campaignId: string) {
           lastSeq,
         },
       });
+      shownRef.current = true;
       return lastSeq;
     } catch {
-      if (!quiet) {
+      // Only a page with nothing to show says the server is out of reach. A
+      // refresh after an action that hits a blip keeps the table, as the
+      // stream's own probe does: the error page in its place unmounted the
+      // lobby or the table, and the voice call with them (issue 1186).
+      if (!quiet && !shownRef.current) {
         dispatch({ type: "error", error: "Could not reach the server." });
       }
       return 0;
@@ -1663,6 +1688,11 @@ export function useCampaignStream(campaignId: string) {
     let dropped = false;
     // A fresh table never inherits the last one's half-streamed draft.
     resetLiveStores();
+    dispatch({ type: "streamInterrupted", interrupted: false });
+    // The notice that the live connection is interrupted (SessionBanner's
+    // StreamInterruptedNotice): told once the stream has stayed down, never
+    // for a reconnect that lands in a moment (streamWatchdog.ts).
+    const notice = createStreamNotice((interrupted) => dispatch({ type: "streamInterrupted", interrupted }));
 
     // Everything the stream cannot express or replay: the snapshot, the
     // per-seat pulls, and the fogged map. Used after a rewind and after a
@@ -1684,6 +1714,7 @@ export function useCampaignStream(campaignId: string) {
     // is still on its way back.
     const probeStream = () => {
       if (!cancelled) {
+        notice.confirm();
         void loadSnapshot(true);
       }
     };
@@ -1699,10 +1730,16 @@ export function useCampaignStream(campaignId: string) {
       dropped = true;
       openStream(lastSeqRef.current);
     };
-    const watchdog = createStreamWatchdog(reopen);
+    const watchdog = createStreamWatchdog(() => {
+      if (!cancelled) {
+        reopen();
+        notice.suspect();
+      }
+    });
 
     const openStream = (fromSeq: number) => {
-      source = new EventSource(`/api/campaigns/${campaignId}/events?lastSeq=${fromSeq}`);
+      const openedSource = new EventSource(`/api/campaigns/${campaignId}/events?lastSeq=${fromSeq}`);
+      source = openedSource;
       source.addEventListener("ping", () => watchdog.pinged());
       // Both the browser's EventSource and the apps' fetch-backed one
       // (client src/renderer/game/runtime.ts) dispatch open and error.
@@ -1710,6 +1747,7 @@ export function useCampaignStream(campaignId: string) {
       // resync that may follow it does not reload it a second time.
       let resyncedOnOpen = false;
       source.addEventListener("open", () => {
+        if (cancelled || source !== openedSource) return;
         watchdog.heard();
         if (probe !== null) {
           clearTimeout(probe);
@@ -1717,6 +1755,7 @@ export function useCampaignStream(campaignId: string) {
         }
         if (dropped) {
           dropped = false;
+          notice.restored();
           resyncedOnOpen = true;
           resync();
         }
@@ -1732,6 +1771,7 @@ export function useCampaignStream(campaignId: string) {
         resync();
       });
       source.addEventListener("error", () => {
+        if (cancelled || source !== openedSource) return;
         dropped = true;
         // CLOSED means the browser gave up for good (a 401, 403 or 404, or
         // a reply that was not an event stream) and will not retry. The
@@ -1865,6 +1905,7 @@ export function useCampaignStream(campaignId: string) {
 
     return () => {
       cancelled = true;
+      notice.cancel();
       if (probe !== null) {
         clearTimeout(probe);
       }

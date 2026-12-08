@@ -15,7 +15,7 @@
 // never competes with play: it runs as background work, and stops the moment
 // any table's turn calls the same narrator (a two-slot server shares one
 // cache, and two long prompts do not fit it together).
-import { campaignSeats, getCampaignById, listMembers } from "@/lib/db/campaigns";
+import { campaignSeats, getCampaignById } from "@/lib/db/campaigns";
 import { getActiveEncounter } from "@/lib/db/encounters";
 import { listSheets } from "@/lib/db/sheets";
 import { createDmJobControl, runInDmJob, type DmJobControl } from "@/lib/dm/job-control";
@@ -26,6 +26,7 @@ import { keepPromptHead, keepsPromptSnapshots, notePromptReuse, promptHeadKey, r
 import { relationshipRosterForPrompt } from "@/lib/dm/relationship-tools";
 import { endpointKind } from "@/lib/dm/sampling-logic";
 import { hasHumanDm } from "@/lib/dm/viewer";
+import { knownCustomModel, resolveCustomModel } from "@/lib/model-client";
 import { serverEnv } from "@/lib/server-env";
 import type { StorySettings } from "@/lib/types";
 
@@ -67,8 +68,12 @@ export function turnHeadKey(settings: StorySettings, rules: string, tools: reado
   return promptHeadKey(narratorAddress(settings), rules, tools);
 }
 
+// The narrator under the name its server runs the model by: the table's own,
+// or for a table that names none the one model the server lists
+// (model-client.ts knownCustomModel), so both are one narrator with one set
+// of slots and snapshots.
 function narratorAddress(settings: StorySettings): NarratorAddress {
-  return { baseUrl: settings.customBaseUrl || "", model: settings.customModel, apiKey: settings.customApiKey };
+  return { baseUrl: settings.customBaseUrl || "", model: knownCustomModel(settings.customBaseUrl || "", settings.customModel), apiKey: settings.customApiKey };
 }
 
 // Before a turn's call with this first message, on a narrator that keeps
@@ -111,7 +116,7 @@ export async function settleTurnWarmup(campaignId: string, key: string): Promise
 // prompt's start this way. Exported so a check between turns costs nothing
 // at a table whose narrator does not (turn.ts).
 export function narratorKeepsPromptStart(settings: StorySettings): boolean {
-  return settings.textProvider === "custom" && Boolean(settings.customModel.trim()) && endpointKind(settings.customBaseUrl) === "local";
+  return settings.textProvider === "custom" && endpointKind(settings.customBaseUrl) === "local" && Boolean(narratorAddress(settings).model);
 }
 
 function warmable(settings: StorySettings, next: NextTurnCall): boolean {
@@ -146,10 +151,25 @@ export function scheduleNextTurnCheck(campaignId: string, check: () => void): vo
   }
   const timer = setTimeout(() => {
     timers.delete(campaignId);
-    check();
+    // A table that names no model has its server's one model named first:
+    // after a restart nothing has asked yet, and the check reads the name.
+    void nameNarrator(campaignId).then(check);
   }, SETTLE_MS);
   timer.unref?.();
   timers.set(campaignId, timer);
+}
+
+// Never throws: a server that does not answer leaves the name unknown, and
+// the check then finds no narrator to send anything to.
+async function nameNarrator(campaignId: string): Promise<void> {
+  try {
+    const settings = getCampaignById(campaignId)?.settings;
+    if (settings?.textProvider === "custom" && endpointKind(settings.customBaseUrl) === "local" && !narratorAddress(settings).model) {
+      await resolveCustomModel(settings.customBaseUrl, settings.customModel, settings.customApiKey);
+    }
+  } catch (error) {
+    console.warn(`[dm] campaign ${campaignId}: could not ask the narrator for its model`, error);
+  }
 }
 
 // A turn's first message as the table stands now: the rules, and the
@@ -163,7 +183,6 @@ function rulesNow(campaignId: string, inFight: boolean): string | null {
   }
   return turnRulesMessage({
     campaign,
-    members: listMembers(campaignId),
     sheets: listSheets(campaignId),
     relationships: campaign.gameSettings.relationships === "off" ? [] : relationshipRosterForPrompt(campaignId),
     ruleContext: null,

@@ -11,6 +11,7 @@
 // owned here too: its cast spends nothing but the action.
 
 import { recordRoll } from "@/lib/dm/roll-record";
+import { checkParts, checkSaid, dieParts, dieSaid, itemUsed, saidCheckParts, saveSaid, sheetTarget, type CheckSaid, type RollDie } from "@/lib/roll-parts";
 import { readiedReleaseFor } from "@/lib/dm/readied-release";
 import { spellFactsFor } from "@/lib/content";
 import { spellAuthorsFor } from "@/lib/dm/spell-authors";
@@ -40,12 +41,12 @@ import {
 } from "@/lib/dm/item-charges";
 import { chargeNoun, chargesShort, itemPowersOf, powerNamed, regainWhen } from "@/lib/srd/item-charge-rules";
 import { itemPowerUse, powerShort, withPowerSpent } from "@/lib/dm/item-powers";
-import { matchMagicItem } from "@/lib/srd/magic-items";
+import { magicItemNamed, matchMagicItem } from "@/lib/srd/magic-items";
 import { gearDefOfRow, type ChargeRule } from "@/lib/srd/magic-gear";
 import { characterSave } from "@/lib/dm/between-io";
 import { raiseExhaustion } from "@/lib/dm/set-condition";
 import { studyBook } from "@/lib/dm/book-study";
-import { linesNamed } from "@/lib/srd/item-row";
+import { itemRunsAs, linesNamed } from "@/lib/srd/item-row";
 import { beadForSpell, beadRefusal, beadsOf } from "@/lib/srd/prayer-beads";
 import { getSheetById } from "@/lib/db/sheets";
 import { getClock } from "@/lib/db/clock";
@@ -60,13 +61,15 @@ import { itemSpellTurnProblem, markItemSpellOnTurn } from "@/lib/dm/item-casts";
 import { casterStateProblem } from "@/lib/dm/cast-rules";
 import { infusionOf } from "@/lib/srd/infusions";
 
-function publishRoll(campaign: Campaign, sheet: CharacterSheet, detail: string, result: RollResult) {
+// A die an item's own rule throws, on a card the table sees. `said`: what it
+// says of itself, in fields (issue #1064, src/lib/roll-parts.ts dieSaid).
+function publishRoll(campaign: Campaign, sheet: CharacterSheet, said: RollDie, result: RollResult) {
   recordRoll({
     campaignId: campaign.id,
     characterId: sheet.id,
     requestedBy: "dm",
     kind: "custom",
-    detail,
+    parts: dieParts(said),
     result,
     // Thrown by the server (item-charges.ts spendChargesMath).
     landing: null,
@@ -75,7 +78,9 @@ function publishRoll(campaign: Campaign, sheet: CharacterSheet, detail: string, 
 
 // The ability check a cast waits on (Amulet of the Planes), rolled as
 // request_roll rolls one, on a card the table sees. True on a success.
-function rollCastCheck(campaign: Campaign, sheet: CharacterSheet, check: NonNullable<ItemSpellCast["check"]>, detail: string): { total: number; success: boolean } {
+// `said`: the check's words, in fields (issue #1064, src/lib/roll-parts.ts
+// checkSaid).
+function rollCastCheck(campaign: Campaign, sheet: CharacterSheet, check: NonNullable<ItemSpellCast["check"]>, said: CheckSaid): { total: number; success: boolean } {
   const waits = heldDieWaits(sheet, check.dc);
   const resolved = resolveRollExpression({ kind: "ability_check", ability: check.ability, dc: check.dc } as unknown as RollArgs, sheet, { ...rollExtrasFor(campaign, sheet, "ability_check"), keepHeldDie: waits });
   if ("error" in resolved || "autoFail" in resolved) {
@@ -83,8 +88,9 @@ function rollCastCheck(campaign: Campaign, sheet: CharacterSheet, check: NonNull
   }
   spendRollCarriers(campaign.id, sheet.id, resolved.spendInspiration);
   // The player's own check (src/lib/dm/character-roll.ts).
-  const outcome = rollCharacterD20(campaign, sheet, { kind: "ability_check", expression: resolved.expression, detail, parts: resolved.parts, dc: check.dc, settleHeldDie: waits });
-  recordRoll({ campaignId: campaign.id, characterId: sheet.id, requestedBy: "dm", kind: "ability_check", detail, parts: resolved.parts, dc: check.dc, result: outcome });
+  const parts = saidCheckParts(resolved.parts ?? checkParts({ ability: check.ability }), said, said.named ? sheetTarget(sheet) : null);
+  const outcome = rollCharacterD20(campaign, sheet, { kind: "ability_check", expression: resolved.expression, parts, dc: check.dc, settleHeldDie: waits });
+  recordRoll({ campaignId: campaign.id, characterId: sheet.id, requestedBy: "dm", kind: "ability_check", parts, dc: check.dc, result: outcome });
   return { total: outcome.total, success: outcome.total >= check.dc };
 }
 
@@ -95,13 +101,14 @@ const ABILITY_WORD = { str: "Strength", dex: "Dexterity", con: "Constitution", i
 // or gain one level of exhaustion." The wearer's own save (between-io.ts
 // characterSave), and the level through the exhaustion door. Before, the
 // ring had no count and every use was free.
-function overuseStrain(campaign: Campaign, turnId: string, sheetId: string, item: string, save: NonNullable<ChargeRule["overuseSave"]>): string {
+function overuseStrain(campaign: Campaign, turnId: string, sheetId: string, carried: EquipmentItem, save: NonNullable<ChargeRule["overuseSave"]>): string {
+  const item = carried.name;
   const sheet = getSheetById(sheetId);
   if (!sheet) {
     return "";
   }
   const word = ABILITY_WORD[save.ability];
-  const outcome = characterSave(campaign, sheet, { ability: save.ability, dc: save.dc, detail: `${sheet.name}: ${item} used again before a long rest, ${word} save` });
+  const outcome = characterSave(campaign, sheet, { ability: save.ability, dc: save.dc, said: saveSaid("used_again", itemUsed(carried), { named: true }) });
   if (outcome.success) {
     return `${item} has no use left before a long rest, so it asks a DC ${save.dc} ${word} save: ${outcome.total}, a success. It works.`;
   }
@@ -371,7 +378,8 @@ export function chargedItemUse(
   // SRD 5.1, Pearl of Power: "regain one expended spell slot. If the
   // expended slot was of 4th level or higher, the new slot is 3rd level":
   // read as the ring reads it, the highest spent slot of 3rd level or lower.
-  const refuelling = infusionOf(carried)?.def.name === "Spell-Refueling Ring" || matchMagicItem(carried)?.name === "Pearl of Power";
+  // A workshop copy of the pearl is the row it runs as (item-row.ts itemRunsAs).
+  const refuelling = infusionOf(carried)?.def.name === "Spell-Refueling Ring" || (matchMagicItem(carried) ?? magicItemNamed(itemRunsAs(carried) ?? ""))?.name === "Pearl of Power";
   const refuel = refuelling ? refuelLevel(sheet) : null;
   if (refuelling && !refuel) {
     return { error: `${sheet.name} has no spent spell slot of 3rd level or lower for ${carried.name} to recover. Nothing was spent.`, refused: "rules" };
@@ -385,16 +393,16 @@ export function chargedItemUse(
   }
   readied?.release();
   if ("initial" in math && math.initial) {
-    publishRoll(campaign, sheet, `${carried.name}: charges it holds`, math.initial);
+    publishRoll(campaign, sheet, dieSaid("charges_held", { from: itemUsed(carried) }), math.initial);
   }
   if ("d20" in math && math.d20) {
-    publishRoll(campaign, sheet, `${carried.name}: the last charge`, math.d20);
+    publishRoll(campaign, sheet, dieSaid("last_charge", { from: itemUsed(carried) }), math.d20);
   }
   if ("regained" in math && math.regained) {
-    publishRoll(campaign, sheet, `${carried.name}: charges regained on a 20`, math.regained);
+    publishRoll(campaign, sheet, dieSaid("regained_on_20", { from: itemUsed(carried) }), math.regained);
   }
   if ("overuse" in math && math.overuse) {
-    publishRoll(campaign, sheet, `${carried.name}: used again before dawn`, math.overuse);
+    publishRoll(campaign, sheet, dieSaid("used_before_dawn", { from: itemUsed(carried) }), math.overuse);
   }
   const destroyed = math.destroyed || Boolean(cast?.usesUp);
   const becomes = "becomes" in math ? math.becomes : undefined;
@@ -420,12 +428,12 @@ export function chargedItemUse(
   }
   // A use past the last one paid with the user's own saving throw (Ring of
   // X-ray Vision: DC 15 Constitution or a level of exhaustion).
-  const strain = "overuseSave" in math && math.overuseSave ? overuseStrain(campaign, turnId, sheet.id, carried.name, math.overuseSave) : null;
+  const strain = "overuseSave" in math && math.overuseSave ? overuseStrain(campaign, turnId, sheet.id, carried, math.overuseSave) : null;
   // The score and its maximum rise together (book-study.ts).
   const studied = reading && !destroyed ? studyBook(campaign, sheet.id, carried.name, reading, turnId) : null;
   // The check the cast waits on (Amulet of the Planes); a failure casts
   // nothing, and the item's text says what happens instead.
-  const check = cast?.check && !("failed" in math && math.failed) ? rollCastCheck(campaign, sheet, cast.check, `${sheet.name}: ${carried.name}, ${ABILITY_WORD[cast.check.ability]} check`) : null;
+  const check = cast?.check && !("failed" in math && math.failed) ? rollCastCheck(campaign, sheet, cast.check, checkSaid("item_check", { from: itemUsed(carried), named: true })) : null;
   const casts = cast && !("failed" in math && math.failed) && (!check || check.success) ? cast : null;
   if (casts) {
     // What comes back if the cast never happens. A last charge's die that took the

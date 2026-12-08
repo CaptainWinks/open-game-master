@@ -40,6 +40,7 @@ import { feetBetween } from "@/lib/dm/combat-features";
 import { hostileTo } from "@/lib/dm/combatant";
 import { incapacitatedBy, removeConditions } from "@/lib/dm/condition-logic";
 import { checkCeiling, rollCharacterCheck } from "@/lib/dm/contest-roll";
+import { checkSaid, featureParts, foeTarget, namedUsed } from "@/lib/roll-parts";
 import { applyEnemyDamage, unknownEnemyRef } from "@/lib/dm/enemy-damage";
 import {
   improvisedHold,
@@ -53,7 +54,7 @@ import { landTheFlightless } from "@/lib/dm/map-tools";
 import { applyRiderCondition } from "@/lib/dm/pc-attack-riders";
 import { tendSwordWounds } from "@/lib/dm/sword-wounding";
 import { rollContest, type Opponent } from "@/lib/dm/roll-gates";
-import { rollCard, sheetAttacker } from "@/lib/dm/roll-card";
+import { sheetAttacker, wordedCard } from "@/lib/dm/roll-card";
 import { strictnessShift } from "@/lib/dm/safety-logic";
 import { swallowCover, swallowerOf } from "@/lib/dm/swallow";
 import { resolveTargetFoe } from "@/lib/dm/sheet-foe";
@@ -280,7 +281,7 @@ export function improviseAction(
       };
     }
     spend();
-    const mine = rollCharacterCheck(campaign, sheet, { ...check, dc }, `${sheet.name}: ${checkName} to improvise`, turn);
+    const mine = rollCharacterCheck(campaign, sheet, { ...check, dc }, checkSaid("improvise", { named: true }), turn);
     const success = mine.total >= dc;
     return {
       ok: true,
@@ -337,7 +338,7 @@ export function improviseAction(
     if (!theirs && dc === null) {
       return { text: against[0], won: true };
     }
-    const mine = rollCharacterCheck(campaign, sheet, { ...check, ...(dc === null ? {} : { dc }) }, `${sheet.name}: ${checkName} to improvise against ${enemy.displayName}`, turn);
+    const mine = rollCharacterCheck(campaign, sheet, { ...check, ...(dc === null ? {} : { dc }) }, checkSaid("improvise_against", { of: foeTarget(enemy), named: true }), turn);
     const won = (dc === null || mine.total >= dc) && (!theirs || mine.total > theirs.total);
     return { text: `${checkName} ${mine.total} vs ${against.join(" and ")}`, won };
   })();
@@ -354,7 +355,7 @@ export function improviseAction(
   const said: string[] = [];
   const result: Record<string, unknown> = {};
   if (args.damage && args.damageType) {
-    const rolled = rollCard(campaign, turn, sheet.id, "damage", what.slice(0, 120), args.damage, sheetAttacker(sheet));
+    const rolled = wordedCard(campaign, turn, sheet.id, "damage", featureParts(namedUsed(what)), args.damage, sheetAttacker(sheet));
     Object.assign(result, applyEnemyDamage(campaign, turn, encounter, enemy, rolled.total, sheets, sheetsById, args.damageType));
     landed.push(`${rolled.total} ${args.damageType} damage (${args.damage})`);
   }

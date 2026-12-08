@@ -202,7 +202,7 @@ export const COMBAT_ADJUDICATIONS: CatalogEntry[] = [
       { name: "targetEnemyId", label: "Target", kind: "enemy", required: true },
       { name: "weapon", label: "Weapon", kind: "text", help: "From their equipment. Blank uses the best weapon they carry." },
       { name: "improvised", label: "Improvised weapon", kind: "boolean", help: "An object they picked up that is no weapon on their sheet (a chair, a bottle), named in Weapon." },
-      { name: "spell", label: "Attack spell", kind: "text", help: "An attack-roll spell instead of a weapon, such as Fire Bolt. It takes the whole action." },
+      { name: "spell", label: "Attack spell", kind: "text", help: "An attack-roll spell instead of a weapon, such as Fire Bolt. It takes the whole action. A spell cast through a weapon, such as Booming Blade, swings the weapon above." },
       { name: "damage", label: "Spell damage", kind: "dice", placeholder: "1d10", help: "Only for a spell the content pack does not know." },
       damageTypeField("damageType", "Spell damage type"),
       { name: "level", label: "Spell slot level", kind: "number", min: 1, max: 9, help: "An attack spell of 1st level or higher: the slot cast from. Empty uses the spell's own level." },
@@ -398,6 +398,17 @@ export const COMBAT_ADJUDICATIONS: CatalogEntry[] = [
       { name: "enemyId", label: "Enemy", kind: "enemy", required: true },
       { name: "teleport", label: "Teleports away", kind: "boolean", help: "Misty Step, Dimension Door, a trait that teleports it: nobody gets an opportunity attack as it goes." },
       REASON,
+    ],
+  },
+  {
+    name: "reveal_enemy",
+    label: "Reveal a disguised enemy",
+    category: "combat",
+    summary: "The table sees what a disguised enemy really is: its token becomes the creature it fights as.",
+    needsEncounter: true,
+    fields: [
+      { name: "enemyId", label: "Enemy", kind: "enemy", required: true },
+      { name: "disguised", label: "Put its disguise back", kind: "boolean", help: "Undoes a reveal: it changed back, or the wrong enemy was picked. Unticked reveals it." },
     ],
   },
   {

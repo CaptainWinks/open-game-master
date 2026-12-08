@@ -1,6 +1,7 @@
 import { recordRoll } from "@/lib/dm/roll-record";
+import { checkParts, checkSaid, dieParts, dieSaid, npcTarget, saidCheckParts, sheetTarget } from "@/lib/roll-parts";
 import { z } from "zod";
-import { dmRoll } from "@/lib/dm/roll-card";
+import { wordedDmRoll } from "@/lib/dm/roll-card";
 import type { Campaign } from "@/lib/db/campaigns";
 import {
   endRelationshipsWithSubject,
@@ -352,13 +353,14 @@ export function handleRelationshipBeat(
     }
     spendRollCarriers(campaign.id, sheet.id, resolved.spendInspiration);
     dc = target;
+    // "Aria: persuasion toward Mira", said in fields.
+    const parts = saidCheckParts(resolved.parts ?? checkParts({ skill: spec.skill }), checkSaid("toward", { of: npcTarget(subject) }), sheetTarget(sheet));
     // The player's own d20 (src/lib/dm/character-roll.ts): on physical dice
     // they roll it, and a roll that falls short waits on what they hold.
     const rolled = rollCharacterD20(campaign, sheet, {
       kind: "skill_check",
       expression: resolved.expression,
-      detail: `${sheet.name}: ${spec.skill} toward ${subject.name}`,
-      parts: resolved.parts,
+      parts,
       dc: target,
       settleHeldDie: waits,
     });
@@ -368,8 +370,7 @@ export function handleRelationshipBeat(
       characterId: sheet.id,
       requestedBy: "dm",
       kind: "skill_check",
-      detail: `${sheet.name}: ${spec.skill} toward ${subject.name}`,
-      parts: resolved.parts,
+      parts,
       dc,
       result: rolled,
       turn,
@@ -812,7 +813,7 @@ function romanceStep(
     to,
     warmth,
     // The NPC's own mind: the DM sees the die, the table the answer.
-    dmRoll(campaign.id, null, "custom", `${subject.name}: whether they agree`, "1d20").total,
+    wordedDmRoll(campaign.id, null, "custom", dieParts(dieSaid("whether_agree"), npcTarget(subject)), "1d20").total,
   );
   if (!consent.accepted) {
     const approval = applyApproval(relationship.approval, REFUSAL_COST);

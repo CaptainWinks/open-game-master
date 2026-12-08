@@ -222,7 +222,7 @@ export function resolveCoordination(phase: CoordinationPhase): CoordinationPhase
     // The line is that player's move, as one posted through the actions
     // route is, so it answers a spotlight on them: a lead who opens a plan
     // for the players the GM asked must not leave the GM's question up.
-    answerSpotlight(phase.campaignId, getFloor(phase.campaignId), entry.userId);
+    answerSpotlight(phase.campaignId, getFloor(phase.campaignId), entry.userId, entry.characterId);
   }
   const noteSeq = allocateSeq(phase.campaignId);
   firstSeq ??= noteSeq;
@@ -264,4 +264,26 @@ export function coordinationForPrompt(campaignId: string): string | null {
 export function inCoordination(campaignId: string, characterId: string): CoordinationPhase | null {
   const phase = currentCoordination(campaignId);
   return phase && phase.entries.some((entry) => !entry.companion && entry.characterId === characterId) ? phase : null;
+}
+
+// Characters whose player left the table (issue 997) leave the plan being
+// drafted, so it is not left waiting on them: set aside when no player's
+// character is left in it, resolved when they were the last it waited on.
+export function dropFromCoordination(campaignId: string, characterIds: readonly string[]): void {
+  const phase = currentCoordination(campaignId);
+  const gone = new Set(characterIds);
+  if (!phase || !phase.entries.some((entry) => gone.has(entry.characterId))) {
+    return;
+  }
+  const entries = phase.entries.filter((entry) => !gone.has(entry.characterId));
+  if (!entries.some((entry) => !entry.companion)) {
+    setAside(phase, "cancelled");
+    return;
+  }
+  const saved = saveCoordination({ ...phase, entries, updatedAt: nowIso() });
+  if (humansSettled(saved) && !unconfirmedOrder(saved).length) {
+    resolveCoordination(saved);
+    return;
+  }
+  publish(campaignId, saved);
 }

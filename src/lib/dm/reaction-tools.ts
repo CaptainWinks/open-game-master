@@ -14,6 +14,8 @@
 //     the map is resolved here as one attack with the reaction.
 // Split from action-tools.ts, which re-exports the handler.
 
+import { wordedCard } from "@/lib/dm/roll-card";
+import { dieSaid, featureParts, foeTarget, ownDieParts, recordedUsed, rolledAgainParts, sheetTarget } from "@/lib/roll-parts";
 import { heldAuthored, authoredReactionNamed, heldReaction } from "@/lib/srd/authored-effects";
 import { catchProblem } from "@/lib/dm/mt-srd-monk";
 import { cuttingWordsImmunity } from "@/lib/dm/mt-srd-reach";
@@ -37,7 +39,7 @@ import { applyEnemyDamage, publishEncounter } from "@/lib/dm/enemy-damage";
 import { classLevelFor } from "@/lib/srd/multiclass";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { spellEngineName, spellFactsFor } from "@/lib/content";
-import { addSheetCondition, rollCard } from "@/lib/dm/action-common";
+import { addSheetCondition } from "@/lib/dm/action-common";
 import { tilesBetween } from "@/lib/dm/attack-spatial";
 import { reactionRefusal } from "@/lib/dm/reaction-gate";
 import { devotedGuard } from "@/lib/dm/devoted-guard";
@@ -48,7 +50,6 @@ import { reactionTimingOf, timingOfDoes, type ReactionTiming, spendsNoReaction }
 import { removeConditions } from "@/lib/dm/condition-logic";
 import { answerKey, answeredBy, attackerFoeId, cutBlow, freshLastHit, heaviestHit, heaviestRaw, hitIdOf, openHitAimed, openHits, plainOfReroll, reactedLate, rerollAttacker, withHitAim, type LastHit, type SwingRecord } from "@/lib/dm/last-hit";
 import type { RollAttacker } from "@/lib/db/rolls";
-import { rollAgainst } from "@/lib/roll-labels";
 import { opportunity, reactionSpell } from "@/lib/dm/reaction-spells";
 import { mantleMove } from "@/lib/dm/ar-wbf-bard-mantle";
 import { reactionPatch, settleLastHit } from "@/lib/dm/reaction-refund";
@@ -64,7 +65,7 @@ import { maneuverReaction } from "@/lib/dm/maneuver-reactions";
 import { applyDmMutation } from "@/lib/dm/mutations";
 import { handleTeleportToken, teleportSquareRefusal } from "@/lib/dm/map-tools";
 import { getBattleMapForEncounter, getTokenByRef } from "@/lib/db/battle-maps";
-import { matchResource, sheetCatalog } from "@/lib/srd/class-resources";
+import { sheetCounter } from "@/lib/srd/class-resources";
 import { resolveSheetRef, unknownSheetRef } from "@/lib/dm/rolls";
 import { spellAuthorsFor } from "@/lib/dm/spell-authors";
 import { standingForDeflection } from "@/lib/dm/ar-ws-deflection";
@@ -205,7 +206,7 @@ function deflectMissiles(ctx: Ctx): ToolResult {
   }
   spendReaction(ctx);
   const dex = computeSheetDerived(sheet).abilityMods.dex;
-  const die = rollCard(campaign, ctx.turn, sheet.id, "custom", `${sheet.name}: Deflect Missiles`, "1d10", null).total;
+  const die = wordedCard(campaign, ctx.turn, sheet.id, "custom", ownDieParts("Deflect Missiles", sheetTarget(sheet)), "1d10", null).total;
   const reduction = die + dex + (monk || sheet.level);
   const corrected = record.swings.map((swing, at) =>
     at === index ? cutBlow(swing, reduction) : swing,
@@ -259,14 +260,14 @@ function throwBack(ctx: Ctx, record: LastHit, monkLevel: number): Record<string,
   const derived = computeSheetDerived(sheet);
   const bonus = derived.abilityMods.dex + derived.proficiencyBonus;
   const thrower: RollAttacker = { kind: "sheet", id: sheet.id, name: sheet.name };
-  const hitRoll = rollCard(campaign, ctx.turn, sheet.id, "attack", rollAgainst("Caught missile", enemy.displayName), tranceFloored(sheet, d20Expression(bonus, apart !== null && apart > 4 ? "disadvantage" : "none")), thrower);
+  const hitRoll = wordedCard(campaign, ctx.turn, sheet.id, "attack", featureParts("Caught missile", foeTarget(enemy)), tranceFloored(sheet, d20Expression(bonus, apart !== null && apart > 4 ? "disadvantage" : "none")), thrower);
   const ac = enemyAcWithEffects(campaign.id, enemy);
   const hit = hitRoll.crit !== "nat1" && (hitRoll.crit === "nat20" || hitRoll.total >= ac);
   if (!hit) {
     return { rolled: hitRoll.total, vsAc: ac, hit: false, ki: "1 ki spent" };
   }
   const faces = `1${martialArtsDie(monkLevel)}`;
-  const damage = rollCard(campaign, ctx.turn, sheet.id, "damage", rollAgainst("Caught missile", enemy.displayName), hitRoll.crit === "nat20" ? `${faces}+${faces}+${derived.abilityMods.dex}` : `${faces}+${derived.abilityMods.dex}`, thrower);
+  const damage = wordedCard(campaign, ctx.turn, sheet.id, "damage", featureParts("Caught missile", foeTarget(enemy)), hitRoll.crit === "nat20" ? `${faces}+${faces}+${derived.abilityMods.dex}` : `${faces}+${derived.abilityMods.dex}`, thrower);
   const applied = applyEnemyDamage(campaign, ctx.turn, encounter, enemy, Math.max(0, damage.total), ctx.sheets, ctx.sheetsById, record.type);
   publishEncounter(campaign.id);
   return { rolled: hitRoll.total, vsAc: ac, hit: true, damage: damage.total, ki: "1 ki spent", ...applied };
@@ -328,7 +329,7 @@ function cuttingWords(ctx: Ctx): ToolResult {
     resources: { ...sheet.resources, bardic_inspiration: { max: pool.max, used: pool.used + 1 } },
   }, "Cutting Words: a Bardic Inspiration die");
   const dieExpression = bardDie(sheet);
-  const die = rollCard(campaign, ctx.turn, sheet.id, "custom", `${sheet.name}: Cutting Words`, dieExpression, null).total;
+  const die = wordedCard(campaign, ctx.turn, sheet.id, "custom", ownDieParts("Cutting Words", sheetTarget(sheet)), dieExpression, null).total;
   const swing = record.swings[index];
   // Off the attack roll when that turns the hit into a miss (a natural 20
   // hits whatever the total), otherwise off the damage.
@@ -398,7 +399,7 @@ function protection(ctx: Ctx): ToolResult {
         ? first.natural
         : first.advantage === "advantage"
           ? first.faces[0]
-          : Math.min(first.natural, rollCard(campaign, ctx.turn, null, "attack", rollAgainst(`${first.attack ?? record.attack} again, at disadvantage (Protection)`, ally.name), "1d20", rerollAttacker(record)).total);
+          : Math.min(first.natural, wordedCard(campaign, ctx.turn, null, "attack", rolledAgainParts(dieSaid("again_disadvantage", { from: recordedUsed(record.attacker, first.attack ?? record.attack) }), "Protection", sheetTarget(ally)), "1d20", rerollAttacker(record)).total);
     const total = first.total - first.natural + kept;
     const missed = kept !== 20 && (kept === 1 || total < first.vsAc);
     if (missed) {
@@ -797,7 +798,7 @@ function useReaction(
   // Warding Maneuver, Strength before Death...) is a use_resource spend: the
   // use, the reaction and the effect go together there, where before this
   // branch let use_reaction spend the reaction and leave the counter full.
-  const counter = matchResource(feature, sheetCatalog(sheet));
+  const counter = sheetCounter(feature, sheet);
   if (counter?.action === "reaction" && sheet.resources?.[counter.id]) {
     // A reaction that teleports its holder (Misty Escape) moves them now when
     // the square is named, through move_token's teleport, which takes the

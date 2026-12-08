@@ -9,8 +9,8 @@ import { isHeldFocus } from "@/components/sheet/paperdoll-logic";
 import { armorChangeMinutes } from "@/lib/dm/don-doff";
 import { guessStands, matchArmor } from "@/lib/srd/armor";
 import { swapQuestion, wearConflict, type WearConflict } from "@/lib/srd/wear-slots";
-import { contentName } from "@/lib/content/names";
-import { magicItemBonus, rowName } from "@/lib/srd/item-row";
+import { findNamed } from "@/lib/language/text-logic";
+import { carriedItemLabel } from "@/lib/content/item-labels";
 import { isTack } from "@/lib/srd/tack";
 import { useLocale } from "@/lib/locale";
 import type { CharacterSheet, EquipmentItem } from "@/lib/schemas/sheet";
@@ -43,10 +43,13 @@ export function SheetGearRow({
   hands = null,
   onHands,
   onDismiss,
+  carry = false,
 }: {
   sheet: CharacterSheet;
   item: EquipmentItem;
   worn: boolean;
+  // A mouse can pick this worn row up and carry it back to the list.
+  carry?: boolean;
   // Worn, but its place is full and its magic does not count: "one cloak at
   // a time" (src/lib/srd/wear-slots.ts).
   idle?: string | null;
@@ -70,14 +73,7 @@ export function SheetGearRow({
   // be put on; only body armor is barred in a fight.
   const t = useT();
   const locale = useLocale();
-  // The row reads in the reader's language (gear, weapons, armor), the magic
-  // bonus riding on the translated base; the row's own key, the icon and
-  // every patch sent stay the stored English name.
-  const shownName = (() => {
-    const shown = contentName("items", { slug: item.slug, name: rowName(item) }, locale);
-    const bonus = magicItemBonus(item.name);
-    return bonus ? `${shown} +${bonus}` : shown;
-  })();
+  const shownName = carriedItemLabel(item, locale);
   const isArmor = matchArmor(item) !== null;
   const isShield = matchArmor(item)?.category === "shield";
   // What the fight bars now (sheet-state.ts wearLock): the route refused an
@@ -122,7 +118,7 @@ export function SheetGearRow({
   const question = useRef<HTMLDivElement>(null);
   const asking = conflict?.item ?? hands?.item ?? null;
   // The other rows a question names, in the reader's language as this row is.
-  const listed = (names: readonly string[]) => names.map((name) => contentName("items", name, locale)).join(t(" and "));
+  const listed = (names: readonly string[]) => names.map((name) => carriedItemLabel(findNamed(sheet.equipment, name, (item) => [item.name]) ?? { name }, locale)).join(t(" and "));
   useEffect(() => {
     if (asking) {
       question.current?.scrollIntoView({ block: "nearest" });
@@ -130,7 +126,14 @@ export function SheetGearRow({
   }, [asking]);
   return (
     <>
-    <div data-gear-row={item.name} data-tone={category} style={itemToneStyle(category, "row")} className="flex items-center gap-2 text-xs text-stone-300">
+    <div
+      data-gear-row={item.name}
+      // Worn, and a mouse can carry it back to the list (SheetDollDrag.tsx).
+      data-doll-carry={carry ? item.name : undefined}
+      data-tone={category}
+      style={itemToneStyle(category, "row")}
+      className={cn("flex items-center gap-2 text-xs text-stone-300", carry && "cursor-grab select-none")}
+    >
       <GameIcon icon={inventoryItemIcon(item)} size="size-6" className="tone-rim" />
       <span className="min-w-0 grow truncate">
         <span className="sr-only">{ITEM_CATEGORY_LABEL[category]}: </span>
@@ -170,9 +173,9 @@ export function SheetGearRow({
         aria-busy={busy}
         aria-label={
           inHand
-            ? `${item.name}: ${wearLabel}. ${worn ? "Pack it away" : "Take it in hand"}.`
+            ? `${shownName}: ${wearLabel}. ${worn ? "Pack it away" : "Take it in hand"}.`
             : tack
-              ? `${item.name}: ${wearLabel}. ${worn ? "Take it off your mount" : "Put it on your mount"}.`
+              ? `${shownName}: ${wearLabel}. ${worn ? "Take it off your mount" : "Put it on your mount"}.`
               : undefined
         }
         title={
@@ -323,9 +326,12 @@ export function SheetGearRows({
   pending,
   onPending,
   onGear,
+  carries,
 }: {
   sheet: CharacterSheet;
   items: EquipmentItem[];
+  // Which worn rows a mouse can carry back to the list (SheetDollDrag.tsx).
+  carries?: (item: EquipmentItem) => boolean;
   armor: { armorName: string | null; shieldName: string | null };
   corrects: boolean;
   inCombat: boolean;
@@ -346,6 +352,7 @@ export function SheetGearRows({
         key={item.name}
         sheet={sheet}
         item={item}
+        carry={carries?.(item) ?? false}
         worn={state.worn}
         idle={state.idle}
         inCombat={inCombat}

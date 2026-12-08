@@ -30,7 +30,10 @@ import type { RollArgs } from "@/lib/dm/roll-args";
 import { DM_TOOL_NAME_PATTERN, invokeToolCallRegex, toolTextRegex, withoutIdArguments, withoutServerLines, xmlToolCallRegex } from "@/lib/dm/tool-text";
 import { acBreakdownFor, computeSheetDerived, findSkill, SRD_SKILLS } from "@/lib/srd";
 import { CALCULATED_ANSWER, calculatedAnswer } from "@/lib/dm/genre-gb-calculated";
-import { withoutSentences, type NarrationClaim } from "@/lib/dm/claims-logic";
+import { squash, withoutSentences, type NarrationClaim } from "@/lib/dm/claims-logic";
+import { collectExchanges, type GuardMessage } from "@/lib/dm/engine-boundary";
+import { normalizeAbility } from "@/lib/dm/arg-coerce";
+import { ABILITY_NAMES } from "@/lib/srd/legality/types";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import type { Light } from "@/lib/dm/notice-logic";
 import type { StreamedToolCall } from "@/lib/model-client";
@@ -38,7 +41,8 @@ import { senseCheckFailure } from "@/lib/srd/sense-checks";
 import { sightRotPenalty } from "@/lib/srd/afflictions";
 import { unknownRef, type ToolError } from "@/lib/dm/tool-errors";
 import { textKey } from "@/lib/language/text-logic";
-import { checkParts, type RollParts } from "@/lib/roll-parts";
+import { askedParts, checkParts, initiativeParts, rollAbility, rollSkill, type RollParts, type RollSaid } from "@/lib/roll-parts";
+import type { StoredRoll } from "@/lib/db/rolls";
 import { authoredCheckFloor } from "@/lib/srd/authored-effects-more";
 import { authoredCheckSwap } from "@/lib/srd/authored-effects";
 import { tranceResolved } from "@/lib/dm/ar-ws-trance-floor";
@@ -281,16 +285,35 @@ const CHECK_KIND = {
 // reads them as roll_ask claims in any language; each becomes a synthetic
 // request_roll call for its character, or every character for "all", and
 // the sentence holding it is stripped: the roll card carries the ask.
+//
+// Never a roll this turn already made (issue 1193). The reply that tells a
+// roll's result ("Her Wisdom (Insight) check comes up 5") was read as asking
+// it again, in German and in English, by gpt-oss-20b at temperature 0: the
+// Insight check was rolled a second time, a Wisdom save nobody asked for
+// came with it, and the telling of the first result was dropped for theirs.
+// So an ask for the same roll of the same character as one the turn made
+// (made), or whose words hold that character's total, rolls nothing and its
+// sentence stays in the story. One sentence asks one roll of a character.
 export function rollAsksFromClaims(
   text: string,
   claims: readonly NarrationClaim[],
   sheets: readonly CharacterSheet[],
+  made: readonly MadeRoll[] = [],
+  // Rolls of earlier turns the prompt still lists as recent: words that hold
+  // one's total tell it again and ask nothing (audit 2026-12-06, E2: last
+  // turn's Insight 5, told as "With a 5 on her Insight check", rolled
+  // Insight again). Held to the told total alone, never to being the same
+  // roll, so a fresh attempt asked in words still rolls.
+  recent: readonly MadeRoll[] = [],
 ): { text: string; calls: ParsedToolCall[] } {
   const asks = claims.filter((claim) => claim.kind === "roll_ask");
   if (!text || !asks.length) {
     return { text, calls: [] };
   }
   const calls: ParsedToolCall[] = [];
+  const rolled: MadeRoll[] = [...made];
+  const asked = new Set<string>();
+  const kept: string[] = [];
   for (const ask of asks) {
     const base: Record<string, unknown> = { kind: CHECK_KIND[ask.check] };
     if (ask.check === "skill") {
@@ -303,18 +326,161 @@ export function rollAsksFromClaims(
       base.dc = ask.dc;
     }
     const targets = ask.character === "all" ? sheets.map((sheet) => sheet.id) : [ask.character];
+    const quote = squash(ask.quote);
+    let any = false;
     for (const characterId of targets) {
+      const roll: MadeRoll = { characterId, kind: CHECK_KIND[ask.check], skill: ask.skill ?? null, ability: ask.ability ?? null, total: null };
+      if (
+        asked.has(`${characterId}\n${quote}`) ||
+        rolled.some((earlier) => sameRoll(earlier, roll) || toldTotal(ask, earlier, characterId)) ||
+        recent.some((earlier) => toldTotal(ask, earlier, characterId))
+      ) {
+        continue;
+      }
+      asked.add(`${characterId}\n${quote}`);
+      rolled.push(roll);
+      any = true;
       calls.push({
         id: `prose-roll-${calls.length}`,
         name: "request_roll",
         rawArguments: JSON.stringify({ ...base, characterId }),
       });
     }
+    if (any) {
+      kept.push(ask.quote);
+    }
   }
   return {
-    text: withoutSentences(text, asks.map((ask) => ask.quote)),
+    text: kept.length ? withoutSentences(text, kept) : text,
     calls,
   };
+}
+
+// A d20 roll this turn already made, or put in front of its player, for one
+// character: from request_roll or group_check, as rollsMade reads them, or
+// from the rolls the turn recorded (rollsRecorded).
+export type MadeRoll = {
+  characterId: string;
+  kind: (typeof CHECK_KIND)[keyof typeof CHECK_KIND];
+  // An SRD skill id, for a skill check.
+  skill: string | null;
+  ability: string | null;
+  // The total, once its dice are in.
+  total: number | null;
+};
+
+function skillId(name: unknown): string | null {
+  return typeof name === "string" && name.trim() ? (findSkill(textKey(name).replace(/[\s-]+/g, "_"))?.id ?? null) : null;
+}
+
+// The same roll asked again: the same kind with the same skill or ability,
+// or a bare check of the ability a skill check made just now (a Wisdom
+// check read from the words that told the Wisdom (Insight) check).
+function sameRoll(earlier: MadeRoll, ask: MadeRoll): boolean {
+  if (earlier.characterId !== ask.characterId) {
+    return false;
+  }
+  if (earlier.kind === ask.kind) {
+    return earlier.kind === "initiative" || (earlier.kind === "skill_check" ? earlier.skill === ask.skill : earlier.ability === ask.ability);
+  }
+  const skillAbility = earlier.kind === "skill_check" && earlier.skill ? SRD_SKILLS.find((entry) => entry.id === earlier.skill)?.ability : undefined;
+  return ask.kind === "ability_check" && skillAbility !== undefined && skillAbility === ask.ability;
+}
+
+// Words that hold the total of a roll this character made this turn tell
+// that roll's result: a number in them other than the DC they ask.
+function toldTotal(ask: Extract<NarrationClaim, { kind: "roll_ask" }>, earlier: MadeRoll, characterId: string): boolean {
+  if (earlier.characterId !== characterId || earlier.total === null) {
+    return false;
+  }
+  return [...ask.quote.matchAll(/\d+/g)].some((found) => Number(found[0]) === earlier.total && Number(found[0]) !== ask.dc);
+}
+
+// The rolls the turn already made, named for the model where a correction
+// sends it back to the dice (turn.ts WRITTEN_ROLL_CORRECTION). A reply that
+// told the Insight check it had just rolled, with a roll marker written
+// beside it, was told it "rolls nothing", and gpt-oss-20b rolled the same
+// Insight check again in three replies of six; with the rolls named, in none
+// (issue 1193). Empty when the turn rolled nothing.
+export function madeRollsLine(made: readonly MadeRoll[], sheets: readonly CharacterSheet[]): string {
+  const said = made.map((roll) => {
+    const who = sheets.find((sheet) => sheet.id === roll.characterId)?.name ?? roll.characterId;
+    const ability = roll.ability ? (ABILITY_NAMES[roll.ability] ?? roll.ability) : "";
+    const skill = roll.skill ? (SRD_SKILLS.find((entry) => entry.id === roll.skill)?.name ?? roll.skill) : "";
+    const what = roll.kind === "skill_check" ? `${skill} check` : roll.kind === "saving_throw" ? `${ability} saving throw` : roll.kind === "initiative" ? "initiative" : `${ability} check`;
+    return `${who}'s ${what.trim()}${roll.total === null ? "" : ` (${roll.total})`}`;
+  });
+  return said.length ? `The rolls this turn already made stand and are never rolled again: ${said.join(", ")}.` : "";
+}
+
+// The d20 rolls the turn's calls made or put in front of a player, by
+// character: a request_roll answered with anything but an error, and each
+// character a group_check rolled. A roll the model never got to send (its
+// call refused) asked nothing of anyone.
+export function rollsMade(conversation: readonly GuardMessage[], sheets: readonly CharacterSheet[]): MadeRoll[] {
+  const byId = new Map(sheets.map((sheet) => [sheet.id, sheet]));
+  const refOf = (ref: unknown) => (typeof ref === "string" ? resolveSheetRef(ref, [...sheets], byId)?.id ?? null : null);
+  const made: MadeRoll[] = [];
+  for (const exchange of collectExchanges(conversation)) {
+    if (!exchange.result || "error" in exchange.result || (exchange.name !== "request_roll" && exchange.name !== "group_check")) {
+      continue;
+    }
+    let args: Record<string, unknown>;
+    try {
+      args = JSON.parse(exchange.arguments || "{}") as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const named = normalizeAbility(args.ability);
+    const ability = typeof named === "string" ? named : null;
+    const total = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
+    if (exchange.name === "request_roll") {
+      const characterId = refOf(args.characterId);
+      const kind = Object.values(CHECK_KIND).find((entry) => entry === args.kind);
+      if (characterId && kind) {
+        made.push({ characterId, kind, skill: kind === "skill_check" ? skillId(args.skill) : null, ability, total: total(exchange.result.total) });
+      }
+      continue;
+    }
+    const skill = skillId(args.skill);
+    const results = Array.isArray(exchange.result.results) ? (exchange.result.results as Array<{ name?: unknown; total?: unknown }>) : [];
+    const ids = Array.isArray(args.characterIds) && args.characterIds.length ? args.characterIds.map(refOf) : sheets.map((sheet) => sheet.id);
+    for (const characterId of ids) {
+      if (characterId) {
+        const name = byId.get(characterId)?.name;
+        const entry = results.find((result) => typeof result.name === "string" && name !== undefined && textKey(result.name) === textKey(name));
+        made.push({ characterId, kind: skill ? "skill_check" : "ability_check", skill, ability: skill ? null : ability, total: total(entry?.total) });
+      }
+    }
+  }
+  return made;
+}
+
+// The d20 rolls among stored rolls, each by the party character who made it
+// and by its skill or its ability: what a turn rolled inside any tool, read
+// from the rolls it recorded. rollsMade reads two tools' calls, so a
+// Persuasion check social_check rolled, the save set_condition rolls, a
+// relationship beat, a stabilizing Medicine check and a contest's check were
+// each told by the next reply, read as an ask and rolled a second time
+// (audit 2026-12-06, E1). An attack or a damage roll is no check, and a roll
+// with no party character is a foe's own.
+export function rollsRecorded(rolls: readonly Pick<StoredRoll, "characterId" | "kind" | "total" | "parts" | "detail">[], sheets: readonly CharacterSheet[]): MadeRoll[] {
+  const party = new Set(sheets.map((sheet) => sheet.id));
+  const made: MadeRoll[] = [];
+  for (const roll of rolls) {
+    const kind = Object.values(CHECK_KIND).find((entry) => entry === roll.kind);
+    if (!kind || !roll.characterId || !party.has(roll.characterId)) {
+      continue;
+    }
+    made.push({
+      characterId: roll.characterId,
+      kind,
+      skill: kind === "skill_check" ? rollSkill(roll) : null,
+      ability: kind === "saving_throw" || kind === "ability_check" ? rollAbility(roll) : null,
+      total: roll.total,
+    });
+  }
+  return made;
 }
 
 // Resolve a request_roll call into a canonical expression using the sheet as
@@ -402,6 +568,15 @@ function resolveUnfloored(
       // skill or ability, a save's ability and what it resists
       // (src/lib/roll-parts.ts). None where no rule reads anything back.
       parts?: RollParts;
+      // What the roll says of itself where it is shown under the resolver's
+      // own word (a roll asked for by name: request_roll, a player's own from
+      // their sheet): the same fields with how the roll is said beside them,
+      // which make its words in the reader's language (issue #1064), or the
+      // words a GM typed for a roll that has an expression of its own. A
+      // caller that writes a sentence of its own hands the door that sentence
+      // and `parts`, never this: `parts` alone make no words, so its roll is
+      // still shown by its sentence.
+      said: RollSaid<RollParts>;
       conditionNotes?: string[];
       // Condition name the caller must clear: an inspiration die was folded
       // into the expression and is now spent.
@@ -724,6 +899,7 @@ function resolveUnfloored(
       expression: `${base}${bonusDie}${featRider?.die ? `+${featRider.die}` : ""}`,
       detail: skill.id,
       parts: checkParts({ skill: skill.id }),
+      said: { parts: askedParts("skill_check", checkParts({ skill: skill.id })) },
       ...(skillNotes.length ? { conditionNotes: skillNotes } : {}),
       ...inspirationFields,
     };
@@ -751,6 +927,9 @@ function resolveUnfloored(
     return {
       expression: `${luckyBase}${bonusDie}`,
       detail: "death",
+      // A death save's one caller says it in fields of its own, with what
+      // rode it (src/lib/dm/death.ts, roll-parts.ts deathSaveParts).
+      said: { detail: "death" },
       ...(deathNotes.length ? { conditionNotes: deathNotes } : {}),
       ...inspirationFields,
     };
@@ -810,11 +989,13 @@ function resolveUnfloored(
       /^(\d+d20(?:k[hl]\d+)?)/,
       `$1${lucky ? "r1" : ""}${calculated ? "f20" : floor > 1 ? `f${floor}` : ""}`,
     );
+    const read: RollParts = { ...checkParts({ ability: args.ability }), ...(args.kind === "saving_throw" && listedAgainst(named(args.against)) ? { resists: listedAgainst(named(args.against)) } : {}) };
     return {
       // Jury-Rig: "gives a tool user +1d4 for 1 hour" (genre-cc-a-spends.ts).
       expression: `${luckyBase}${bonusDie}${args.kind === "ability_check" && args.tool && juryRigged(sheet) ? "+1d4" : ""}`,
       detail: args.ability,
-      parts: { ...checkParts({ ability: args.ability }), ...(args.kind === "saving_throw" && listedAgainst(named(args.against)) ? { resists: listedAgainst(named(args.against)) } : {}) },
+      parts: read,
+      said: { parts: askedParts(args.kind, read) },
       ...(abilityNotes.length ? { conditionNotes: abilityNotes } : {}),
       ...inspirationFields,
     };
@@ -842,6 +1023,7 @@ function resolveUnfloored(
     return {
       expression: `${luckyBase}${effects.diceSuffix}${bond ? `+${bond.dice}` : ""}`,
       detail: "initiative",
+      said: { parts: initiativeParts() },
       ...(initiativeNotes.length ? { conditionNotes: initiativeNotes } : {}),
       ...inspirationFields,
     };
@@ -852,7 +1034,9 @@ function resolveUnfloored(
   if (!args.expression) {
     return { error: `${args.kind} needs a dice expression like "1d20+4" or "2d6+2".`, retry: true };
   }
-  return { expression: args.expression, detail: args.reason?.slice(0, 60) ?? "" };
+  // The words are the GM's or the model's own, shown as they were typed.
+  const typed = args.reason?.slice(0, 60) ?? "";
+  return { expression: args.expression, detail: typed, said: { detail: typed } };
 }
 
 // A custom roll that is really a check, a save or an attack: a d20 with a

@@ -21,6 +21,7 @@
 //
 // Called by authored-spend-effects.ts resolveSpendEffect (kind wild_magic_surge; the barbarian's Wild Surge is kind wild_surge).
 
+import { besideParts, dieParts, dieSaid, featureParts, featureUsed, saveSaid, sheetTarget } from "@/lib/roll-parts";
 import { classSaveDc } from "@/lib/dm/command-undead";
 import { getActiveEncounter, getEnemy, listEnemies } from "@/lib/db/encounters";
 import { getSheetById, listSheets } from "@/lib/db/sheets";
@@ -31,7 +32,7 @@ import { creditFeatureTeleport } from "@/lib/dm/feature-teleport";
 import { rollCharacterSave, rollEnemySave } from "@/lib/dm/forced-save";
 import { applyPcDamage } from "@/lib/dm/pc-damage";
 import { regainHitPoints } from "@/lib/dm/regain";
-import { rollCard, sheetAttacker } from "@/lib/dm/roll-card";
+import { sheetAttacker, wordedCard } from "@/lib/dm/roll-card";
 import { hurtEnemy } from "@/lib/dm/spell-aura";
 import type { ToolError } from "@/lib/dm/tool-errors";
 import { computeSheetDerived } from "@/lib/srd";
@@ -59,8 +60,12 @@ export function surgeChanceAfter(sheet: CharacterSheet, spell: { level: number; 
     : `The GM may have ${sheet.name} roll a d20 for a ${WILD_MAGIC_SURGE} now: use_resource "${WILD_MAGIC_SURGE}" rolls it, and on a 1 rolls on the wild magic table.`;
 }
 
-const dice = (ctx: SpendContext, label: string, expression: string) =>
-  rollCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", `${ctx.sheet.name}: ${WILD_MAGIC_SURGE}, ${label}`, expression, null).total;
+// The dice of one of the table's entries, by the entry's name, and with no
+// entry the die that picks one on the table.
+const dice = (ctx: SpendContext, entry: string | null, expression: string) => {
+  const surge = dieParts(dieSaid(entry === null ? "wild_table" : "part", { from: featureUsed(WILD_MAGIC_SURGE) }), sheetTarget(ctx.sheet));
+  return wordedCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", entry === null ? surge : besideParts(surge, featureUsed(entry)), expression, null).total;
+};
 
 // The entry applied: what it writes on the sorcerer's own sheet (built on the
 // sheet as it stands once the entry's other writes are done) and the lines.
@@ -141,15 +146,15 @@ function burst(ctx: SpendContext, entry: SurgeEntry, effect: Extract<SurgeEntry[
   if (!foes.length && !friends.length) {
     return [`Nobody else stands within ${effect.rangeFt} feet of ${sheet.name}.`];
   }
-  const rolled = rollCard(campaign, ctx.turn, sheet.id, "damage", `${ctx.spend.name}: ${entry.name}`, effect.dice, sheetAttacker(sheet)).total;
+  const rolled = wordedCard(campaign, ctx.turn, sheet.id, "damage", featureParts(`${ctx.spend.name}: ${entry.name}`), effect.dice, sheetAttacker(sheet)).total;
   const lines: string[] = [];
   for (const enemy of foes) {
-    const save = rollEnemySave(campaign.id, enemy, effect.save, dc, { magical: true, record: { turn: ctx.turn ?? undefined, detail: `${enemy.displayName}: ${effect.save.toUpperCase()} save against ${ctx.spend.name}` } });
+    const save = rollEnemySave(campaign.id, enemy, effect.save, dc, { magical: true, record: { turn: ctx.turn ?? undefined, save: saveSaid("against", featureUsed(ctx.spend.name)) } });
     const amount = save.success ? Math.floor(rolled / 2) : rolled;
     lines.push(amount > 0 ? hurtEnemy(campaign, encounter, getEnemy(enemy.id) ?? enemy, amount, effect.type, ctx.spend.name) : `${enemy.displayName} takes no damage.`);
   }
   for (const friend of friends) {
-    const save = rollCharacterSave(campaign, ctx.turn, friend, effect.save, dc, `${friend.name}: ${effect.save.toUpperCase()} save against ${ctx.spend.name}`);
+    const save = rollCharacterSave(campaign, ctx.turn, friend, effect.save, dc, saveSaid("against", featureUsed(ctx.spend.name), { named: true }));
     const amount = save.success ? Math.floor(rolled / 2) : rolled;
     const out = amount > 0 ? applyPcDamage(campaign, ctx.turnId, getSheetById(friend.id) ?? friend, { amount, type: effect.type, reason: `${ctx.spend.name}: ${entry.name}` }) : null;
     lines.push(`${friend.name} ${save.success ? "saves" : "fails"} and takes ${amount} ${effect.type} damage${out && typeof out.hp === "string" ? ` (HP ${out.hp})` : ""}.`);
@@ -165,7 +170,7 @@ export function wildSurge(ctx: SpendContext, does: Does): Resolution {
   // With Tides of Chaos spent the surge is triggered; otherwise the d20 decides.
   let surges = tidesSpent;
   if (!tidesSpent) {
-    const d20 = rollCard(ctx.campaign, ctx.turn, sheet.id, "custom", `${sheet.name}: ${WILD_MAGIC_SURGE} (on a 1 the magic surges)`, "1d20", null).total;
+    const d20 = wordedCard(ctx.campaign, ctx.turn, sheet.id, "custom", dieParts(dieSaid("surges_on_1", { from: featureUsed(WILD_MAGIC_SURGE) }), sheetTarget(sheet)), "1d20", null).total;
     result.d20 = d20;
     surges = d20 === 1;
   }
@@ -175,7 +180,7 @@ export function wildSurge(ctx: SpendContext, does: Does): Resolution {
   // different rolls wait on the sorcerer's pick (pickChaos); the same number
   // twice is that entry.
   const chaos = surges && holdsFeature(sheet, CONTROLLED_CHAOS);
-  const faces = surges ? Array.from({ length: chaos ? 2 : 1 }, () => entryAt(dice(ctx, "the wild magic table", `1d${WILD_SURGE_TABLE.length}`))) : [];
+  const faces = surges ? Array.from({ length: chaos ? 2 : 1 }, () => entryAt(dice(ctx, null, `1d${WILD_SURGE_TABLE.length}`))) : [];
   if (faces.length === 2 && faces[0] !== faces[1]) {
     result.choices = faces.map((face) => ({ roll: face, name: WILD_SURGE_TABLE[face - 1].name, text: WILD_SURGE_TABLE[face - 1].text }));
     applied.push(`${WILD_MAGIC_SURGE}, Controlled Chaos: ${faces.map((face) => `${face} (${WILD_SURGE_TABLE[face - 1].name})`).join(" or ")}. ${sheet.name} picks one: use_resource "${CONTROLLED_CHAOS}" with variant the number.`);

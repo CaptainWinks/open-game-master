@@ -3,7 +3,7 @@
 // and tool tours. The account records which of these a person finished and
 // at which version; the route records no other id. No "@/" imports here:
 // scripts/test-tours.mjs loads it straight from disk.
-import { DM_TOUR_ID, PLAYER_TOUR_ID } from "./table.ts";
+import { DM_TOUR_ID, PLAYER_TOUR_ID } from "./table-ids.ts";
 import { HUB_TOUR_ID, SHELF_TOUR_ID, SYSTEM_TOURS, systemTourId } from "./workshop.ts";
 
 // The first fight's two-row card (HandTutorial.tsx). Kept here rather than
@@ -63,7 +63,8 @@ export function tourVersion(tourId: string): number {
 const EDITED: Readonly<Record<string, number>> = {
   // The composer's @ menu (issue 650): a line in Take your turn, Say what
   // you do, and the GM's Narrate and OOC.
-  "table-player": 2,
+  // Then the Dice step: who rolls your dice (server, digital or physical).
+  "table-player": 3,
   "table-dm": 2,
 };
 

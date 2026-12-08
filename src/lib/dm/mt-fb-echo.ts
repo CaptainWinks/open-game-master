@@ -32,7 +32,8 @@ import { spendEnemyAction } from "@/lib/dm/enemy-approach";
 import { attackNamed } from "@/lib/dm/enemy-profile";
 import { ownTurnOf } from "@/lib/dm/held-turn";
 import { recordTrigger } from "@/lib/dm/last-save";
-import { enemyAttacker, rollCard } from "@/lib/dm/roll-card";
+import { enemyAttacker, wordedCard } from "@/lib/dm/roll-card";
+import { actionUsed, dieParts, dieSaid, echoSaveParts, foeTarget, type RollUsed, sheetTarget, tokenTarget } from "@/lib/roll-parts";
 import { resolveTargetFoe } from "@/lib/dm/sheet-foe";
 import { noneNamed, type ToolError, type ToolResult } from "@/lib/dm/tool-errors";
 import type { Ability, CharacterSheet, FullPatchSheetInput } from "@/lib/schemas/sheet";
@@ -142,7 +143,10 @@ export function echoAreaSave(
   campaign: Campaign,
   turn: DmTurn | null,
   refId: string,
-  input: { ability: Ability; dc: number; damage: number; halfOnSave: boolean; label: string },
+  // `from`: what the area is (a spell, a creature's action, or the engine's
+  // own "the area" where the call names no spell); `label` the same in
+  // words, for the line that says what destroyed the echo.
+  input: { ability: Ability; dc: number; damage: number; halfOnSave: boolean; label: string; from: RollUsed },
 ): Record<string, unknown> | null {
   const owner = echoOwnerOf({ kind: "prop", refId });
   const sheet = owner ? getSheetById(owner) : null;
@@ -150,7 +154,7 @@ export function echoAreaSave(
     return null;
   }
   const mod = computeSheetDerived(sheet).saves[input.ability];
-  const roll = rollCard(campaign, turn, sheet.id, "custom", `${sheet.name}'s echo: ${input.ability.toUpperCase()} save against ${input.label}`, `1d20${mod >= 0 ? "+" : ""}${mod}`, null);
+  const roll = wordedCard(campaign, turn, sheet.id, "custom", echoSaveParts(sheetTarget(sheet), input.ability, input.from), `1d20${mod >= 0 ? "+" : ""}${mod}`, null);
   const saved = roll.total >= input.dc;
   const destroyed = input.damage > 0 && (!saved || input.halfOnSave);
   const line = destroyed ? destroyEcho(campaign.id, sheet.id, { refId }, `${input.label} caught it`) : null;
@@ -383,7 +387,7 @@ export function enemyStrikesEcho(
     return { error: `${enemy.displayName} has no attack on its block to make at ${echo.name}.`, retry: true };
   }
   const ac = 14 + proficiency(knight);
-  const rolled = rollCard(campaign, turn, null, "attack", `${enemy.displayName}: ${attack.name} at ${echo.name} (AC ${ac})`, `1d20${attack.toHit >= 0 ? "+" : ""}${attack.toHit}`, enemyAttacker(enemy));
+  const rolled = wordedCard(campaign, turn, null, "attack", dieParts(dieSaid("at_ac", { from: actionUsed(attack), at: ac }), foeTarget(enemy), [tokenTarget(echo)]), `1d20${attack.toHit >= 0 ? "+" : ""}${attack.toHit}`, enemyAttacker(enemy));
   const natural = rolled.terms.find((term) => term.kind === "dice")?.dice?.[0]?.value ?? 0;
   const hit = natural === 20 || (natural !== 1 && rolled.total >= ac);
   const live = getActiveEncounter(campaign.id) ?? encounter;

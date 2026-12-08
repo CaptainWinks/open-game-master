@@ -11,6 +11,8 @@ import { floorNoticeKey, liveNotice, type HandNotice } from "@/lib/battlemap/han
 import { useT } from "@/lib/locale";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { TurnHoldNote, useTurnHeld } from "@/app/campaigns/[campaignId]/TurnHoldNote";
+import type { MoveSuggestion } from "@/lib/dm/suggest-logic";
+import { spotlightAnsweredBy, spotlightHasAnswers } from "@/lib/dm/spotlight-logic";
 
 // Spotlight, held-responses, and initiative banners above the composer;
 // the lead gets the release/skip buttons, the current player gets End turn.
@@ -23,6 +25,7 @@ export function FloorBanners({
   steersStory,
   meUserId = "",
   onRelease,
+  onUseSuggestion,
 }: {
   campaignId: string;
   floor: Floor;
@@ -32,6 +35,9 @@ export function FloorBanners({
   steersStory: boolean;
   meUserId?: string;
   onRelease: () => void;
+  // "Suggest my move" (winks fork): put a suggested action in the message
+  // box, and with send, send it at once.
+  onUseSuggestion?: (action: string, send: boolean) => void;
 }) {
   const [endingTurn, setEndingTurn] = useState(false);
   const t = useT();
@@ -45,6 +51,45 @@ export function FloorBanners({
     floor.mode === "initiative" && meUserId !== "" && floor.userIds.includes(meUserId);
   // The End Turn is in and the move waits on a watcher's stop.
   const held = useTurnHeld(encounter);
+  // "Suggest my move" (winks fork): options for this turn only, so they
+  // vanish when the turn moves on. Keyed by the fight's own turn (which
+  // fight, which round, whose slot), not the floor's notice key: options that
+  // came back were dropped unseen when that key moved under them while the
+  // coach was thinking (live 2026-11-29).
+  const [suggestEntry, setSuggestEntry] = useState<{ stamp: string; options: MoveSuggestion[]; error: string } | null>(null);
+  const [suggesting, setSuggesting] = useState(false);
+  // Out of a fight (winks fork, ROADMAP V21 item 3) the options belong to the
+  // floor as it stands; a fight starting or the floor changing drops them.
+  const exploring =
+    !encounter &&
+    meUserId !== "" &&
+    (floor.mode === "open" ||
+      (floor.mode === "spotlight" && spotlighted.some((sheet) => sheet.userId === meUserId) && !floor.respondedUserIds.includes(meUserId)));
+  const turnStamp = encounter
+    ? `${encounter.id}|${encounter.round ?? 0}|${encounter.turnIndex ?? -1}`
+    : `scene|${floor.mode}`;
+  const suggestions = suggestEntry && suggestEntry.stamp === turnStamp ? suggestEntry : null;
+
+  async function suggest() {
+    setSuggesting(true);
+    const stamp = turnStamp;
+    try {
+      const response = await fetch(`/api/campaigns/${campaignId}/suggest`, { method: "POST" });
+      const data = (await response.json().catch(() => ({}))) as { options?: MoveSuggestion[]; error?: string };
+      const options = response.ok ? (data.options ?? []) : [];
+      const error = response.ok ? (options.length ? "" : t("No suggestions right now.")) : (data.error ?? t("No suggestions right now."));
+      setSuggestEntry({ stamp, options, error });
+    } catch {
+      setSuggestEntry({ stamp, options: [], error: t("Could not reach the table.") });
+    } finally {
+      setSuggesting(false);
+    }
+  }
+
+  function applySuggestion(action: string, send: boolean) {
+    setSuggestEntry(null);
+    onUseSuggestion?.(action, send);
+  }
 
   // Attacks no longer end the turn by themselves (movement and bonus
   // actions stay open), so this is the player's way to say "done".
@@ -74,6 +119,21 @@ export function FloorBanners({
           actions={
             myInitiativeTurn || steersStory ? (
               <>
+                {myInitiativeTurn && onUseSuggestion ? (
+                  <button
+                    type="button"
+                    onClick={() => void suggest()}
+                    disabled={suggesting || Boolean(held)}
+                    aria-busy={suggesting ? true : undefined}
+                    className={bannerButtonClass()}
+                    // Only the banner offers it, so world.css keeps the
+                    // banner over a docked Hand for a player too.
+                    data-banner-lead=""
+                    title={t("Not sure what to do? Get three good options for this turn.")}
+                  >
+                    {suggesting ? t("Thinking…") : t("Suggest")}
+                  </button>
+                ) : null}
                 {myInitiativeTurn ? (
                   <button
                     type="button"
@@ -138,12 +198,51 @@ export function FloorBanners({
               {refusal}
             </span>
           ) : null}
+          {myInitiativeTurn && suggestions ? (
+            // A div, not a span.block: on a wide cinematic table world.css
+            // hides the banner body's span.block lines (the order, read off
+            // the ribbon there), and that hid the options too (live
+            // 2026-11-29: two replies of 3 options, none seen).
+            <div className="mt-1.5 animate-fade-up space-y-1.5" data-suggestions="">
+              {suggestions.error ? (
+                <span role="alert" className="block text-xs text-amber-200">
+                  {suggestions.error}
+                </span>
+              ) : null}
+              {suggestions.options.map((option, index) => (
+                <span key={`${index}-${option.label}`} className="flex items-start gap-2 rounded-md border border-amber-900/50 bg-stone-950/40 px-2 py-1.5">
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-semibold text-amber-100">{option.label}</span>
+                    {option.why ? <span className="block text-xs text-stone-300">{option.why}</span> : null}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => applySuggestion(option.action, false)}
+                    className={bannerButtonClass()}
+                    title={option.action}
+                  >
+                    {t("Use")}
+                  </button>
+                  {index === 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => applySuggestion(option.action, true)}
+                      className={bannerButtonClass(true)}
+                      title={option.action}
+                    >
+                      {t("Do it for me")}
+                    </button>
+                  ) : null}
+                </span>
+              ))}
+            </div>
+          ) : null}
         </SessionBanner>
       ) : null}
       {floor.mode === "spotlight" ? (
         <SessionBanner
           glyph="sense-truesight"
-          title={floor.respondedUserIds.length ? t("Spotlight, waiting on") : t("Spotlight")}
+          title={spotlightHasAnswers(floor) ? t("Spotlight, waiting on") : t("Spotlight")}
           lead={
             spotlighted.some((sheet) => sheet.portrait) ? (
               <span className="flex shrink-0 -space-x-2">
@@ -173,7 +272,7 @@ export function FloorBanners({
             <span>
               {spotlighted.length
                 ? spotlighted.map((sheet, index) => {
-                    const responded = floor.respondedUserIds.includes(sheet.userId);
+                    const responded = spotlightAnsweredBy(floor, sheet);
                     return (
                       <span
                         key={sheet.id}
@@ -191,6 +290,47 @@ export function FloorBanners({
               ) : null}
             </span>
         </SessionBanner>
+      ) : null}
+      {exploring && onUseSuggestion ? (
+        <div className="mb-1.5" data-suggest-scene="">
+          <div className="flex items-center justify-end gap-2">
+            {suggestions ? (
+              <button type="button" onClick={() => setSuggestEntry(null)} className="text-xs text-stone-400 hover:text-stone-200">
+                {t("Hide ideas")}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void suggest()}
+              disabled={suggesting}
+              aria-busy={suggesting ? true : undefined}
+              className={bannerButtonClass()}
+              title={t("Not sure what to do? Get three ideas for your character in this scene.")}
+            >
+              {suggesting ? t("Thinking…") : t("Suggest")}
+            </button>
+          </div>
+          {suggestions ? (
+            <div className="mt-1.5 animate-fade-up space-y-1.5" data-suggestions="">
+              {suggestions.error ? (
+                <span role="alert" className="block text-xs text-amber-200">
+                  {suggestions.error}
+                </span>
+              ) : null}
+              {suggestions.options.map((option, index) => (
+                <span key={`${index}-${option.label}`} className="flex items-start gap-2 rounded-md border border-amber-900/50 bg-stone-950/40 px-2 py-1.5">
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-semibold text-amber-100">{option.label}</span>
+                    {option.why ? <span className="block text-xs text-stone-300">{option.why}</span> : null}
+                  </span>
+                  <button type="button" onClick={() => applySuggestion(option.action, false)} className={bannerButtonClass()} title={option.action}>
+                    {t("Use")}
+                  </button>
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
       ) : null}
       {floor.mode === "hold" && floor.next.mode === "initiative" && encounter?.enemyTurns ? (
         // A fight held for the enemies' turns (src/lib/dm/enemies-due.ts).

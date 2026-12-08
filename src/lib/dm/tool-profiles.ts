@@ -373,17 +373,25 @@ export const COMPACT_OMITS: Record<string, string[]> = {
   // Where an enemy steps down from its mount (issue 1091): with neither, the
   // nearest open square beside it.
   dismount: ["x", "y"],
+  // The light on what a check by sight looks at (place-light.ts
+  // rollerLight): with it a shop turn's group no longer fitted the 16K core.
+  // The question a check in the dark asks names it, and is heard.
+  request_roll: ["seenIn"],
+  group_check: ["seenIn"],
 };
 
-// Arguments only a table with a pet can use (ProfileSignals.pets): a compact
-// call to a table with none leaves them off. heal's petName alone is about 20
-// tokens, and the 16K core had less than that to spare once it came (a shop
-// turn's group no longer fitted beside it).
+// Arguments only a table with a pet can use (ProfileSignals.pets): a call to
+// a table with none leaves them off, on every profile (turn.ts dmTurnTools).
+// heal's petName alone is about 20 tokens, and the 16K core had less than
+// that to spare once it came (a shop turn's group no longer fitted beside
+// it); request_roll's (a pet's own check, issue 1219) left a 48K window under
+// the trimmed set's spare room.
 export const COMPACT_PET_FIELDS: Record<string, string[]> = {
   heal: ["petName"],
+  request_roll: ["petName"],
 };
 
-// `tool` as a table with no pet is offered it in a compact call.
+// `tool` as a table with no pet is offered it.
 export function withoutPetFields<T extends ToolDefLike>(tool: T): T {
   const omit = COMPACT_PET_FIELDS[tool.function.name];
   const schema = tool.function.parameters as { properties?: Record<string, unknown> } | undefined;

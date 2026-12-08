@@ -1,7 +1,7 @@
 import { currentScene } from "@/lib/dm/sky";
 import { z } from "zod";
 import { capsFor, isErrorResponse, isLead, requireMember } from "@/lib/campaign-api";
-import { ADVENTURE_BEGINS_NOTE, CAMPAIGN_DIFFICULTIES } from "@/lib/campaign-types";
+import { ADVENTURE_BEGINS_NOTE, CAMPAIGN_DESCRIPTION_MAX, CAMPAIGN_DIFFICULTIES } from "@/lib/campaign-types";
 import { deleteCampaignWithFiles } from "@/lib/campaign-deletion";
 import { requestT } from "@/lib/request-locale";
 import {
@@ -41,6 +41,7 @@ import { speciesAtTable } from "@/lib/characters/species-rules";
 import { subclassExtrasAtTable } from "@/lib/db/subclass-extras";
 import { packClassTables } from "@/lib/classes/pack-class-registry";
 import { tableFeatsFrom } from "@/lib/db/table-feats";
+import { tableFeatureEffectsFrom } from "@/lib/db/table-uses";
 import { getDatabase } from "@/lib/db/core";
 import { requestDmTurn } from "@/lib/dm/loop";
 import { openPreStoryTies } from "@/lib/dm/known-before";
@@ -192,6 +193,10 @@ export async function GET(
     packClasses: packClassTables(sheets.flatMap((sheet) => [sheet.class, ...(sheet.classes ?? []).map((entry) => entry.id)])),
     // The table's workshop feats: what each runs as, and its text.
     feats: Object.fromEntries(tableFeatsFrom(getDatabase(), campaignId)),
+    // And the standing effects of its workshop features and feats, so the
+    // sheet's AC, saves and defences add up in the browser as on the server
+    // (src/lib/srd/workshop-effects.ts).
+    featureEffects: Object.fromEntries(tableFeatureEffectsFrom(getDatabase(), campaignId)),
     // The character this user is playing when they have several (11.3).
     activeSheetId: getSheetForUser(campaignId, user.id)?.id ?? "",
     messages: record.messages,
@@ -259,7 +264,7 @@ export async function GET(
 const patchSchema = z.object({
   status: z.enum(["active", "ended"]).optional(),
   title: z.string().trim().min(1).max(80).optional(),
-  description: z.string().trim().max(500).optional(),
+  description: z.string().trim().max(CAMPAIGN_DESCRIPTION_MAX).optional(),
   theme: z.string().trim().max(120).optional(),
   maxPlayers: z.number().int().min(1).max(8).optional(),
   startingLevel: z.number().int().min(1).max(20).optional(),

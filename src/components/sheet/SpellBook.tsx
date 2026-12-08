@@ -13,7 +13,7 @@ import { contentSlug, describeContentEntry, spellRowConcentrates, spellSummary }
 import { bundledSpellFacts } from "@/lib/srd/spell-facts";
 import { replayAnimation } from "@/lib/motion/replay";
 import { spellSupportFor, spellSupportWord } from "@/lib/srd/spell-support";
-import { compareNames, textKey } from "@/lib/language/text-logic";
+import { compareNames, nameSearch, textKey } from "@/lib/language/text-logic";
 import { contentName } from "@/lib/content/names";
 import {
   ANY_SPELL_FILTER,
@@ -197,8 +197,11 @@ export function SpellBook({
   const filtering = Boolean(factsByName) && spellFilterActive(live);
   // A search or a filter shows every level at once.
   const narrowed = Boolean(needle) || filtering;
+  // By the name the tile shows (the reader's language) or the one it is
+  // stored under, read as every search box reads a name.
+  const found = nameSearch(filter);
   const passes = (tile: SpellTile) =>
-    (!needle || textKey(tile.label ?? tile.name).includes(needle)) &&
+    found(shownName(tile), tile.name) !== null &&
     (!filtering || matchesSpellFilter(factsByName?.get(tile.name) ?? spellDeskFacts(tile), live));
   // The level row says which level is chosen only once mounted. The travelling
   // pill (src/lib/motion/pill.ts) decorates every pill group that has a chosen
@@ -340,7 +343,7 @@ export function SpellBook({
         // use (OptionCardGrid.tsx), each named by what it shows, and a
         // checkbox whose whole label is a finger-sized target on a phone.
         <div role="group" aria-label={t("Filter spells")} data-spell-filters="" className="mt-2 flex flex-wrap items-center gap-2 text-xs text-stone-400">
-          {spellFilterPickers(options).map((picker) => {
+          {spellFilterPickers(options, t).map((picker) => {
             const value = live[picker.key] || ANY_SPELL_FILTER;
             return (
               // Two to a line on a phone, side by side on a wider screen.

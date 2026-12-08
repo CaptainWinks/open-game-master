@@ -1,3 +1,7 @@
+import { tableT } from "@/lib/dm/lend-character";
+import { listQuests } from "@/lib/db/quests";
+import { questLogReadback } from "@/lib/dm/quest-logic";
+import { questLogReadScope } from "@/lib/language/text-logic";
 import { z } from "zod";
 import { ACTION_MAX_CHARS, formatCount, textLength } from "@/lib/text-limits";
 import { requestT } from "@/lib/request-locale";
@@ -12,8 +16,11 @@ import {
   claimRecap,
   getFloor,
   combatOwnsFloor,
+  type SpotlightFloor,
 } from "@/lib/db/campaigns";
+import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { countMessages, insertCampaignMessage, listRecentMessages } from "@/lib/db/messages";
+import { borrows } from "@/lib/lent-character-logic";
 import { getSheetById, getSheetForUser, listSheets } from "@/lib/db/sheets";
 import { aiTurnNamedBySeat, commandedSheet, dominatedRefusal, gmCompanionReactor, gmCompanionTurn } from "@/lib/dm/companion-command";
 import { openHits } from "@/lib/dm/last-hit";
@@ -23,6 +30,7 @@ import { aiTurnRefusal } from "@/lib/workshop/test-seats-logic";
 import type { ActKind } from "@/lib/dm/can-act";
 import { heroFell } from "@/lib/characters/fallen-logic";
 import { answerSpotlight } from "@/lib/dm/spotlight-answer";
+import { spotlightAnsweredBy, spotlightNames } from "@/lib/dm/spotlight-logic";
 import { requestDmTurn } from "@/lib/dm/loop";
 import { settleTableWait, waitsForTable } from "@/lib/dm/table-wait";
 import { holdsPostForTable } from "@/lib/dm/table-wait-logic";
@@ -40,7 +48,7 @@ import { TYPED_REACTION, directCardCalls, drawStopsCast, isStoredCast, isTypedRe
 import { takeBackItemCast } from "@/lib/dm/item-use";
 import { refusedPartsLine } from "@/lib/dm/action-parts-logic";
 import { directContextFor } from "@/lib/dm/direct-context";
-import { addressesDm } from "@/lib/dm/ooc-question";
+import { addressesDm, oocAnswer } from "@/lib/dm/ooc-question";
 import { spokenLine } from "@/lib/dm/speech";
 import { cardMoment, intentRefusal } from "@/lib/dm/intent-check";
 import { concentrationSwapFor } from "@/lib/dm/concentration-confirm";
@@ -49,6 +57,8 @@ import { confirmsSwap } from "@/lib/dm/concentration-confirm-logic";
 import { tableAuthors } from "@/lib/db/homebrew";
 import { refuseDuringBreak } from "@/lib/dm/table-break";
 import { isSecretActionBody, secretActionResponse } from "@/lib/dm/secret-action-request";
+import { answerReactionStopWithCard } from "@/lib/dm/reaction-stop";
+import { answerWatch } from "@/lib/dm/foresight-release";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -229,6 +239,10 @@ function actorErrorKey(error: string, t: T): string {
   if (error.endsWith(ordersTail)) {
     return t("{name} follows your orders on their own turn in a fight; the GM plays them otherwise.", { name: error.slice(0, error.length - ordersTail.length) });
   }
+  const lentTail = " is in another player's hands for now. Take them back in the Party tab to play them yourself.";
+  if (error.endsWith(lentTail)) {
+    return t("{name} is in another player's hands for now. Take them back in the Party tab to play them yourself.", { name: error.slice(0, error.length - lentTail.length) });
+  }
   if (error === "Select that character before acting as them.") {
     return t("Select that character before acting as them.");
   }
@@ -313,6 +327,22 @@ export async function POST(
   }
 
   const { kind } = parsed.data;
+  // An explicit quest-log read is table talk, even if typed in Say/Do.
+  // Never send an authored quest state to the storyteller to paraphrase:
+  // a confident wrong tick contradicts what the party sees in the panel.
+  const readScope = owned && !parsed.data.intent && !parsed.data.reaction && !parsed.data.concentrationAck
+    ? questLogReadScope(parsed.data.content, kind === "ooc")
+    : null;
+  if (readScope) {
+    claimNarrationSeq(campaignId);
+    const seq = allocateSeq(campaignId);
+    const message = insertCampaignMessage({
+      campaignId, seq, authorType: "system", glyph: "system-party",
+      content: oocAnswer(questLogReadback(listQuests(campaignId), readScope, tableT(campaign))),
+    });
+    publishWithSeq(campaignId, seq, "message_added", { message });
+    return Response.json({ messageId: message.id }, { status: 202 });
+  }
   // A table break (src/lib/dm/table-break.ts) stops play where it stands:
   // table talk goes on, nothing in character does, and the floor underneath
   // is left alone so Resume picks up exactly there.
@@ -325,7 +355,7 @@ export async function POST(
   // whoever's turn it is. Table talk is free, and so is the GM seat playing
   // its turn (gmCompanionTurn), which this used to refuse as the player's.
   const named = parsed.data.characterId ? getSheetById(parsed.data.characterId) : null;
-  const acting = playsCompanion ?? (named && named.campaignId === campaignId && named.userId === user.id ? named : selected);
+  const acting = playsCompanion ?? (named && named.campaignId === campaignId && (named.userId === user.id || borrows(named, user.id)) ? named : selected);
   const held = kind === "ooc" || playsCompanion ? null : dominatedRefusal(campaignId, acting);
   if (held) {
     return Response.json({ error: dominatedKey(held, acting.name, t), dominated: true }, { status: 409 });
@@ -406,18 +436,7 @@ export async function POST(
         { status: 409 },
       );
     }
-    const waitingOn =
-      floor.mode === "spotlight"
-        ? listSheets(campaignId)
-            .filter(
-              (entry) =>
-                floor.userIds.includes(entry.userId) &&
-                !floor.respondedUserIds.includes(entry.userId) &&
-                !heroFell(entry),
-            )
-            .map((entry) => entry.name)
-            .join(", ")
-        : "";
+    const waitingOn = floor.mode === "spotlight" ? spotlightWaitingNames(floor, listSheets(campaignId)) : "";
     return Response.json(
       {
         error: waitingOn
@@ -442,12 +461,41 @@ export async function POST(
     characterId: parsed.data.characterId,
     initiativeId: kind !== "ooc" && combatOwnsFloor(floor) ? currentPcId(getActiveEncounter(campaignId)) : undefined,
     reaction: intent?.card === "reaction",
+    talk: kind === "ooc",
     multiCharacter: campaign.gameSettings.multiCharacter,
   });
   if ("error" in actor) {
     return Response.json({ error: actorErrorKey(actor.error, t), floor }, { status: actor.status });
   }
   const { sheet } = actor;
+  // A character this player stands in for is played with what it carries,
+  // but its gear stays its own player's (issue 997): a card that hands an
+  // item over or lets it fall is not theirs to play, as the GM's tools
+  // refuse the same thing asked in words (player-word.ts lentGearHeld).
+  if (intent?.card === "gear" && (intent.action === "hand" || intent.action === "drop") && borrows(sheet, user.id)) {
+    return Response.json({ error: t("{name}'s own player keeps their gear while you play them: use it, but do not give it away or drop it.", { name: sheet.name }), floor }, { status: 409 });
+  }
+  // Under "All active" a spotlight names heroes, not players (issue 1185):
+  // the player of one it names may not answer it as a sibling it does not.
+  if (
+    kind !== "ooc" &&
+    !reactionOffTurn &&
+    !playsCompanion &&
+    floor.mode === "spotlight" &&
+    floor.characterIds?.length &&
+    !spotlightNames(floor, sheet)
+  ) {
+    const names = spotlightWaitingNames(floor, listSheets(campaignId));
+    return Response.json(
+      {
+        error: names
+          ? t("The GM is waiting on {names}. Use OOC for table talk.", { names })
+          : t("It is not your moment to act."),
+        floor,
+      },
+      { status: 409 },
+    );
+  }
   // A companion's reaction from its commander: the server's word on who
   // commands it (a commander who left, or a companion turned on the party,
   // commands nobody), not the sheet's field the screen read.
@@ -473,6 +521,13 @@ export async function POST(
         { status: 409 },
       );
     }
+  }
+  // A reaction card played while the GM's call waits on this very
+  // character's reaction (issue 1247, reaction-stop.ts) answers that stop:
+  // the held call goes on with the reaction first. Posted as words, it
+  // reached the GM only after the call it was meant to come before.
+  if (intent?.card === "reaction" && !typedReaction && answerReactionStopWithCard(campaignId, sheet.id, intent, (id, chosen) => answerWatch(id, null, { chosen, shift: true }))) {
+    return Response.json({ resolved: true });
   }
   // A character in the plan the party is coordinating puts its move there,
   // not straight to the DM (issue 254): the plan resolves as one beat, and a
@@ -544,7 +599,7 @@ export async function POST(
     }
     return Response.json({ resolved: true, ...(refused.length ? { refused: refused.join(" ") } : {}) });
   }
-  const spotlightStillWaiting = kind !== "ooc" && answerSpotlight(campaignId, floor, user.id);
+  const spotlightStillWaiting = kind !== "ooc" && answerSpotlight(campaignId, floor, user.id, sheet.id);
 
   const content =
     kind === "say"
@@ -647,4 +702,13 @@ export async function POST(
   }
 
   return Response.json({ messageId: message.id }, { status: 202 });
+}
+
+// Who a spotlight still waits on, by their heroes' names: the living ones it
+// names that have not answered.
+function spotlightWaitingNames(floor: SpotlightFloor, sheets: CharacterSheet[]): string {
+  return sheets
+    .filter((entry) => !entry.isCompanion && spotlightNames(floor, entry) && !spotlightAnsweredBy(floor, entry) && !heroFell(entry))
+    .map((entry) => entry.name)
+    .join(", ");
 }

@@ -21,6 +21,7 @@ import { Hand as CombatHand } from "@/app/campaigns/[campaignId]/Hand";
 import { MonsterHand } from "@/app/campaigns/[campaignId]/MonsterHand";
 import { commandedCharacters, companionReactors, gmTurnCompanion, gmTurnDominated } from "@/lib/player-characters";
 import { ReactAsPicker } from "@/app/campaigns/[campaignId]/ReactAsPicker";
+import { PlayAsPicker } from "@/app/campaigns/[campaignId]/PlayAsPicker";
 import { hostOffers, useCapabilities } from "@/lib/use-capabilities";
 import { NewAdventurerBanner } from "@/app/campaigns/[campaignId]/NewAdventurerBanner";
 import {
@@ -30,7 +31,7 @@ import {
 import { AfterRollCard } from "@/app/campaigns/[campaignId]/AfterRollCard";
 import { WatchCard, WatchToggle } from "@/app/campaigns/[campaignId]/WatchCard";
 import { OpportunityCard } from "@/app/campaigns/[campaignId]/OpportunityCard";
-import { monsterPlaceholder } from "@/lib/placeholders";
+import { enemyFace } from "@/lib/enemy-face-logic";
 import { foretoldLeft } from "@/lib/dm/foretold-logic";
 import { balanceLeft, holdsBeforeRoll, omenLeft, TABLE_WATCH } from "@/lib/dm/before-roll-logic";
 import { holdsFeature } from "@/lib/srd/feature-names";
@@ -119,6 +120,7 @@ function ComposerInner({
   onSnoozeStory,
   onSubmit,
   speakingAs,
+  playAs,
   reactionsSent,
   onReactionSent,
 }: {
@@ -212,6 +214,10 @@ function ComposerInner({
   onSubmit: (event: FormEvent) => void;
   // Speaking as, for a reaction typed in the box (ReactAsPicker).
   speakingAs?: ComponentProps<typeof ReactAsPicker>;
+  // Playing as, for somebody who holds another player's character
+  // (PlayAsPicker): absent while a turn decides who acts, and for everyone
+  // who holds nobody.
+  playAs?: ComponentProps<typeof PlayAsPicker>;
   // The heroes a reaction was sent for that the GM has not resolved, and the
   // call that adds one (the Hand holds their reaction cards meanwhile).
   reactionsSent?: readonly string[];
@@ -340,7 +346,7 @@ function ComposerInner({
             smiteOffered={hostOffers(capabilities, "opportunitySmite")}
             faceOf={(enemyId) => {
               const foe = encounter?.enemies.find((enemy) => enemy.id === enemyId);
-              return foe ? [monsterPlaceholder(foe.type, { cr: foe.cr, genre: genre ?? undefined, seed: foe.name, slug: foe.slug, name: foe.name, race: foe.race, gender: foe.gender })] : [];
+              return foe ? [enemyFace(foe, genre)] : [];
             }}
           />
         ) : pending.parkedFor === "watch" ? (
@@ -385,6 +391,13 @@ function ComposerInner({
           steersStory={steersStory}
           meUserId={meUserId}
           onRelease={onReleaseFloor}
+          onUseSuggestion={(action, send) => {
+            onKindChange("do");
+            setInput(action);
+            // Sent once the box holds the text: the form's own submit reads it.
+            if (send) window.setTimeout(() => composerRef.current?.form?.requestSubmit(), 60);
+            else window.setTimeout(() => composerRef.current?.focus(), 0);
+          }}
         />
         <SideNotice encounter={encounter ?? null} sheets={sheets} meUserId={meUserId} />
         <ElsewhereNotice party={party} sheets={sheets} meUserId={meUserId} />
@@ -527,6 +540,7 @@ function ComposerInner({
           />
         ) : null}
         {kind === "do" && speakingAs?.reactors.length ? <ReactAsPicker {...speakingAs} /> : null}
+        {(kind === "do" || kind === "say") && playAs?.borrowed.length ? <PlayAsPicker {...playAs} /> : null}
         {kind === "lead" && steersStory ? (
           <div className="reveal mb-2 flex flex-wrap items-center gap-1.5">
             <DirectorPresets campaignId={campaignId} romance={romanceCue} />
@@ -598,6 +612,7 @@ function ComposerInner({
           <PushToTalk
             disabled={inputBlocked}
             composerRef={composerRef}
+            draft={input}
             onTranscript={(text) =>
               setInput((current) => (current ? `${current} ${text}` : text))
             }

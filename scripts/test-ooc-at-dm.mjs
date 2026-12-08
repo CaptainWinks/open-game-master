@@ -10,7 +10,7 @@ import { failure, fakeModel, reply } from "./lib/enforce-narrator.mjs";
 
 const { test, finish } = suite("test-ooc-at-dm");
 
-const { addressesDm, isNarration, oocQuestionPending, oocAnswer, OOC_ANSWER_INSTRUCTION, OOC_UNANSWERED_PREFIX } = await import(
+const { addressesDm, isNarration, oocQuestionPending, oocAnswer, OOC_ANSWER_INSTRUCTION, OOC_UNANSWERED_PREFIX, saidAloud } = await import(
   "../src/lib/dm/ooc-question.ts"
 );
 const { getLatestDmMessage, listRecentMessages } = await import("../src/lib/db/messages.ts");
@@ -19,6 +19,15 @@ const { declaredThisTurn } = await import("../src/lib/dm/player-word.ts");
 const { getLatestDmTurnId } = await import("../src/lib/db/dm-turns.ts");
 const { dmQueueDepth } = await import("../src/lib/dm/queue.ts");
 const { getDmStatus } = await import("../src/lib/dm/status.ts");
+
+await test("A line said aloud opens on a quotation mark of any table language; a move, table talk or a quote inside a move is no line said aloud (issue 1191).", () => {
+  for (const line of ['"Who goes there?"', "“Who goes there?”", "„Wofür ist das Seil?“", "»Wofür ist das Seil?«", "« Qui va là ? »", "「誰だ？」", '  "Wait."']) {
+    assert.equal(saidAloud(line), true, line);
+  }
+  for (const line of ["I search the shelves.", "Ich frage: „Wofür ist das Seil?“", "(ooc) brb", "'Tis late, I say."]) {
+    assert.equal(saidAloud(line), false, line);
+  }
+});
 
 await test("@GM is a word anywhere in the line, any case; an email address or a word that only starts with it is not.", () => {
   for (const line of ["@GM can I jump that gap?", "quick one @gm, does the guard look nervous?", "(@GM) is it night yet", "ok @Gm: rules question"]) {
@@ -141,6 +150,28 @@ await test("The next move is a real turn, and the DM has its own answer in front
   assert.equal(model.served(), 1);
   assert.ok(model.requests[0].tools?.length, "a move ran without the DM's tools");
   assert.match(JSON.stringify(model.requests[0].messages), /about ten feet/);
+});
+
+// Audit 2026-12-06, C2: the model reads "(ooc)" on every line of table talk
+// and on its own stored answers, and opened a move's reply on it. Stored as
+// it came, the whole passage read as an aside: a grey bubble with no speaker
+// cards, Reroll and Continue on the passage before it, and a console queue
+// that still listed the move.
+await test("A move's reply that opens on the table-talk label is stored as the story it is, and an answer to @GM keeps its label.", async () => {
+  const story = "Kara backs up three steps, runs and leaps. Her boots strike the far ledge and skid on wet stone.";
+  model.script([]);
+  assert.equal(await act(world, userId, "can I even jump that without a roll?", "ooc"), 202);
+  model.script([reply({ text: `(ooc) Yes: a running jump clears ten feet, so no check is needed.\n\n${story}` })]);
+  assert.equal(await act(world, userId, "I back up and take the jump again.", "do"), 202);
+  assert.equal(model.served(), 1);
+  const stored = listRecentMessages(world.campaignId, 1)[0];
+  assert.equal(stored.content, `Yes: a running jump clears ten feet, so no check is needed.\n\n${story}`);
+  assert.equal(isNarration(stored), true, "the passage reads as an out-of-character answer");
+  assert.equal(getLatestDmMessage(world.campaignId)?.id, stored.id, "Reroll and Continue act on the passage before it");
+  model.script([reply({ text: "OOC: About ten feet." })]);
+  assert.equal(await act(world, userId, "@GM how wide was it?", "ooc"), 202);
+  assert.deepEqual(said().at(-1), ["dm", "(ooc) About ten feet."]);
+  assert.equal(getLatestDmMessage(world.campaignId)?.id, stored.id, "the answer is still an aside");
 });
 
 await test("A question while a spotlight waits on another player is answered, and the moves already in wait for the last answer.", async () => {

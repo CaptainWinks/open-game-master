@@ -22,6 +22,7 @@ import { rollOwnDice } from "@/lib/dm/character-roll";
 import { jumpReach, windStepOn } from "@/lib/dm/jump-reach";
 import { runUpTiles } from "@/lib/srd/feat-moves";
 import { rollCharacterCheck } from "@/lib/dm/contest-roll";
+import { checkSaid, ownDieParts, sheetTarget } from "@/lib/roll-parts";
 import { releaseGrapplesOutOfReach } from "@/lib/dm/grapple";
 import { publishBattleMapUpdate } from "@/lib/dm/map-tools";
 import { resolveOpportunityAttacks, type OpportunityOutcome } from "@/lib/dm/opportunity";
@@ -88,7 +89,7 @@ export function jumpMove(input: {
     if (!best.ok) {
       return { error: best.error, status: 400 };
     }
-    const rolled = Math.max(0, rollOwnDice(campaign, sheet, `${sheet.name}: Mirthful Leaps`, `1d${reach.leapDie}`).total);
+    const rolled = Math.max(0, rollOwnDice(campaign, sheet, ownDieParts("Mirthful Leaps", sheetTarget(sheet)), `1d${reach.leapDie}`).total);
     leapRolled = rolled;
     const covers = bare + rolled;
     if (covers < wanted) {
@@ -109,7 +110,7 @@ export function jumpMove(input: {
   const letGo = releaseGrapplesOutOfReach(campaign);
   let landed = "on their feet";
   if (plan.landsInDifficult) {
-    const check = rollCharacterCheck(campaign, sheet, { skill: "acrobatics" }, `${sheet.name}: Acrobatics to land the jump (DC 10)`);
+    const check = rollCharacterCheck(campaign, sheet, { skill: "acrobatics" }, checkSaid("land_jump", { dc: 10, named: true }));
     if (check.autoFailed || check.total < 10) {
       const fresh = getSheetById(sheet.id) ?? sheet;
       const updated = patchSheet(sheet.id, { conditions: [...fresh.conditions, "prone"] });

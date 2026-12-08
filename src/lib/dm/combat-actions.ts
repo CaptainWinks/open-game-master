@@ -19,18 +19,19 @@ import { addConditionInstance, incapacitatedBy } from "@/lib/dm/condition-logic"
 import { tilesBetween, wallBetween } from "@/lib/dm/attack-spatial";
 import { hideRefusal } from "@/lib/dm/hide-traits";
 import { contestShift, rollCharacterCheck } from "@/lib/dm/contest-roll";
+import { checkSaid, foeTarget, ownDieParts, sheetTarget } from "@/lib/roll-parts";
 import { spendVanish, VANISH } from "@/lib/srd/genre-b-mystery";
 import { nemesisClaim } from "@/lib/dm/genre-b-mystery-dossier";
-import { rollCard } from "@/lib/dm/roll-card";
+import { wordedCard } from "@/lib/dm/roll-card";
 import { publishEncounter } from "@/lib/dm/enemy-damage";
 import { grappleSpikeDamage } from "@/lib/dm/battlerager";
 import { hurtEnemy } from "@/lib/dm/spell-aura";
 import { resolveTargetFoe } from "@/lib/dm/sheet-foe";
-import { hostileTo } from "@/lib/dm/combatant";
+import { hostileTo, unknownCombatantRef } from "@/lib/dm/combatant";
 import { isSheetFoe } from "@/lib/dm/combat-sides-logic";
 import { HELP_FOR_A_CHECK, HELPED } from "@/lib/dm/help-logic";
 import { landTheFlightless, pushTokenAway } from "@/lib/dm/map-tools";
-import { resolveSheetRef } from "@/lib/dm/rolls";
+import { resolveSheetRef, unknownSheetRef } from "@/lib/dm/rolls";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { toolError, type ToolError, type ToolResult } from "@/lib/dm/tool-errors";
 import { swallowCover } from "@/lib/dm/swallow";
@@ -58,11 +59,13 @@ export function hide(
   costs: Record<string, unknown>,
 ): ToolResult {
   // Out of a fight there is no one's passive Perception to compare with and
-  // no turn to spend; the Stealth check and whoever is watching are the
-  // table's (request_roll, check_notice).
+  // no turn to spend: the hider's Stealth against whoever watches is one
+  // request_roll with againstMonster. This once sent the model on to
+  // check_notice "for the watchers", which tests the party's own passive
+  // scores and decides nothing about the hider (issue 1226).
   if (!encounter) {
     return {
-      error: `There is no fight, so ${sheet.name} hides with a Stealth check against whoever is watching: call request_roll kind=skill_check skill=stealth, and check_notice for the watchers. Nothing was spent.`,
+      error: `There is no fight, so ${sheet.name} hides with a Stealth check against whoever is watching: call request_roll kind=skill_check skill=stealth with againstMonster naming the watchers' stat block and no dc, and the server rolls their Perception. check_notice is not for this: it tests what the party notices. Nothing was spent.`,
       retry: true,
     };
   }
@@ -89,7 +92,7 @@ export function hide(
   }
   // A Stealth check like any other (src/lib/dm/contest-roll.ts): noisy
   // armor, Reliable Talent, a held inspiration die, Guidance.
-  const stealth = rollCharacterCheck(campaign, sheet, { skill: "stealth" }, `${sheet.name}: Stealth to hide`, turn);
+  const stealth = rollCharacterCheck(campaign, sheet, { skill: "stealth" }, checkSaid("hide", { named: true }), turn);
   // Compared against the sharpest living enemy's real passive Perception
   // rather than left to judgement.
   const watchers = listEnemies(encounter.id).filter((enemy) => enemy.status === "alive");
@@ -129,16 +132,16 @@ export function help(
     ? resolveSheetRef(args.targetCharacterId, sheets, sheetsById)
     : null;
   if (!target || target.id === sheet.id) {
-    return {
-      error: "Help goes to another character: pass their targetCharacterId.",
-      retry: true,
-    };
+    // With who there is to help, as every refusal below names who it can
+    // (audit 2026-12-06, A4: "from GAME STATE" named nobody).
+    const others = sheets.filter((entry) => entry.id !== sheet.id);
+    return unknownSheetRef("targetCharacterId", target ? undefined : args.targetCharacterId, others, "Help goes to another character.");
   }
   // Help on an attack is against one creature within 5 feet of the helper
   // (SRD 5.1); the ally's first attack against it has advantage.
   const foe = args.targetEnemyId && encounter ? resolveTargetFoe(campaign.id, encounter, args.targetEnemyId) : null;
   if (args.targetEnemyId && (!foe || foe.status !== "alive")) {
-    return { error: "Help on an attack needs a living targetEnemyId from GAME STATE.", retry: true };
+    return unknownCombatantRef(campaign.id, encounter, "targetEnemyId", args.targetEnemyId);
   }
   // Swallowed (swallow.ts): the help is aimed at the creature it distracts,
   // or at the ally whose check it helps.
@@ -208,8 +211,9 @@ export function contest(
   // Any combatant (src/lib/dm/combatant.ts): an enemy, or a character
   // fighting on the other side, who resists as the character it is.
   const enemy = args.targetEnemyId ? resolveTargetFoe(campaign.id, encounter, args.targetEnemyId) : null;
+  // pc_attack given the same word lists the foes standing; so does this.
   if (!enemy || enemy.status !== "alive") {
-    return { error: `${action} needs a living targetEnemyId from GAME STATE.`, retry: true };
+    return unknownCombatantRef(campaign.id, encounter, "targetEnemyId", args.targetEnemyId);
   }
   // Swallowed (swallow.ts): from inside, hands reach only the swallower, and
   // nothing outside reaches in.
@@ -262,21 +266,21 @@ export function contest(
   // (STR) and Acrobatics (DEX). Ties go to the defender.
   const rollContest = (die: { die: string; label: string } | undefined): { text: string; won: boolean } => {
     // About a grapple or a shove, for what is keyed to one (Juggernaut).
-    const checked = rollCharacterCheck(campaign, sheet, { skill: "athletics", about: "grapple_shove", ...(nemesisClaim(campaign.id, sheet, enemy) ? { advantage: "advantage" as const } : {}) }, `${sheet.name}: Athletics to ${action} ${enemy.displayName}`, turn);
-    const extra = die ? rollCard(campaign, turn, sheet.id, "custom", `${sheet.name}: ${die.label}`, `1${die.die.replace(/^1/, "")}`, null).total : 0;
+    const checked = rollCharacterCheck(campaign, sheet, { skill: "athletics", about: "grapple_shove", ...(nemesisClaim(campaign.id, sheet, enemy) ? { advantage: "advantage" as const } : {}) }, checkSaid(action === "grapple" ? "grapple" : "shove", { of: foeTarget(enemy), named: true }), turn);
+    const extra = die ? wordedCard(campaign, turn, sheet.id, "custom", ownDieParts(die.label, sheetTarget(sheet)), `1${die.die.replace(/^1/, "")}`, null).total : 0;
     const mine = extra ? { ...checked, total: checked.total + extra } : checked;
     if (die) {
       costs.superiorityDie = `${die.label}: +${extra} on the Athletics check (one Superiority Die)`;
     }
-    const rolledTheirs = rollEnemyContest(campaign, turn, enemy, "either", `${enemy.displayName}: contest against the ${action}`);
+    const rolledTheirs = rollEnemyContest(campaign, turn, enemy, "either", checkSaid(`against_${action}`));
     if (mine.autoFailed) {
       return { text: `${mine.total} vs ${rolledTheirs}`, won: false };
     }
     // A Chronal Shift a watch stop armed for either side (contest-roll.ts).
     const settled = contestShift(
       campaign.id,
-      { tag: { roller: "hero", kind: "check", who: sheet.name }, total: mine.total, again: () => rollCharacterCheck(campaign, sheet, { skill: "athletics" }, `${sheet.name}: Athletics to ${action} ${enemy.displayName}, rolled again`, turn).total + extra },
-      { tag: enemyContestTag(enemy), total: rolledTheirs, again: () => rollEnemyContest(campaign, turn, enemy, "either", `${enemy.displayName}: contest against the ${action}, rolled again`) },
+      { tag: { roller: "hero", kind: "check", who: sheet.name }, total: mine.total, again: () => rollCharacterCheck(campaign, sheet, { skill: "athletics" }, checkSaid(action === "grapple" ? "grapple" : "shove", { of: foeTarget(enemy), named: true, again: true }), turn).total + extra },
+      { tag: enemyContestTag(enemy), total: rolledTheirs, again: () => rollEnemyContest(campaign, turn, enemy, "either", checkSaid(`against_${action}`, { again: true })) },
       (a, b) => a > b,
     );
     return { text: `${settled.mine} vs ${settled.theirs}`, won: settled.mine > settled.theirs };

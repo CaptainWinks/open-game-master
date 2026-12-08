@@ -65,7 +65,7 @@ import { projectionAfterSpend } from "@/lib/dm/spirit-projection";
 import { planCounterReaction } from "@/lib/dm/reaction-counters";
 import { channelOptions, channelOptionsHeld, optionCost } from "@/lib/dm/option-costs";
 import { BONUS_ATTACK_COUNTERS } from "@/lib/dm/feature-bonus-attacks";
-import { matchResource, sheetCatalog } from "@/lib/srd/class-resources";
+import { sheetCounter } from "@/lib/srd/class-resources";
 import { prepareUseItem } from "@/lib/dm/object-actions";
 import { chargedItemUse, paidItemCast } from "@/lib/dm/item-use";
 import { releaseStoredSpell, storeSpell } from "@/lib/dm/spell-storing";
@@ -89,6 +89,7 @@ import { copyCost, learnProblem, scrollCopyDc, scrollHolding, withoutOneScroll }
 import { rollScrollCopy } from "@/lib/dm/scroll-copy";
 import { getAuditPreImage, listAuditForTurn, listAuditSince } from "@/lib/db/sheet-audit";
 import { autoLevelCompanion } from "@/lib/dm/companion-tools";
+import { afterLevelUp } from "@/lib/dm/level-up-followers";
 import {
   describeExhaustion,
   effectiveMaxHp,
@@ -107,6 +108,7 @@ import {
   payForUse,
   rollHealing,
 } from "@/lib/dm/resource-tools";
+import { dicedParts, featureUsed } from "@/lib/roll-parts";
 import { resourceTools } from "@/lib/dm/resource-tool-defs";
 import { applyDamageTool, clearConditionTool, setConditionTool } from "@/lib/dm/merged-tool-defs";
 import { searchSpells, spellFactsFor, spellNameMatches, spellSchoolFor } from "@/lib/content";
@@ -630,7 +632,10 @@ function publishSheet(campaign: Campaign, sheetId: string) {
 export function castBarred(
   campaign: Campaign,
   turnId: string,
-  cast: { characterId: string; spell: string; level?: number; via: string; units?: number },
+  // `ritual` as the cast itself will be asked: a ritual needs no slot and a
+  // wizard reads it from the book, so a preflight without it refused a legal
+  // Find Familiar for a spent slot or an unprepared spell.
+  cast: { characterId: string; spell: string; level?: number; via: string; units?: number; ritual?: boolean },
   sheets: CharacterSheet[],
   sheetsById: Map<string, CharacterSheet>,
 ): ToolError | null {
@@ -880,7 +885,7 @@ function dmMutation(
         if (sheet.isCompanion) {
           const leveled = autoLevelCompanion(campaign, sheet.id);
           if (leveled) {
-            companionLevelUps.push(leveled);
+            companionLevelUps.push(leveled, ...afterLevelUp(campaign, sheet.id));
           }
           continue;
         }
@@ -980,7 +985,8 @@ function dmMutation(
         // Everything a healing spell asks is asked before the slot is spent
         // (src/lib/dm/heal-spell.ts): its healing can be derived, the target
         // is in reach, the dead are reached only by a revival spell inside
-        // its window. A name nobody published heals by the amount sent.
+        // its window. A name nobody published, written on the caster's own
+        // list by hand, heals by the amount sent; any other is refused.
         const outcome = castHealingSpell(
           campaign,
           turnId,
@@ -1184,7 +1190,17 @@ function dmMutation(
           ok: true,
           gold: change.purse.gold,
           purse: formatPurse(change.purse),
-          ...(change.short ? { short: formatPrice(change.short) } : {}),
+          // A loss the purse could not cover is floored, and said in words:
+          // "ok" beside a purse of 0 was told as the toll paid in full (audit
+          // of 2026-12-06, A7). This is what a person at the console gets;
+          // the AI's spend past the purse is refused before it reaches here
+          // (ai-gate.ts coinShort).
+          ...(change.short
+            ? {
+                short: formatPrice(change.short),
+                note: `${sheet.name}'s purse held only ${formatPrice(purseCopper({ gold: sheet.gold, copper: sheet.copper }))}: ${formatPrice(change.short)} of it was not paid. Tell it as coming up short, never as paid in full.`,
+              }
+            : {}),
         },
       };
     }
@@ -1537,7 +1553,7 @@ function dmMutation(
       // A reaction counter that acts on the hit that triggered it, or on
       // dropping to 0 (src/lib/dm/reaction-counters.ts): its trigger is
       // checked before anything is spent, its effect applied after.
-      const counter = matchResource(resourceName, sheetCatalog(sheet));
+      const counter = sheetCounter(resourceName, sheet);
       const reacting = counter
         ? planCounterReaction({ campaign, turnId, sheet: getSheetById(sheet.id) ?? sheet, defId: counter.id, targetCharacterId: args.targetCharacterId, targetEnemyId: args.targetEnemyId, variant: args.variant, sheets, sheetsById })
         : null;
@@ -1845,7 +1861,7 @@ function dmMutation(
         if (!math) {
           return { result: spentSlotRefusal(sheet.name, sheet.spellcasting, { level, lowest: 1, what: "Combat Wild Shape", withPact: false }) };
         }
-        const healed = rollHealing(campaign, sheet, "Combat Wild Shape", `${level}d8`);
+        const healed = rollHealing(campaign, sheet, dicedParts(featureUsed("Combat Wild Shape"), `${level}d8`), `${level}d8`);
         const beastHp = Math.min(
           sheet.wildShape.beastMaxHp,
           sheet.wildShape.beastHp + Math.max(1, healed),
@@ -1974,10 +1990,13 @@ function dmMutation(
         // Multiclass: the spell joins a caster entry with allowance headroom
         // at ITS class level (the first that has room); the legacy fields
         // stay the union mirror.
-        const packRow = searchSpells({ q: spell, userId: sheet.userId, limit: 10 }).find((entry) =>
+        // The table's spells, as the facts above read them: a cantrip the DM
+        // wrote was looked up among the player's own homebrew, found
+        // nothing, and was filed as a levelled spell against the allowance.
+        const packRow = searchSpells({ q: spell, userIds: spellAuthorsFor(campaign), limit: 10 }).find((entry) =>
           spellNameMatches(entry, spell),
         );
-        const spellLevel = packRow?.level;
+        const spellLevel = facts?.level ?? packRow?.level;
         const casters = sheet.spellcasting.casters ?? [];
         // Cantrips have their own list and never touch the spell allowance.
         if (spellLevel === 0 || (spellLevel === undefined && isCantripName(spell))) {

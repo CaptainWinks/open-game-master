@@ -13,6 +13,7 @@
 // mutates mechanical state; a detection at most costs one corrective model call.
 
 import type { NarrationClaim } from "./claims-logic.ts";
+import type { MadeRoll } from "./rolls.ts";
 import { THIS_MOMENT_HEADING, THIS_TURN_HEADING } from "../prompt-boundary.ts";
 import { textKey, WORD_CHAR } from "../language/text-logic.ts";
 import { splitParts } from "./action-parts-logic.ts";
@@ -24,8 +25,8 @@ import type { TableLanguage } from "../schemas/game-settings-options.ts";
 // ---------------------------------------------------------------------------
 
 // Consolidates rules that were (and still are) scattered through DM_SYSTEM,
-// ENCOUNTER_RULES and REAL_DICE_RULE into one labelled contract the rest can
-// point at. Nothing was deleted: the detailed per-tool rules still carry the
+// ENCOUNTER_RULES and the held-dice block (held-dice-logic.ts) into one
+// labelled contract the rest can point at. Nothing was deleted: the detailed per-tool rules still carry the
 // argument-level instructions the model needs, and this block states the
 // principle they all share, in one place, at the top of the prompt where it is
 // hardest to lose. Consolidated here: never state a die result yourself
@@ -111,7 +112,11 @@ export type EarlierSwing = { target: string; hit: boolean; damage?: number };
 // blow the prose lands on one of them with no enemy call behind it is no
 // blow (issue 931: the guard's round-1 hit on the hero was told again as new
 // when its real swing, rolled after, missed).
-export type LiveParty = { id: string; name: string };
+// `hp`: their hit points as the sheet stands, and `out` when a condition has
+// them unconscious with hit points left (a Sleep spell): what a drop or a
+// death told of them is ruled against (ruleClaims). Left out for a character
+// whose hit points are not the sheet's own (a wild shape's).
+export type LiveParty = { id: string; name: string; hp?: number; out?: boolean };
 export type LiveState = { enemies: readonly LiveEnemy[]; struck?: readonly EarlierSwing[]; party?: readonly LiveParty[] };
 
 export type ResolvedOutcomes = {
@@ -143,7 +148,7 @@ export type ResolvedOutcomes = {
   touched?: Set<string>;
   // The party's fighters in a running fight, by the key a creature is given
   // (normalizeCreatureName), with their sheet id and name (LiveState.party).
-  party?: Map<string, { id: string; display: string }>;
+  party?: Map<string, { id: string; display: string; hp?: number; out?: boolean }>;
 };
 
 function parseJsonObject(raw: unknown): Record<string, unknown> | null {
@@ -533,11 +538,11 @@ export function resolveOutcomes(
   }
 
   const touched = new Set([...creatures.keys(), ...attacks.keys(), ...targeted]);
-  const party = new Map<string, { id: string; display: string }>();
+  const party = new Map<string, { id: string; display: string; hp?: number; out?: boolean }>();
   for (const member of live?.party ?? []) {
     const key = normalizeCreatureName(member.name, language);
     if (key.length >= 3 && !party.has(key)) {
-      party.set(key, { id: member.id, display: member.name });
+      party.set(key, { id: member.id, display: member.name, ...(member.hp === undefined ? {} : { hp: member.hp }), ...(member.out ? { out: true } : {}) });
     }
   }
 
@@ -701,6 +706,20 @@ export function ruleClaims(claims: readonly NarrationClaim[], outcomes: Resolved
       case "dies":
       case "downed": {
         const creature = outcomes.creatures.get(claim.target);
+        // One of the party (claims-logic.ts checkClaims files them under
+        // their key): down means 0 hit points on the sheet, or a condition
+        // that has them unconscious.
+        const member = creature ? undefined : outcomes.party?.get(claim.target);
+        if (member?.hp !== undefined && member.hp > 0 && !member.out) {
+          add({
+            kind: "death",
+            detail:
+              claim.kind === "dies"
+                ? `${member.display} is alive at ${member.hp} HP, but the narration kills them`
+                : `${member.display} is still up at ${member.hp} HP, but the narration drops them`,
+            clause: claim.quote,
+          });
+        }
         if (!creature || creature.ambiguous || creature.dead || creature.downed) {
           break;
         }
@@ -912,6 +931,30 @@ export function unpaidCast(claims: readonly NarrationClaim[], outcomes: Resolved
     }
   }
   return null;
+}
+
+// The first deed the reply settles for a party character whom no check of
+// this turn rolled: the hero's sneak back into the searched camp, let
+// through with no Stealth roll (issue 1226). Any check the turn made for
+// that character counts as the one that decided it, whatever its skill, so
+// a reply that tells a roll's result is never sent back for it.
+export function uncheckedAttempt(
+  claims: readonly NarrationClaim[],
+  made: readonly Pick<MadeRoll, "characterId" | "kind">[],
+): Extract<NarrationClaim, { kind: "settled" }> | null {
+  for (const claim of claims) {
+    if (claim.kind === "settled" && !made.some((roll) => roll.characterId === claim.character && roll.kind !== "initiative")) {
+      return claim;
+    }
+  }
+  return null;
+}
+
+// The way out when the deed truly could not fail is to tell it again as it
+// was: a GM may let the certain happen with no roll.
+export function uncheckedAttemptPrompt(attempt: Extract<NarrationClaim, { kind: "settled" }>): string {
+  const watched = attempt.skill === "stealth" ? " with againstMonster naming who watches and no dc (the server rolls their Perception)" : " with a difficulty";
+  return `[System] Your narration tells ${attempt.name}'s attempt with no check this turn ("${attempt.quote}"), so nothing has decided it yet. If it could go either way (someone could see or hear them, a fall, a lock or a foe could stop them), call request_roll for ${attempt.name}: characterId ${attempt.character}, kind skill_check, skill ${attempt.skill} (or the skill the try truly takes)${watched}, then narrate what the check decides. check_notice does not decide it: that tests what the party notices. If nothing could have stopped it, tell the moment again as it was.`;
 }
 
 export function unrolledBlowPrompt(clause: string): string {

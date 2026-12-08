@@ -122,5 +122,141 @@ await test("Leaving a place for one with no kind leaves its sound behind (#929).
   assert.notEqual(getAmbience(world.campaignId).bed, "tavern", "the tavern does not follow the party up the road");
 });
 
+// #1192: the story said the rain had stopped and the rain played on. The
+// weather put the rain bed on and nothing ever took it off: a sky with no
+// sound of its own left the bed where it was until the party moved. Nothing
+// here reads the story's words, so a German table hears the same.
+await test("The rain stops when the sky clears, and the place's own sound comes back (#1192).", async () => {
+  await world.invoke("set_weather", { sky: "clear", temperature: "mild", wind: "calm" });
+  const wood = await world.invoke("move_party", { name: "Der Dunkelwald", scene: "forest" });
+  assert.ok(wood.ok, wood.error);
+  assert.equal(getAmbience(world.campaignId).bed, "forest");
+  await world.invoke("set_weather", { sky: "rain", reason: "Es beginnt zu regnen." });
+  assert.equal(getAmbience(world.campaignId).bed, "rain", "the rain is heard in the wood");
+  await world.invoke("set_weather", { sky: "overcast", reason: "Der Regen hat aufgehört." });
+  assert.equal(getAmbience(world.campaignId).bed, "forest", "the rain stops with the sky");
+  await world.invoke("set_weather", { sky: "storm" });
+  assert.equal(getAmbience(world.campaignId).bed, "storm");
+  await world.invoke("set_weather", { sky: "snow" });
+  assert.equal(getAmbience(world.campaignId).bed, "wind", "the storm's gale blows on through the snow");
+  await world.invoke("set_weather", { sky: "snow", wind: "calm" });
+  assert.equal(getAmbience(world.campaignId).bed, "forest", "snow falls quietly: the storm does not play on");
+  await world.invoke("set_weather", { sky: "clear", temperature: "mild", wind: "calm" });
+});
+
+await test("Rough weather follows the party outdoors and stays out of doors (#1192).", async () => {
+  await world.invoke("set_weather", { sky: "rain" });
+  const plain = await world.invoke("move_party", { name: "Die Ebene", scene: "plains" });
+  assert.ok(plain.ok, plain.error);
+  assert.equal(getAmbience(world.campaignId).bed, "rain", "rain on the road plays the rain, not the birdsong");
+  const inn = await world.invoke("move_party", { name: "Zum Eber", scene: "tavern" });
+  assert.ok(inn.ok, inn.error);
+  assert.equal(getAmbience(world.campaignId).bed, "tavern", "indoors the tavern plays");
+  const street = await world.invoke("move_party", { name: "Die Gasse" });
+  assert.ok(street.ok, street.error);
+  assert.equal(getAmbience(world.campaignId).bed, "rain", "back out into the rain");
+  await world.invoke("set_weather", { sky: "clear", temperature: "mild", wind: "calm" });
+  assert.notEqual(getAmbience(world.campaignId).bed, "rain", "a place with no kind lets the rain go too");
+  await world.invoke("set_weather", { sky: "rain" });
+  await world.beginFight([{ monster: "goblin", count: 1 }], { scene: "forest" });
+  assert.equal(getAmbience(world.campaignId).bed, "rain", "a fight on the road in the rain is fought in the rain");
+  const over = await world.invoke("end_encounter", { outcome: "victory" });
+  assert.ok(over.ok, over.error);
+  await world.invoke("set_weather", { sky: "clear", temperature: "mild", wind: "calm" });
+  assert.notEqual(getAmbience(world.campaignId).bed, "rain", "and the rain stops after the fight too");
+});
+
+await test("Rain left playing under a clear sky is let go at the next place, and a held rain stays (#1192).", async () => {
+  const { setAmbience } = await import("../src/lib/db/ambience.ts");
+  setAmbience(world.campaignId, { bed: "rain", music: null, held: [], updatedAt: "" });
+  const road = await world.invoke("move_party", { name: "Der Hohlweg" });
+  assert.ok(road.ok, road.error);
+  assert.notEqual(getAmbience(world.campaignId).bed, "rain", "a stuck rain from before the fix stops at the next move");
+  const held = await world.invoke("set_ambience", { bed: "rain", hold: true });
+  assert.ok(held.ok, held.error);
+  await world.invoke("set_weather", { sky: "overcast" });
+  assert.equal(getAmbience(world.campaignId).bed, "rain", "rain the table held is the table's decision");
+  const unset = await world.invoke("set_ambience", { bed: "none" });
+  assert.ok(unset.ok, unset.error);
+});
+
+// Audit 2026-12-06, E9. With the world simulation on, a new place sent with
+// no layout got its people before the model narrated it, whatever the place
+// was: a goblin warren sent as a dungeon was given six townsfolk and two
+// shops, who then led the roster as "here". The place's kind now decides.
+await test("A new place of a wild or underground kind is not peopled as a town; a village is, and so is a place with no kind, as before.", async () => {
+  const { listNpcs } = await import("../src/lib/db/npcs.ts");
+  const { getDatabase } = await import("../src/lib/db/core.ts");
+  const people = (place) => listNpcs(world.campaignId).filter((npc) => npc.location === place).length;
+  const shops = (place) => getDatabase().prepare("SELECT COUNT(*) AS n FROM shops WHERE campaign_id = ? AND location_name = ?").get(world.campaignId, place).n;
+  assert.equal(world.campaign().gameSettings.worldSimulation, true, "the world simulation is not on by default");
+
+  const warren = await world.invoke("move_party", { name: "Goblin Warren", scene: "dungeon" });
+  assert.ok(warren.ok, warren.error);
+  assert.equal(getCurrentLocation(world.campaignId)?.ambience?.bed, "dungeon");
+  assert.deepEqual([people("Goblin Warren"), shops("Goblin Warren")], [0, 0], "a dungeon was peopled as a settlement");
+  assert.doesNotMatch(JSON.stringify(warren.result), /peopled/);
+
+  const road = await world.invoke("move_party", { name: "The Old Forest Road", scene: "forest" });
+  assert.ok(road.ok, road.error);
+  assert.deepEqual([people("The Old Forest Road"), shops("The Old Forest Road")], [0, 0], "a forest was peopled as a settlement");
+
+  assert.match(road.result.note, /Nobody lives at The Old Forest Road.*generate_settlement \(terrain "forest"\)/, road.result.note);
+
+  // A coast is wild until someone says a village stands on it (the ruling of
+  // 2026-12-07 on audit finding E9): nobody is placed, and the result names
+  // the one call that peoples it, which then does.
+  const cove = await world.invoke("move_party", { name: "Saltmarsh Cove", scene: "coast" });
+  assert.ok(cove.ok, cove.error);
+  assert.deepEqual([people("Saltmarsh Cove"), shops("Saltmarsh Cove")], [0, 0], "a coast was peopled as a settlement");
+  assert.match(cove.result.note, /Nobody lives at Saltmarsh Cove.*If a village or a town stands here, call generate_settlement \(terrain "coast"\)/, cove.result.note);
+  const harbour = await world.invoke("generate_settlement", { size: "village", terrain: "coast" });
+  assert.ok(harbour.ok, harbour.error);
+  assert.ok(people("Saltmarsh Cove") > 0 && shops("Saltmarsh Cove") > 0, "the settlement tool did not people the cove");
+  // Underground nobody keeps a shop: nothing is said of the tool there.
+  assert.doesNotMatch(warren.result.note, /generate_settlement/);
+
+  const village = await world.invoke("move_party", { name: "Millbrook", scene: "town" });
+  assert.ok(village.ok, village.error);
+  assert.ok(people("Millbrook") > 0 && shops("Millbrook") > 0, "a village was left empty");
+  assert.match(JSON.stringify(village.result), /peopled Millbrook/);
+
+  const bare = await world.invoke("move_party", { name: "Harrow's Rest" });
+  assert.ok(bare.ok, bare.error);
+  assert.ok(people("Harrow's Rest") > 0, "a place with no kind is no longer peopled");
+
+  // A kind off the list is no kind: the place is peopled as one without.
+  const { handleLocationCall } = await import("../src/lib/dm/turn.ts");
+  const { getCampaignById } = await import("../src/lib/db/campaigns.ts");
+  const odd = handleLocationCall(getCampaignById(world.campaignId), "move_party", JSON.stringify({ name: "Stonebridge", scene: "village" }), false);
+  assert.equal(odd.error, undefined, String(odd.error));
+  assert.ok(people("Stonebridge") > 0, "a place whose kind was off the list is no longer peopled");
+});
+
+await test("Every kind that rules a settlement out is one of the game's kinds of place, and the kinds a settlement may have are the rest.", async () => {
+  const { sceneIds } = await import("../src/lib/ambience/catalog.ts");
+  const { UNSETTLED_SCENES, sceneHoldsSettlement } = await import("../src/lib/overworld/settlement.ts");
+  const kinds = sceneIds();
+  assert.deepEqual(UNSETTLED_SCENES.filter((id) => !kinds.includes(id)), [], "a kind listed as wild or underground is no longer a kind of place");
+  assert.deepEqual(
+    kinds.filter((id) => sceneHoldsSettlement(id)).sort(),
+    ["arcane", "city", "crowd", "forge", "keep", "library", "market", "tavern", "temple", "town"],
+    "a new kind of place has to be put on one side: wild or underground (UNSETTLED_SCENES), or somewhere a settlement may stand",
+  );
+  for (const none of [null, undefined, ""]) {
+    assert.equal(sceneHoldsSettlement(none), true, "a place with no kind keeps what it had");
+  }
+  // The wild kinds a village may stand in are wild ones, each with a terrain
+  // the settlement tool takes.
+  const { villageTerrainOf, SETTLEMENT_TERRAINS } = await import("../src/lib/overworld/settlement.ts");
+  for (const id of kinds) {
+    const terrain = villageTerrainOf(id);
+    if (terrain) {
+      assert.ok(UNSETTLED_SCENES.includes(id), `${id} is peopled already and needs no pointer`);
+      assert.ok(SETTLEMENT_TERRAINS.includes(terrain), `${terrain} is no terrain of the settlement tool`);
+    }
+  }
+});
+
 world.close();
 finish();

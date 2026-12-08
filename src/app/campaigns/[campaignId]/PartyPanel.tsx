@@ -17,10 +17,10 @@ import { spellGlyphIcon } from "@/lib/battlemap/spell-glyph-table";
 import { SectionHead } from "@/components/ui/SectionHead";
 import { PartyGone } from "@/app/campaigns/[campaignId]/PartyGone";
 import type { DepartingSheet } from "@/app/campaigns/[campaignId]/departing";
-import { KitButton, SettingToggle } from "./PanelKit";
+import { KitButton } from "./PanelKit";
 import { revealSettingsRow } from "@/app/campaigns/[campaignId]/reveal-settings-row";
 import { PartyOrderBar, PartyOrderHandle, usePartyOrder } from "./PartyOrder";
-import { useEffect, useId, useState, Suspense, lazy } from "react";
+import { useEffect, useId, useState, Suspense, lazy, type ComponentProps } from "react";
 import { cn } from "@/lib/cn";
 import { useLocale, useT, useTp } from "@/lib/locale";
 import { CountPop } from "@/components/ui/Reveal";
@@ -31,12 +31,16 @@ import { CharacterSheetDialog } from "@/app/campaigns/[campaignId]/CharacterShee
 import { TradeDialog } from "@/app/campaigns/[campaignId]/TradeDialog";
 import { CompanionBuilderDialog } from "@/app/campaigns/[campaignId]/CompanionBuilderDialog";
 import { CompanionCommand } from "@/app/campaigns/[campaignId]/CompanionCommand";
+import { canLend, PlayedBy } from "@/app/campaigns/[campaignId]/PlayedBy";
+import { borrowerOf } from "@/lib/lent-character-logic";
+import { decidesRemoval, leaveRefusal } from "@/lib/leave-table-logic";
+import { LeaveTableDialog, type LeaveSeats, type LeaveTarget } from "@/app/campaigns/[campaignId]/LeaveTableDialog";
 import { CompanionPaintButton } from "@/app/campaigns/[campaignId]/CompanionPaintButton";
 import { CompanionKeepButton } from "@/app/campaigns/[campaignId]/CompanionKeepButton";
 import { CompanionBondLine, useRomanceBonds } from "@/app/campaigns/[campaignId]/CompanionBondLine";
 import { hostOffers, offersImages, useCapabilities } from "@/lib/use-capabilities";
 import { offSide, SideBadge } from "@/app/campaigns/[campaignId]/SideBadge";
-import { DiceSourcesButton } from "@/app/campaigns/[campaignId]/DiceSourcesDialog";
+import { MyDiceButton } from "@/app/campaigns/[campaignId]/MyDiceDialog";
 import { DiceLookButton } from "@/components/DiceLookEditor";
 import { LeadEditDialog } from "@/app/campaigns/[campaignId]/LeadEditDialog";
 import type { CampaignMember } from "@/lib/campaign-types";
@@ -44,14 +48,14 @@ import type { Note } from "@/lib/db/notes";
 import type { Genre, LastingCompanionBlock } from "@/lib/schemas/game-settings";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { computeSheetDerived, formatModifier } from "@/lib/srd";
-import { resourceName } from "@/lib/srd/class-resources";
+import { sheetResourceName } from "@/lib/srd/class-resources";
 import { conditionWord } from "@/lib/battlemap/hand-display";
 import { contentName } from "@/lib/content/names";
 import { usePackArt } from "@/lib/worlds/use-pack-art";
 import { textKey } from "@/lib/language/text-logic";
+import { sheetFormFace } from "@/lib/form-face-logic";
 import { heroFell, livingHero, switchesHeroes } from "@/lib/characters/fallen-logic";
 import { speciesAndClassWords } from "@/lib/characters/class-words";
-import { REAL_DICE_SCOPE } from "@/lib/dice/held-rolls";
 
 // The portrait cropper (and its cropping library) loads when a portrait is
 // being cropped, not with the table.
@@ -63,50 +67,6 @@ const AvatarCropDialog = lazy(() =>
 function inspired(sheet: CharacterSheet): boolean {
   const pool = sheet.resources?.inspiration;
   return Boolean(pool && pool.used < pool.max);
-}
-
-// Mid-game physical-dice opt-in/out; the same per-member preference the
-// Lobby toggle writes. Turning it ON means the DM pauses on the rolls
-// REAL_DICE_SCOPE names and asks for the numbers from your real dice.
-function RealDiceToggle({
-  campaignId,
-  member,
-}: {
-  campaignId: string;
-  member: CampaignMember;
-}) {
-  const t = useT();
-  const [busy, setBusy] = useState(false);
-  async function toggle() {
-    setBusy(true);
-    try {
-      await fetch(`/api/campaigns/${campaignId}/members/me`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ useRealDice: !member.useRealDice }),
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <SettingToggle
-      on={member.useRealDice}
-      onToggle={() => void toggle()}
-      disabled={busy}
-      aria-busy={busy}
-      label={t("Physical dice")}
-      title={
-        member.useRealDice
-          ? t("The game pauses for your real dice results. {scope} Click to switch back to automatic digital rolls.", { scope: REAL_DICE_SCOPE })
-          : t("Roll your own physical dice: the game tells you what to roll and waits for your result. {scope} Click to opt in.", { scope: REAL_DICE_SCOPE })
-      }
-      className="w-full text-xs"
-    >
-      <GameIcon icon={{ kind: "glyph", key: "die-d20" }} size="size-4" className="mr-1 inline-block align-middle" />
-      {member.useRealDice ? t("Physical dice: ON") : t("Physical dice: off")}
-    </SettingToggle>
-  );
 }
 
 // Nudges the DM to write an AI companion into the story (the DM decides who
@@ -298,6 +258,8 @@ export function PartyPanel({
   onlineUserIds = [],
   embedded = false,
   steersStory = false,
+  lendSeats,
+  leaveSeats,
   leadUserId = "",
   canTransferLead = false,
   notes = [],
@@ -360,6 +322,14 @@ export function PartyPanel({
   onlineUserIds?: string[];
   embedded?: boolean;
   steersStory?: boolean;
+  // The seats that say who may hand a player's character to another player
+  // for a while (issue 997, PlayedBy), on a host that offers it. Absent:
+  // the picker is not drawn.
+  lendSeats?: ComponentProps<typeof PlayedBy>["seats"];
+  // The seats that say who may leave this table and who removes a player
+  // from it (issue 997, LeaveTableDialog), on a host that offers it. Absent:
+  // neither is offered and the Gone list shows no controls.
+  leaveSeats?: LeaveSeats;
   leadUserId?: string;
   canTransferLead?: boolean;
   notes?: Note[];
@@ -417,6 +387,8 @@ export function PartyPanel({
   const [notesSheetId, setNotesSheetId] = useState("");
   const [buildingCompanion, setBuildingCompanion] = useState(false);
   const [tradingWithId, setTradingWithId] = useState("");
+  // The card whose "Played by" picker the menu opened (issue 997).
+  const [lendingSheetId, setLendingSheetId] = useState("");
   const [switching, setSwitching] = useState("");
   const [switchError, setSwitchError] = useState("");
   const tradingWith = sheets.find((sheet) => sheet.id === tradingWithId);
@@ -442,6 +414,17 @@ export function PartyPanel({
       setSwitching("");
     }
   }
+  // Who is being asked about on their way out, and a departed player's
+  // character open in Adjust from the Gone list.
+  const [leaving, setLeaving] = useState<LeaveTarget | null>(null);
+  const [goneSheet, setGoneSheet] = useState<CharacterSheet | null>(null);
+  const [goneEdits, setGoneEdits] = useState(0);
+  const decidesGone = Boolean(leaveSeats && decidesRemoval(leaveSeats, meUserId));
+  const leaveTargetFor = (userId: string): LeaveTarget => ({
+    userId,
+    username: members.find((member) => member.userId === userId)?.username ?? "",
+    heroes: sheets.filter((entry) => entry.userId === userId && !entry.isCompanion).map((entry) => entry.name),
+  });
   const editingSheet = sheets.find((sheet) => sheet.id === editingSheetId);
   const viewingSheet = sheets.find((sheet) => sheet.id === viewingSheetId);
   const croppingSheet = sheets.find((sheet) => sheet.id === croppingSheetId);
@@ -459,7 +442,7 @@ export function PartyPanel({
   // dialog owned by this panel is closed, body pointer-events must be back;
   // a stranded pointer-events:none makes the whole page unclickable.
   const anyDialogOpen = Boolean(
-    editingSheetId || viewingSheetId || croppingSheetId || notesSheetId || buildingCompanion,
+    editingSheetId || viewingSheetId || croppingSheetId || notesSheetId || buildingCompanion || leaving || goneSheet,
   );
   useEffect(() => {
     if (!anyDialogOpen && document.body.style.pointerEvents === "none") {
@@ -562,7 +545,9 @@ export function PartyPanel({
                 className="party-card-heading flex min-w-0 flex-1 items-center gap-2.5 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/40 motion-press"
               >
               <CharacterPortrait
-                url={sheet.portrait?.url}
+                // In another form the card draws the form, as the board and
+                // the tracker do, beside the line that names it below.
+                url={sheetFormFace(sheet, companionGenre) ?? sheet.portrait?.url}
                 fallback={packArt.characterUrl({ race: sheet.race, class: sheet.class })}
                 look={{ race: sheet.race, class: sheet.class, gender: sheet.gender }}
                 alt={sheet.name}
@@ -650,6 +635,29 @@ export function PartyPanel({
                     : undefined
                 }
                 onTrade={mySheet && sheet.id !== mySheet.id ? () => setTradingWithId(sheet.id) : undefined}
+                onLend={
+                  campaignId && lendSeats && !sheet.isCompanion && !borrowerOf(sheet) && canLend(sheet, sheets, members, lendSeats, meUserId)
+                    ? () => setLendingSheetId((open) => (open === sheet.id ? "" : sheet.id))
+                    : undefined
+                }
+                onLeave={campaignId && leaveSeats && mine && !sheet.isCompanion && meUserId !== leaveSeats.ownerUserId ? () => setLeaving(leaveTargetFor(meUserId)) : undefined}
+                onRemove={
+                  campaignId &&
+                  leaveSeats &&
+                  decidesGone &&
+                  !mine &&
+                  !sheet.isCompanion &&
+                  // Only where it can be done: not the player who started
+                  // the table, nor the seat that has to be handed on first.
+                  !leaveRefusal({
+                    seats: leaveSeats,
+                    askedBy: meUserId,
+                    target: sheet.userId,
+                    targetIsMember: members.some((member) => member.userId === sheet.userId),
+                  })
+                    ? () => setLeaving(leaveTargetFor(sheet.userId))
+                    : undefined
+                }
                 canModerate={!mine && !sheet.isCompanion}
                 canMute={canTransferLead && !mine && !sheet.isCompanion}
                 muted={Boolean(
@@ -855,7 +863,7 @@ export function PartyPanel({
                     className="rounded-full border border-stone-700/50 bg-stone-950/60 px-2 py-0.5 text-[10px] text-stone-300"
                     title={t("Limited-use resource: remaining/max")}
                   >
-                    {t(resourceName(id))} {state.max - state.used}/{state.max}
+                    {t(sheetResourceName(id, sheet))} {state.max - state.used}/{state.max}
                   </span>
                 ))}
               </div>
@@ -920,6 +928,10 @@ export function PartyPanel({
               </KitButton>
             ) : null}
 
+            {campaignId && lendSeats && !sheet.isCompanion ? (
+              <PlayedBy campaignId={campaignId} sheet={sheet} sheets={sheets} members={members} meUserId={meUserId} seats={lendSeats} open={lendingSheetId === sheet.id} />
+            ) : null}
+
             {campaignId && sheet.isCompanion && !sheet.summon && !offSide(encounter, sheet.id, "pc") ? (
               <CompanionCommand
                 campaignId={campaignId}
@@ -951,11 +963,10 @@ export function PartyPanel({
                   <CompanionKeepButton campaignId={campaignId} sheet={sheet} />
                 ) : null}
                 {mine ? <DiceLookButton /> : null}
-                {mine && realDiceAllowed && myMember ? (
-                  <>
-                    <RealDiceToggle campaignId={sheet.campaignId} member={myMember} />
-                    <DiceSourcesButton />
-                  </>
+                {/* Who rolls this player's dice: server, digital or physical
+                    (the dice picker). On their own character's card only. */}
+                {mine && myMember && !sheet.isCompanion ? (
+                  <MyDiceButton campaignId={sheet.campaignId} member={myMember} realDiceAllowed={realDiceAllowed} />
                 ) : null}
                 {mine && sheet.libraryCharacterId ? (
                   <SaveToLibraryButton campaignId={sheet.campaignId} sheetId={sheet.id} />
@@ -969,7 +980,16 @@ export function PartyPanel({
 
       {/* Who left the party (issue 503): a departing card dims and files
           under Gone. */}
-      {campaignId ? <PartyGone campaignId={campaignId} departing={departing} refreshKey={goneRefreshKey} worldPack={worldPack} /> : null}
+      {campaignId ? (
+        <PartyGone
+          campaignId={campaignId}
+          departing={departing}
+          refreshKey={goneRefreshKey + goneEdits}
+          worldPack={worldPack}
+          decides={decidesGone}
+          onAdjust={setGoneSheet}
+        />
+      ) : null}
 
       {campaignId && companionsAvailable && steersStory ? (
         <div className="reveal space-y-1.5">
@@ -1024,6 +1044,22 @@ export function PartyPanel({
           sheet={editingSheet}
           onClose={() => setEditingSheetId("")}
         />
+      ) : null}
+
+      {goneSheet ? (
+        <LeadEditDialog
+          campaignId={goneSheet.campaignId}
+          sheet={goneSheet}
+          onClose={() => {
+            // The row carries the sheet as it was read: read it again.
+            setGoneSheet(null);
+            setGoneEdits((count) => count + 1);
+          }}
+        />
+      ) : null}
+
+      {leaving && leaveSeats ? (
+        <LeaveTableDialog campaignId={campaignId} seats={leaveSeats} meUserId={meUserId} target={leaving} onClose={() => setLeaving(null)} />
       ) : null}
 
       {viewingSheet ? (

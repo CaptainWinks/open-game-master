@@ -1,4 +1,5 @@
-import { segmentsOf, type Speaker, type SpokenLine } from "@/lib/dm/speech";
+import { segmentsOf, UNSPOKEN_MARKS, type Speaker, type SpokenLine } from "@/lib/dm/speech";
+import { stripToolText } from "@/lib/dm/tool-text";
 import { textKey, words } from "@/lib/language/text-logic";
 
 // Which voice reads which part of a message (docs/vtt-parity-
@@ -28,6 +29,22 @@ export function clampSpeed(raw: unknown): number {
 // given a voice by what they are, not by which one of them is talking.
 export function baseCreatureName(name: string): string {
   return name.trim().replace(/\s+(?:#?\d+|[A-Z])$/, "").trim() || name.trim();
+}
+
+// A message's text as the voices read it: no tool text, roll markers, code
+// or markdown marks. The quoted lines it holds still find their speakers
+// (speech.ts segmentsOf matches them as they are heard).
+export function speechText(text: string): string {
+  return stripToolText(text)
+    .replace(/\[roll:[^\]]+\]/g, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(UNSPOKEN_MARKS, "")
+    // Line breaks stay: who said a line depends on the paragraph it opens
+    // (src/lib/dm/speech.ts), and the voices must hear it as the
+    // transcript shows it. planSpeech flattens each part it reads.
+    .replace(/[^\S\n]+/g, " ")
+    .replace(/ ?\n\s*/g, "\n")
+    .trim();
 }
 
 export function planSpeech(
@@ -98,15 +115,31 @@ export function planSpeech(
 export const FIRST_CHUNK_CHARS = 320;
 export const CHUNK_CHARS = 1_200;
 
-export function chunkSentences(text: string, firstLimit = CHUNK_CHARS, limit = CHUNK_CHARS): string[] {
-  if (text.length <= firstLimit) {
+// Winks fork: the requests after the first grow step by step instead of
+// jumping straight to CHUNK_CHARS. A slower, expressive voice (the table's
+// GPU narrator speaks at about twice real time) can then finish each request
+// while the one before it is still playing, so there is no silence between
+// the first request and the second. A fast voice is not slowed by it.
+export const CHUNK_RAMP = [FIRST_CHUNK_CHARS, 600, 1_000];
+
+export function chunkCap(index: number): number {
+  return CHUNK_RAMP[index] ?? CHUNK_CHARS;
+}
+
+export function chunkSentences(
+  text: string,
+  firstLimit = CHUNK_CHARS,
+  limit = CHUNK_CHARS,
+  capAt: (index: number) => number = (index) => (index ? limit : firstLimit),
+): string[] {
+  if (text.length <= capAt(0)) {
     return [text];
   }
   const sentences = text.match(/[^.!?]+[.!?]+["')\]”’]*\s*|.+$/g) ?? [text];
   const chunks: string[] = [];
   let current = "";
   for (const sentence of sentences) {
-    const cap = chunks.length ? limit : firstLimit;
+    const cap = capAt(chunks.length);
     if (current && current.length + sentence.length > cap) {
       chunks.push(current.trim());
       current = "";
@@ -125,7 +158,8 @@ export type SpeechRequest = { text: string; voice: string; speed: number };
 export function speechRequests(plan: SpeechPlan): SpeechRequest[] {
   const requests: SpeechRequest[] = [];
   for (const part of plan) {
-    for (const text of chunkSentences(part.text, requests.length ? CHUNK_CHARS : FIRST_CHUNK_CHARS)) {
+    const before = requests.length;
+    for (const text of chunkSentences(part.text, CHUNK_CHARS, CHUNK_CHARS, (index) => chunkCap(before + index))) {
       if (words(text).length) {
         requests.push({ text, voice: part.voice, speed: part.speed });
       }

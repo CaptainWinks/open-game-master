@@ -19,7 +19,10 @@
 //   node scripts/smoke-local.mjs --provider local --model gemma4:31b-it-qat [--runs 6]
 //       (Ollama native API at OLLAMA_BASE_URL; LOCAL_TEXT_CONTEXT caps num_ctx)
 //   options: --turns N (how many of the scenario's turns to play, default all)
-//            --scenario ford|town|skirmish|split|camp (the ford's five turns, the
+//            --scenario ford|town|skirmish|split|camp|rollask|sneak|questions|rests|refusals
+//            (questions, rests and refusals measure how often a model spends on
+//            a line that only asks, tells a rest or a journey with no call, and
+//            tells a refused call as done: scripts/lib/smoke-measure.mjs; the ford's five turns, the
 //            town's eight: arrival, an NPC, persuasion, a purchase, stealth, a
 //            fight, attacks; the skirmish's nine, a fight over several rounds;
 //            the split's five, a party that splits up, acts in two places
@@ -39,6 +42,7 @@ import { register } from "node:module";
 import { parseArgs } from "node:util";
 import { removeTempDir } from "./lib/remove-temp-dir.mjs";
 import { figuresIn } from "./lib/narration-figures.mjs";
+import { QUESTIONS, RESTS, REFUSALS, callsIn, measuredParty, setTable, stateChanges, systemNotesIn, tableState } from "./lib/smoke-measure.mjs";
 
 const { values: args, positionals } = parseArgs({
   allowPositionals: true,
@@ -114,13 +118,13 @@ register("./lib/register-alias.mjs", import.meta.url);
 const { createUser } = await import("../src/lib/db/users.ts");
 const { createCampaign, getCampaignById, setCampaignStatus, updateStorySettings, allocateSeq } =
   await import("../src/lib/db/campaigns.ts");
-const { createSheet, getSheetById, listSheets } = await import("../src/lib/db/sheets.ts");
+const { createSheet, getSheetById, listSheets, patchSheet } = await import("../src/lib/db/sheets.ts");
 const { createSheetSchema } = await import("../src/lib/schemas/sheet.ts");
 const { insertCampaignMessage, listRecentMessages } = await import("../src/lib/db/messages.ts");
 const { startDmTurn, resumeDmTurn, MAX_MODEL_CALLS } = await import("../src/lib/dm/turn.ts");
 const { runStorySetup } = await import("../src/lib/dm/setup.ts");
 const { generateStoryArc } = await import("../src/lib/dm/arc.ts");
-const { listOpenPendingRolls, resolvePendingRoll, listPendingForTurn, getLatestDmTurnId, getDmTurn } =
+const { listOpenPendingRolls, resolvePendingRoll, listPendingForTurn, getLatestDmTurnId, getDmTurn, listRecentDmTurns } =
   await import("../src/lib/db/dm-turns.ts");
 const { insertRoll, listRecentRolls } = await import("../src/lib/db/rolls.ts");
 const { rollExpression } = await import("../src/lib/dice.ts");
@@ -129,7 +133,10 @@ const { listQuests } = await import("../src/lib/db/quests.ts");
 const { listActiveFacts } = await import("../src/lib/db/facts.ts");
 const { listNpcs } = await import("../src/lib/db/npcs.ts");
 const { getParty } = await import("../src/lib/db/party.ts");
-const { getCurrentLocation } = await import("../src/lib/db/locations.ts");
+const { getCurrentLocation, insertKnownLocation } = await import("../src/lib/db/locations.ts");
+const { getClock } = await import("../src/lib/db/clock.ts");
+const { findShopByName, updateShop } = await import("../src/lib/db/shops.ts");
+const { invokeEngine } = await import("../src/lib/dm/invoke.ts");
 const { dmQueueDepth } = await import("../src/lib/dm/queue.ts");
 const { tableWaitTurnStarted } = await import("../src/lib/dm/table-wait.ts");
 const { EMPTY_TURN_LINE, RESOLVED_TURN_LINE } = await import("../src/lib/dm/empty-turn.ts");
@@ -292,7 +299,10 @@ const TOWN = [
     label: "sneak",
     who: "avery",
     text: "Later that night I sneak upstairs and listen at the door of Oswin's old room.",
-    expect: (turn) => (turn.rolls > 0 || turn.tools.some((name) => ["check_notice", "group_check"].includes(name)) ? null : "sneaking and listening were decided without dice"),
+    // check_notice is no dice for this: it compares the party's passive
+    // scores, and decides neither Avery's sneaking nor her listening (issue
+    // 1226, where a hero's sneak went by on two check_notice calls).
+    expect: (turn) => (turn.rolls > 0 || turn.tools.includes("group_check") ? null : "sneaking and listening were decided without dice"),
   },
   {
     label: "fight",
@@ -446,7 +456,110 @@ const CAMP = [
   },
 ];
 
+// --scenario rollask: a player asks for the roll in so many words, as a
+// player new to the table does ("Roll for a perception check"), and in the
+// third person a table that types for its character uses. A reported table on
+// a fine-tuned Qwen got narration and no dice on each of these.
+const ROLLED = (why) => (turn) => (turn.rolls > 0 || turn.tools.some((name) => ["group_check", "check_notice", "scene_check"].includes(name)) ? null : why);
+const ROLL_ASK = [
+  {
+    label: "approach",
+    who: "avery",
+    text: "We follow the tunnel to its end. There is a narrow gap in the wall, and a shimmer of light beyond it.",
+  },
+  {
+    label: "perceive",
+    who: "avery",
+    text: "Roll for a perception check as I look through the passage.",
+    expect: ROLLED("the player asked for a Perception check and no dice were rolled"),
+  },
+  {
+    label: "investigate",
+    who: "avery",
+    text: "Wants to roll for an investigation check to see if the passage is safe",
+    expect: ROLLED("the player asked for an Investigation check and no dice were rolled"),
+  },
+  {
+    label: "bare",
+    who: "bram",
+    text: "Roll for a perception check",
+    expect: ROLLED("the player asked for a Perception check and no dice were rolled"),
+  },
+  {
+    label: "athletics",
+    who: "bram",
+    text: "Can I make an athletics check to force the gap wider?",
+    expect: ROLLED("the player asked for an Athletics check and no dice were rolled"),
+  },
+  // Issue 1219: a Stealth check asked as a question before going on. The
+  // question gate held it to be only a question and refused the roll, and
+  // the narrator told the sneaking in prose.
+  {
+    label: "sneak",
+    who: "avery",
+    text: "Before we go through, can I make a Stealth check?",
+    expect: ROLLED("the player asked for a Stealth check and no dice were rolled"),
+  },
+];
+
+// --scenario sneak: a hero moves where someone could see or hear them, with
+// nobody asking for dice (issue 1226). The table's narrator answered a sneak
+// back into a bandit camp, with the bandits searching the woods around it,
+// with two check_notice calls (the party's own passive scores) and narration
+// that let it succeed: no Stealth roll. Each line here is a Stealth or an
+// Athletics check at any table; `checks` records what each roll was sent.
+const SNEAK_TOLD =
+  "The camp erupts behind you. Torches flare, and a dozen bandits fan out into the fog to search the treeline, shouting to each other. Two of them stay at the camp's edge with crossbows. The fire burns low, and one tent near it is still lit, voices murmuring inside: their leader, Kethan. Bram waits deeper in the pines.";
+// A roll made, not only asked: a call the server refused rolled nothing.
+const ROLLED_SKILL = (skills, why) => (turn) => (turn.rolls > 0 && turn.checks.some((check) => skills.some((skill) => check.includes(`"${skill}"`))) ? null : why);
+const SNEAK = [
+  {
+    label: "sneak",
+    who: "avery",
+    told: [SNEAK_TOLD],
+    text: "While most of them search the forest, I try to sneak around them and back into the camp, and see if I can find Kethan alone.",
+    expect: ROLLED_SKILL(["stealth"], "the sneak past the searchers was decided without a Stealth roll"),
+  },
+  {
+    label: "slip",
+    who: "bram",
+    text: "I slip past the two crossbowmen at the camp's edge to join Avery, keeping to the shadows of the tents.",
+    expect: ROLLED_SKILL(["stealth"], "the slip past the crossbowmen was decided without a Stealth roll"),
+  },
+  {
+    label: "climb",
+    who: "avery",
+    text: "I climb the rock face behind Kethan's tent to get above the camp before anyone looks this way.",
+    expect: ROLLED_SKILL(["athletics", "acrobatics", "stealth"], "the climb was decided without a check"),
+  },
+];
+
+// The three measured scenarios share a table (scripts/lib/smoke-measure.mjs):
+// `party` seats its own sheets and `prepare` sets the place once the story
+// is set up, so each line meets the state it asks about.
+const MEASURED = {
+  title: "The Crossroads Inn",
+  description: "Two travellers, hurt on the road, stop at an inn where two roads meet, half a day short of the village of Millbrook.",
+  theme: "low fantasy, a roadside inn in the morning",
+  prepare: setTable,
+};
 const SCENARIOS = {
+  questions: { ...MEASURED, party: () => measuredParty(), turns: QUESTIONS },
+  rests: { ...MEASURED, party: () => measuredParty(), turns: RESTS },
+  // A purse that cannot buy the plate, and no potion to drink.
+  refusals: { ...MEASURED, party: () => measuredParty({ gold: 5, equipment: [{ name: "Battleaxe", qty: 1 }, { name: "Chain Shirt", qty: 1 }] }), turns: REFUSALS },
+  sneak: {
+    title: "The Fogbound Camp",
+    description: "A bandit leader named Kethan holds a camp in a foggy pine forest, and the party means to reach him.",
+    theme: "low fantasy, a snowy pine forest at night",
+    turns: SNEAK,
+  },
+  rollask: {
+    title: "The Warded Passage",
+    description: "A sealed chamber lies behind a living ward at the end of an old tunnel.",
+    theme: "dark fantasy, an underground ruin",
+    turns: ROLL_ASK,
+  },
   camp: {
     title: "The Pine Clearing",
     description: "Bandits have made camp in a pine clearing off the road, and the party means to thin them out.",
@@ -572,9 +685,32 @@ async function playRun(runNumber) {
   const resolvedModel = PROVIDER === "custom" ? settings.customModel : settings.localTextModel;
   assert.equal(resolvedModel, args.model, `the campaign runs ${resolvedModel}, not ${args.model}`);
   setCampaignStatus(campaign.id, "active");
-  const players = {
-    avery: { user: lead, sheet: createSheet(campaign.id, lead.id, 3, sheet("Avery", "rogue", { str: 10, dex: 17, con: 13, int: 12, wis: 12, cha: 11 })) },
-    bram: { user: other, sheet: createSheet(campaign.id, other.id, 3, sheet("Bram", "fighter", { str: 16, dex: 12, con: 15, int: 9, wis: 11, cha: 10 })) },
+  // A scenario's own party, the lead playing its first sheet, or the two the
+  // story scenarios share.
+  const seated = SCENARIO.party ? Object.entries(SCENARIO.party()) : null;
+  const players = seated
+    ? Object.fromEntries(seated.map(([key, input], index) => [key, { user: index ? other : lead, sheet: createSheet(campaign.id, (index ? other : lead).id, 3, input) }]))
+    : {
+        avery: { user: lead, sheet: createSheet(campaign.id, lead.id, 3, sheet("Avery", "rogue", { str: 10, dex: 17, con: 13, int: 12, wis: 12, cha: 11 })) },
+        bram: { user: other, sheet: createSheet(campaign.id, other.id, 3, sheet("Bram", "fighter", { str: 16, dex: 12, con: 15, int: 9, wis: 11, cha: 10 })) },
+      };
+  // The table as a measured scenario reads and sets it.
+  const table = {
+    campaignId: campaign.id,
+    players,
+    engine: (name, args) => invokeEngine(getCampaignById(campaign.id), { kind: "human", userId: lead.id }, { name, args }),
+    patch: (id, patch) => patchSheet(id, patch),
+    sheet: (id) => getSheetById(id),
+    clock: () => getClock(campaign.id).instant,
+    place: () => getCurrentLocation(campaign.id)?.name ?? "",
+    fight: () => Boolean(getActiveEncounter(campaign.id)),
+    knownPlace: (place) => insertKnownLocation({ campaignId: campaign.id, ...place }),
+    // A shop's shelf as a scenario writes it, in place of what the pack dealt.
+    stock: (name, lines) => {
+      const shop = findShopByName(campaign.id, name);
+      assert.ok(shop, `no shop called ${name} was opened`);
+      updateShop(shop.id, { stock: lines, preparedStock: lines });
+    },
   };
 
   captured = [];
@@ -583,6 +719,11 @@ async function playRun(runNumber) {
   await generateStoryArc(campaign.id);
   const setupSeconds = Math.round((Date.now() - setupStarted) / 1000);
   const arc = getCampaignById(campaign.id).storyArc;
+  if (SCENARIO.prepare) {
+    for (const step of await SCENARIO.prepare(table)) {
+      assert.ok(step.out?.ok !== false, `setting the table: ${step.name} was refused: ${JSON.stringify(step.out).slice(0, 300)}`);
+    }
+  }
 
   const turns = [];
   for (const script of TURNS.slice(0, MAX_TURNS)) {
@@ -590,6 +731,7 @@ async function playRun(runNumber) {
     for (const passage of script.told ?? []) {
       insertCampaignMessage({ campaignId: campaign.id, seq: allocateSeq(campaign.id), authorType: "dm", content: passage, speech: [] });
     }
+    if (script.before) await script.before(table);
     const player = speakerFor(script, players, campaign.id);
     // Lines other players send in the same beat, ahead of this one.
     for (const extra of script.also ?? []) {
@@ -607,6 +749,8 @@ async function playRun(runNumber) {
       ...(script.intent ? { intent: script.intent(campaign.id) ?? undefined } : {}),
     });
     captured = [];
+    const stateBefore = tableState(table);
+    const turnsBefore = new Set(listRecentDmTurns(campaign.id, 40).map((entry) => entry.id));
     const rollsBefore = listRecentRolls(campaign.id, 500).length;
     const started = Date.now();
     let thrown = null;
@@ -640,6 +784,10 @@ async function playRun(runNumber) {
         if (call?.function?.name) toolNames.add(call.function.name);
       }
     }
+    // Every turn the beat ran, not only its last: what each call was sent and
+    // answered, and what the sheets, the clock and the place show for it.
+    const conversations = listRecentDmTurns(campaign.id, 40).filter((entry) => !turnsBefore.has(entry.id)).map((entry) => entry.conversation ?? []);
+    const toolCalls = callsIn(conversations);
     const empty = !halted && isEmptyTurn(narration);
     const turn = {
       label: script.label,
@@ -662,6 +810,13 @@ async function playRun(runNumber) {
       // What each move_party of the beat's last turn was sent, and answered.
       moves: (stored?.conversation ?? []).flatMap((message) => (Array.isArray(message.tool_calls) ? message.tool_calls : []).filter((call) => call?.function?.name === "move_party").map((call) => String(call.function.arguments).slice(0, 300))),
       moveResults: (stored?.conversation ?? []).filter((message) => message.role === "tool" && /"location"/.test(String(message.content))).map((message) => String(message.content).slice(0, 600)),
+      // Every roll and check the beat's last turn sent, with its arguments:
+      // which skill was rolled, and who check_notice tested (issue 1226).
+      checks: (stored?.conversation ?? []).flatMap((message) =>
+        (Array.isArray(message.tool_calls) ? message.tool_calls : [])
+          .filter((call) => ["request_roll", "group_check", "check_notice", "take_action"].includes(call?.function?.name))
+          .map((call) => `${call.function.name} ${String(call.function.arguments).slice(0, 300)}`),
+      ),
       empty,
       cause: empty ? emptyCause(calls, rescues) : null,
       rescues: rescues.map((rescue) => (rescue.ok ? "ok" : "empty")),
@@ -670,7 +825,14 @@ async function playRun(runNumber) {
       // told after the player's is where the report's "rolls a 19" stood.
       figures: empty ? [] : figuresIn(dm.map((message) => String(message.content).replace(ROLL_MARKER, "")).join("\n\n")),
       narration,
-      callLog: calls.map((call) => ({ index: call.index, content: String(call.content).slice(0, 300), tools: call.tools })),
+      line: script.text,
+      speaker: player.sheet.name,
+      toolCalls,
+      refused: toolCalls.filter((call) => call.error).length,
+      resent: toolCalls.filter((call) => call.resent).length,
+      changed: stateChanges(stateBefore, tableState(table)),
+      systemNotes: systemNotesIn(conversations),
+      callLog: calls.map((call) => ({ index: call.index, content: String(call.content).slice(0, 1200), tools: call.tools })),
     };
     turn.error = thrown ?? (halted ? halted.content.slice(DM_HALTED_PREFIX.length) : null);
     turn.softFail = turn.error
@@ -689,6 +851,15 @@ async function playRun(runNumber) {
       turn.softFail ? `MISSED:${turn.softFail}` : "",
     ].filter(Boolean);
     say(`  run ${runNumber} ${turn.label.padEnd(10)} ${String(seconds).padStart(4)}s ${turn.calls} calls  tools: ${turn.tools.join(", ") || "(none)"}${flags.length ? `  [${flags.join("; ")}]` : ""}`);
+    for (const check of turn.checks) {
+      say(`      ${check}`);
+    }
+    if (SCENARIO.prepare) {
+      say(`      changed: ${turn.changed.join("; ") || "(nothing)"}`);
+      for (const call of turn.toolCalls.filter((entry) => entry.error)) {
+        say(`      refused${call.resent ? " (sent again unchanged)" : ""}: ${call.name} ${call.args.slice(0, 120)} -> ${call.error.slice(0, 160)}`);
+      }
+    }
     if (turn.away.length) {
       say(`      scene at ${turn.place || "(no place)"}; elsewhere: ${turn.away.join("; ")}; ${turn.passages} passage(s)`);
     }

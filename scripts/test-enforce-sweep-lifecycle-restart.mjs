@@ -64,6 +64,7 @@ const REGISTRY = {
   "cast.ts:__odmCastSent": { kind: PLUMBING, what: "digests of the cast last sent: empty, the next write sends it again" },
   "cast.ts:__odmCastPending": { kind: PLUMBING, what: "a send already queued this tick" },
   "cast.ts:__odmCastNames": { kind: PLUMBING, what: "the cast's names as last seen: empty, the next table open records them and the backfill reads the transcript again" },
+  "fight-portraits.ts:__odmFightPortraits": { kind: PLUMBING, what: "Cast members sent to the painter at a fight: empty, one still without a face is asked for again at their next fight" },
   "speech-reread.ts:__odmSpeechBackfilled": { kind: PLUMBING, what: "campaigns whose transcript was read again this start: empty, the next table open reads it again, and a line already given keeps its speaker" },
   "chapter-close.ts:__odmChapterPacing": { kind: PLUMBING, what: "chapter pacing counters, rebuilt from the transcript" },
   "chronal-shift.ts:__odmArmedShifts": { kind: PLUMBING, what: "armed only while one call runs" },
@@ -81,8 +82,9 @@ const REGISTRY = {
   "job-control.ts:__odmOpenTurnScopes": { kind: PLUMBING, what: "turns in flight" },
   "job-control.ts:__odmStandInTurns": { kind: PLUMBING, what: "stand-in turns in flight" },
   "loop.ts:__odmTurnRequested": { kind: PLUMBING, what: "turn requests, recovered at boot (test-real-dice-restart)" },
+  "loop.ts:__odmTurnOwedAfterDice": { kind: PLUMBING, what: "a turn owed once the narration parked on dice is told, owed again at boot when the parked turn's row says a person posted while it waited (test-real-dice-restart)" },
   "model.ts:__odmUtilityBreakers": { kind: PLUMBING, what: "circuit breakers" },
-  "narration-slot.ts:__odmNarrationSlots": { kind: PLUMBING, what: "narration in flight" },
+  "narration-slot.ts:__odmNarrationSlots": { kind: PLUMBING, what: "narration in flight; the place a parked turn's narration holds is kept on its row and its slot opened again at boot (test-real-dice-restart)" },
   "player-word-read.ts:readings": { kind: PLUMBING, what: "a cache of a model's reading of a player's words; read again when empty" },
   "prompt-snapshot.ts:__odmSnapshotNarrators": { kind: PLUMBING, what: "prompt snapshots: what each narrator's slots hold, restored from the saved files when forgotten" },
   "prompt-snapshot.ts:__odmSnapshotProbes": { kind: PLUMBING, what: "prompt snapshots: a narrator being asked whether it keeps them" },
@@ -115,6 +117,7 @@ const REGISTRY = {
   "ar-ws-after-call.ts:waiting": { kind: PLUMBING, what: "one call's scratch: what a held call left for its own end, landed or dropped inside that call's transaction, never across calls" },
   "turn.ts:toolsSentByTurn": { kind: PLUMBING, what: "the tools a running turn was sent" },
   "turn.ts:toolFieldsByName": { kind: PLUMBING, what: "a cache of each tool's parameter shapes for the argument door, built again from the tool catalogue when empty" },
+  "turn.ts:refusedCalls": { kind: PLUMBING, what: "the calls one run of a turn answered with an error, so the same call sent again is not run again: after a restart the copy runs once more and is refused as before" },
 };
 
 const found = scan();

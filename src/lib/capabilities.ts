@@ -28,7 +28,7 @@ import { isOpenAiHost, narrationModel, ttsBackend, type TtsBackend, type TtsProv
 export type Capabilities = {
   // `model` is the storyteller's name for the title screen's status line
   // ("The DM is awake · qwen3.6-35b"); empty when nothing is configured.
-  story: { configured: boolean; reachable: boolean; model: string };
+  story: { configured: boolean; reachable: boolean; model: string; backendProbe: boolean };
   utility: { configured: boolean };
   // openaiPlace: where the OpenAI-kind image backend sends its requests,
   // "local" or the host's name (see `place` below). needsModel: the backend
@@ -365,6 +365,19 @@ export const SERVER_FEATURES = {
   // class. An older host drops the fields unread (the class falls back to
   // the wizard's list), so the editor offers none of them there.
   customSpellLists: true,
+  // A workshop feature's limited uses (src/lib/srd/workshop-uses.ts): the
+  // `uses` on a class or subclass feature row and a feat, a background's
+  // `featureUses` and a species' `traitUses`, each a card in the Hand. An
+  // older host drops the fields unread on save, so the editors offer the
+  // "Limited use" section only here.
+  workshopUses: true,
+  // A workshop feature's standing effects (src/lib/srd/workshop-effects.ts):
+  // the `effects` on a class or subclass feature row and a feat, a
+  // background's `featureEffects` and a species' `traitEffects`, added to
+  // the AC, saves, defences and speeds with a magic item's. An older host
+  // drops the fields unread on save, so the editors offer the "Always on"
+  // section only here.
+  featureEffects: true,
   // The light on the viewer's own square in the board view
   // (`PlayerMapView.self.bright`, src/lib/battlemap/view-tactics.ts): the Hand
   // shuts a card that works only in dim light or darkness (Shadow Step, Cloak
@@ -392,6 +405,7 @@ export const SERVER_FEATURES = {
   // (issue #984): GET /api/embeddings/language, which an older host answers
   // with a 404, so the screens ask nothing there.
   embeddingLanguage: true,
+  embeddingEnglishAvailability: true,
   // Take back and rewrite the newest move: POST
   // /api/campaigns/[id]/messages/[messageId]/take-back, which an older host
   // answers with a 404, so the screens offer nothing there.
@@ -400,6 +414,67 @@ export const SERVER_FEATURES = {
   // `aboard`): what lies on its deck comes along. An older host drops it
   // unread and leaves the deck's things behind, so the field stays hidden.
   carriedDeck: true,
+  // "By roll type" in the dice picker (who rolls your dice): `diceRolls` on
+  // PATCH members/me, which an older host drops unread while taking the two
+  // flags sent beside it. The picker offers its three kinds of dice there
+  // and no choice by roll type.
+  diceByRollType: true,
+  // The workshop's "Borrow a feature" box asks GET /api/content/features
+  // for the class and subclass features past the SRD's twelve classes (the
+  // settings' classes, the pack's own subclasses, the table's workshop
+  // ones), which an older host answers with a 404. The box asks nothing
+  // there and searches the browser's own tables, as it always did.
+  featureSearch: true,
+  // An item's "Heals" in the workshop (`heals` in its data): what eating,
+  // drinking or using it heals, rolled by use_item and dealt as a Hand card.
+  // An older host drops it unread, so the field stays hidden there.
+  itemHeals: true,
+  // A magic weapon's "Save on a hit" rows in the workshop (`onHit` in its
+  // weaponRiders): the save a creature hit makes or falls to a condition,
+  // as Giant Slayer's. An older host's schema drops them unread, so the
+  // rows stay hidden there.
+  weaponOnHit: true,
+  // How a workshop item casts: the spell a scroll holds (`scrollSpell`) and
+  // a spell row's "Used up when cast", "Bonus action" and "Attack bonus".
+  // An older host drops them unread, so the controls stay hidden there.
+  itemCastFields: true,
+  // An item's "Runs as" in the workshop (`runsAs`): the published item the
+  // engines run it as under its own name, which a copy starts with. An
+  // older host drops it unread, so the field stays hidden there.
+  itemRunsAs: true,
+  // An item's "When used" in the workshop (`whenUsed`): what drinking,
+  // eating or using it does, in the potions' words the engine runs. An
+  // older host drops it unread, so the field stays hidden there.
+  itemWhenUsed: true,
+  // A workshop spell's area shape (spell block `areaShape`), which lays its
+  // blast's template on the card and the board. An older host's spell schema
+  // strips it unread, so the picker stays hidden there rather than lose the
+  // shape the author chose on save.
+  spellAreaShape: true,
+  // The monster editor's ability fields beyond rounds (a bonus action, a
+  // turn-tied or long-rest end, a shared limit, a second save, conditions
+  // laid beside, a worse one past a margin, immunity after a success, an end
+  // on damage), an attack's turn-tied or long-rest end and a regeneration
+  // only while bloodied: a host whose block check predates them drops them
+  // unread, so the fields stay hidden there.
+  monsterAbilityTiming: true,
+  // A player's character played by another player for a while (issue 997,
+  // src/lib/lent-character-logic.ts): the sheet's `playedBy` and PATCH
+  // /api/campaigns/[id]/sheets/[id]/played-by. An older host answers the
+  // route with a 404 and never sends the field, so the picker and the
+  // "playing as" choice are not drawn there.
+  lentCharacters: true,
+  // The "Plan" scope of Ask the GM (issue 1227): the ask route's `plan`
+  // scope and its proposals, and the facts route's `secret`. An older host
+  // refuses the scope and would store an approved secret as a fact the
+  // party reads, so the chip stays hidden there.
+  askPlan: true,
+  // A player leaving a running table for good, or removed from it (issue
+  // 997, src/lib/leave-table-logic.ts): DELETE /api/campaigns/[id]/members/me
+  // and /members/[userId], and the characters of the departed in the Gone
+  // list. An older host answers the routes with a 404 or a 405, so "Leave
+  // this table" and "Remove from the table" are not drawn there.
+  leaveTable: true,
 } as const;
 export type ServerFeatures = { [K in keyof typeof SERVER_FEATURES]: boolean };
 
@@ -823,6 +898,8 @@ export async function capabilitiesSnapshot(): Promise<Capabilities> {
     story: {
       configured: storyReady,
       reachable: storyReachable,
+      // The HTTP probe does not test the separate sign-in/agent path.
+      backendProbe: storyReady && (settings.textProvider === "local" || settings.textProvider === "custom"),
       model: storyReady ? storyModelName(configured ? settings : { ...settings, customModel: soleStoryModel, localTextModel: soleStoryModel }) : "",
     },
     utility: { configured: utilityConfigured(settings) },

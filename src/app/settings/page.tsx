@@ -4,7 +4,7 @@ import { Check, Link2, Loader2, Trash2, Undo2 } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { cn } from "@/lib/cn";
-import { PIXEL_ICONS, UserAvatar, ui } from "@/lib/ui";
+import { UserAvatar, ui } from "@/lib/ui";
 import { localeTag } from "@/lib/messages-logic";
 import { useLocale, useT, useTp } from "@/lib/locale";
 import { DiceLookSummary } from "@/components/DiceLookEditor";
@@ -21,6 +21,8 @@ import { ConnectedAgentsSection } from "@/app/settings/ConnectedAgentsSection";
 import { ChangePasswordForm } from "@/app/ChangePasswordForm";
 import { currentPathname, currentQuery, replaceAddress } from "@/lib/navigation";
 import { shellHost, type ShellHost } from "@/lib/shell-host";
+import { MeLoadProblem } from "@/components/MeLoadProblem";
+import { useMe } from "@/lib/use-me";
 
 // window.odmShell is set once before any page script runs and never changes.
 const subscribeNever = () => () => {};
@@ -62,7 +64,7 @@ type Me = {
 };
 
 function dueDate(iso: string, locale: string): string {
-  return new Date(iso).toLocaleDateString(localeTag(locale as "en" | "fr"), {
+  return new Date(iso).toLocaleDateString(localeTag(locale as "en" | "fr" | "es" | "de"), {
     year: "numeric",
     month: "long",
     day: "numeric",
@@ -75,8 +77,7 @@ export default function SettingsPage() {
   const t = useT();
   const tp = useTp();
   const locale = useLocale();
-  const [me, setMe] = useState<Me | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { me, loading, error: meError, setMe, retry: retryMe } = useMe<Me>();
   const shell = useSyncExternalStore<ShellHost | null>(subscribeNever, shellHost, () => null);
   const [cropping, setCropping] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -112,10 +113,6 @@ export default function SettingsPage() {
   });
 
   useEffect(() => {
-    fetch("/api/auth/me")
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data) => setMe(data?.user ?? null))
-      .finally(() => setLoading(false));
     fetch("/api/auth/providers")
       .then((response) => (response.ok ? response.json() : null))
       .then((data) => {
@@ -223,6 +220,15 @@ export default function SettingsPage() {
     );
   }
 
+  // Not "Log in to manage your account": nothing said the session ended.
+  if (meError) {
+    return (
+      <PageNotice width="narrow" user={null}>
+        <MeLoadProblem error={meError} onRetry={retryMe} />
+      </PageNotice>
+    );
+  }
+
   if (!me) {
     return (
       <PageNotice width="narrow">
@@ -237,7 +243,6 @@ export default function SettingsPage() {
     <PageShell
       user={me}
       width="narrow"
-      icon={PIXEL_ICONS.characters}
       glyph="tab-settings"
       title={t("Account settings")}
       blurb={t("Signed in as {name}", { name: me.username, context: "settings.signedInAs" })}

@@ -23,10 +23,12 @@ register("./lib/register-alias.mjs", import.meta.url);
 
 const {
   DICTATION_BITRATE,
+  DICTATION_HINT_MIN_MS,
   DICTATION_MAX_MS,
   DICTATION_WARN_MS,
   appendDictation,
   dictationFileName,
+  dictationHintMs,
   formatElapsed,
   levelFromWaveform,
   pickDictationEngine,
@@ -264,6 +266,33 @@ test("both mic buttons hide when there is no engine", () => {
   assert.match(read("src/app/admin/BuiltinSpeechCard.tsx"), /none: "nothing yet, so the mic buttons are hidden \(the Android app uses the phone's own recognizer\)"/);
 });
 
+// Issue 1187: the hold-to-talk hint ("No words came through...") stayed
+// over the mic, hiding the key's name, until the player's next press, all
+// night at a table that went on by typing. It goes once play moves on: the
+// box's words changing after it came up, a reading's while, or the next
+// press. DictateField's hint goes when the writer types in its field.
+test("a failed take's hint goes once play moves on", () => {
+  const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+  // A reading's while: six seconds at least, longer for a longer hint.
+  assert.equal(dictationHintMs("No words came through. Try again a little closer to the mic."), DICTATION_HINT_MIN_MS);
+  assert.equal(dictationHintMs(""), DICTATION_HINT_MIN_MS);
+  const long = "Microphone access needs HTTPS. This page is plain http, so the browser blocks the mic before asking permission. Reach the app over https, or on localhost.";
+  assert.ok(dictationHintMs(long) > DICTATION_HINT_MIN_MS && dictationHintMs(long) < 15_000, String(dictationHintMs(long)));
+
+  // Putting the hint away ends the error too, and leaves a new take alone.
+  const hook = read("src/lib/use-dictation.ts");
+  assert.match(hook, /const clearHint = useCallback\(\(\) => \{\s*setHint\(""\);\s*setState\(\(current\) => \(current === "error" \? "idle" : current\)\);/);
+
+  const pushToTalk = read("src/app/campaigns/[campaignId]/PushToTalk.tsx");
+  assert.match(pushToTalk, /window\.setTimeout\(putAway, dictationHintMs\(shown\)\)/);
+  assert.match(pushToTalk, /else if \(draft !== markRef\.current\) \{\s*markRef\.current = draft;\s*putAway\(\);/);
+  assert.match(pushToTalk, /role="alert"/);
+  // The composer hands its words over, so typing and sending both count.
+  assert.match(read("src/app/campaigns/[campaignId]/Composer.tsx"), /<PushToTalk[\s\S]{0,200}draft=\{input\}/);
+
+  assert.match(read("src/components/DictateField.tsx"), /onInput=\{\(\) => \{\s*if \(hint\) \{\s*clearHint\(\);/);
+});
+
 // Voice-chat transcription asks the transcript route's own question
 // (sttAvailable): a server that cannot write anything down holds the table's
 // switch off, and the call neither records rings nor tells everyone it is
@@ -277,7 +306,8 @@ test("transcription waits on a server that can write it down", () => {
   assert.match(read("src/lib/capabilities.ts"), /transcribes: Boolean\(dictation\.explicitWhisperUrl && dictation\.whisperModel\)/);
   const panel = read("src/app/campaigns/[campaignId]/GameSettingsGroups.tsx");
   assert.match(panel, /on=\{settings\.voice\.transcribe && transcribes\}\s*disabled=\{!transcribes\}/);
-  assert.match(read("src/app/campaigns/[campaignId]/SessionView.tsx"), /const transcribe = Boolean\(voiceSettings\?\.transcribe\) && transcribesVoice\(capabilities\);/);
+  // The call is the campaign page's (VoiceCall.tsx, issue 1186), for the lobby and the table alike.
+  assert.match(read("src/app/campaigns/[campaignId]/VoiceCall.tsx"), /const transcribe = Boolean\(settings\?\.transcribe\) && transcribesVoice\(capabilities\);/);
   assert.match(read("src/app/campaigns/[campaignId]/Lobby.tsx"), /campaign\.gameSettings\.voice\.transcribe && transcribes \? \(/);
 });
 
@@ -381,6 +411,63 @@ test("a long take goes up in parts, cut at a pause", () => {
       else process.env[name] = value;
     }
   }
+  passed += 1;
+}
+
+// Issue 1258: the microphone picked in the device settings is asked for as
+// `exact`, because Chrome keeps its own default over an `ideal` id, and a
+// picked device that is gone opens the default instead of failing.
+{
+  const { openMic } = await import("../src/lib/audio-devices.ts");
+  const missing = (name) => Object.assign(new Error(name), { name });
+  const rig = (fail) => {
+    const asked = [];
+    const capture = async (constraints) => {
+      asked.push(constraints);
+      if (fail && asked.length === 1) throw fail;
+      return { id: `stream-${asked.length}` };
+    };
+    return { asked, capture };
+  };
+  const processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+
+  let { asked, capture } = rig(null);
+  let opened = await openMic("headset", processing, capture);
+  assert.deepEqual(asked, [{ audio: { ...processing, deviceId: { exact: "headset" } } }], "the picked mic is required, not preferred");
+  assert.equal(opened.picked, true);
+
+  for (const name of ["OverconstrainedError", "NotFoundError"]) {
+    ({ asked, capture } = rig(missing(name)));
+    opened = await openMic("unplugged", processing, capture);
+    assert.deepEqual(asked.at(-1), { audio: processing }, `${name}: the default opens with no device asked for`);
+    assert.equal(opened.picked, false, `${name}: the caller hears the default opened`);
+    assert.equal(opened.stream.id, "stream-2");
+  }
+
+  // A denied permission is not a missing device: no second prompt, the
+  // caller says why.
+  ({ asked, capture } = rig(missing("NotAllowedError")));
+  await assert.rejects(openMic("headset", processing, capture), { name: "NotAllowedError" });
+  assert.equal(asked.length, 1, "a refusal was retried");
+
+  // No saved choice asks for the default; the meter passes no processing.
+  ({ asked, capture } = rig(null));
+  opened = await openMic("", {}, capture);
+  assert.deepEqual(asked, [{ audio: true }]);
+  assert.equal(opened.picked, false);
+
+  // Every capture of a picked mic goes through openMic or asks for `exact`.
+  const sources = [];
+  const walk = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const full = path.join(folder, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.tsx?$/.test(entry.name)) sources.push(full);
+    }
+  };
+  walk(path.resolve(import.meta.dirname, "../src"));
+  const preferred = sources.filter((file) => /deviceId:\s*\{\s*ideal/.test(readFileSync(file, "utf8")));
+  assert.deepEqual(preferred, [], "a device id asked for as ideal loses to the browser's default");
   passed += 1;
 }
 

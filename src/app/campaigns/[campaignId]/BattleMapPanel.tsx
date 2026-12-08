@@ -15,7 +15,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { BattleMapGrid, type MapOverlay } from "@/app/campaigns/[campaignId]/BattleMapGrid";
 import {
   BoardToolRail,
@@ -67,6 +67,8 @@ import type { CameraEvent, SceneState } from "@/lib/scene/state";
 import { SkyLayer } from "@/components/SkyLayer";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { characterPlaceholder, monsterPlaceholder, npcPlaceholder } from "@/lib/placeholders";
+import { enemyFace } from "@/lib/enemy-face-logic";
+import { sheetFormFace } from "@/lib/form-face-logic";
 import { usePaintedMap } from "@/app/campaigns/[campaignId]/usePaintedMap";
 import { useDocked, useShortWindow } from "@/app/campaigns/[campaignId]/useDocked";
 import {
@@ -89,6 +91,7 @@ import { AddonBoardView, postTo, useAnchor } from "@/app/campaigns/[campaignId]/
 import { AddonViewSwitch, boardViewKey, useBoardView, useBoardViewOptions } from "@/app/campaigns/[campaignId]/AddonViewSwitch";
 import { createAnchorStore, type AnchorStore, type Anchor, type BoardActionMenu, type BoardHud, type BoardControl, type BoardPanel, type BoardControlId, type BoardLook, type CameraControl, type ViewCameraState } from "@/lib/addons/board-bridge";
 import { healthLabel } from "@/lib/battlemap/health-words";
+import { copyText } from "@/lib/clipboard";
 import { HAND_AIM_EVENT, HAND_TARGET_EVENT, HAND_BOARD_ACTION_EVENT, HAND_BOARD_STATUS_EVENT, HAND_BOARD_CONTROL_EVENT, HAND_BOARD_SURFACE_EVENT, type HandAimDetail, type HandBoardAction, type HandBoardStatus } from "@/lib/battlemap/hand-play";
 
 // The tactical battle map tab.
@@ -214,13 +217,14 @@ export function BattleMapPanel({
   // A face for every token: the character's plate by lineage and class (an
   // uploaded portrait overrides it in the grid), a monster's plate by creature
   // type and setting. The DM's ad hoc NPCs and props keep their initial.
+  // A character in another form (Wild Shape, Polymorph) is the form's plate.
   const faces = useMemo(() => {
     const byRef = new Map<string, string>();
     for (const sheet of sheets) {
-      byRef.set(sheet.id, characterPlaceholder({ race: sheet.race, class: sheet.class, gender: sheet.gender }));
+      byRef.set(sheet.id, sheetFormFace(sheet, genre) ?? characterPlaceholder({ race: sheet.race, class: sheet.class, gender: sheet.gender }));
     }
     for (const enemy of encounter?.enemies ?? []) {
-      byRef.set(enemy.id, monsterPlaceholder(enemy.type, { cr: enemy.cr, genre, seed: enemy.name, slug: enemy.slug, name: enemy.name, race: enemy.race, gender: enemy.gender }));
+      byRef.set(enemy.id, enemyFace(enemy, genre));
     }
     // Somebody the DM put down by hand has no sheet and no stat block: the
     // face the Cast gives them when it knows them, else one of the neutral
@@ -234,15 +238,23 @@ export function BattleMapPanel({
   }, [sheets, encounter?.enemies, genre, view.tokens]);
   const sheetsById = useMemo(() => new Map(sheets.map((sheet) => [sheet.id, sheet])), [sheets]);
   // The pictures to try for one combatant, best first: their own portrait,
-  // their plate, then the class emblem; the initial is what is left.
+  // their plate, then the class emblem; the initial is what is left. A
+  // portrait is the character's own body, so it waits while they are in
+  // another form, whose plate `faces` holds.
   const faceOfRef = useCallback(
     (refId: string): Array<string | null | undefined> => {
       const sheet = sheetsById.get(refId);
-      return [sheet?.portrait?.url, faces.get(refId), sheet ? familyIconPath(`class-${sheet.class}`) : null];
+      return [sheet && sheetFormFace(sheet, genre) ? null : sheet?.portrait?.url, faces.get(refId), sheet ? familyIconPath(`class-${sheet.class}`) : null];
     },
     [sheetsById, faces],
   );
   const faceOfToken = useCallback((token: StageToken) => faceOfRef(token.refId), [faceOfRef]);
+  // The mount under a figure, for its plate: an enemy's or a steed's face by
+  // its id, a mount on record's by the creature it is.
+  const plateMount = (token: StageToken) => {
+    const under = view.tokenMounts?.[token.id];
+    return under ? { ...under, face: under.refId ? faceOfRef(under.refId) : [under.slug ? monsterPlaceholder("beast", { genre, slug: under.slug, name: under.name }) : null] } : undefined;
+  };
   // The mount under each mounted enemy, by its rider's id (issue 1055). The
   // two stand on one token, the rider's, so wherever a tap on a token picks
   // a creature the board asks which of the two (ruling 5: no default).
@@ -1091,6 +1103,17 @@ export function BattleMapPanel({
   // away or hidden from this viewer nothing is held, or hovering, which
   // leaves a held plate be, stayed switched off for every other figure.
   const plateHeld = platePinned && plateToken !== undefined;
+  // The grid keeps the hover handler it was first given until it draws again
+  // (it reads its handlers through refs), so the handler reads this through
+  // a ref too: a plate a player's click held open used to close as the
+  // pointer left the figure for the plate. A layout effect, so the ref is
+  // set before the next pointer event: the apps run these pages on Preact,
+  // which runs a plain effect a frame later, and a phone's tap there let the
+  // mouse-leave that follows it close the plate the tap had just held open.
+  const plateHeldRef = useRef(false);
+  useLayoutEffect(() => {
+    plateHeldRef.current = plateHeld;
+  });
   const myTurn = Boolean(view.turn && view.myTokenId && view.turn.tokenId === view.myTokenId);
   // A walk this turn that can still be taken back (the move route keeps it).
   const undoFeet = myTurn && !canDirect && view.board === "fight" ? view.undoMove?.feet ?? null : null;
@@ -1219,10 +1242,11 @@ export function BattleMapPanel({
   const nativePanel = nativeBattlefieldActive && !prompt ? handStatus?.panel ?? (confirmation ? { title: confirmation.title, lines: [confirmation.line], controls: [{ id: "confirm" as const, label: t("Confirm"), disabled: null }, closePanel] } : orderPanel ?? (toolsOpen ? toolsPanel : null)) : null;
 
   const selectedFigure = nativeSelection?.mapId === view.mapId ? tokensById.get(nativeSelection.tokenId) : undefined;
+  const selectedMount = selectedFigure ? view.tokenMounts?.[selectedFigure.id] : undefined;
   const battlefieldHud: BoardHud = {
     selection: selectedFigure && !selectedFigure.hidden ? {
       tokenId: selectedFigure.id, name: selectedFigure.name,
-      lines: [view.tokenHealth[selectedFigure.id] ? healthLabel(t, view.tokenHealth[selectedFigure.id]) : "", ...(view.tokenConditions[selectedFigure.id] ?? []).map(entry => [entry.label, entry.rounds ? `${entry.rounds} rd` : "", entry.note].filter(Boolean).join(" · ")),
+      lines: [view.tokenHealth[selectedFigure.id] ? healthLabel(t, view.tokenHealth[selectedFigure.id]) : "", ...(selectedMount ? [[t("Riding {mount}", { mount: selectedMount.name }), ...(selectedMount.health ? [healthLabel(t, selectedMount.health)] : [])].join(" · ")] : []), ...(view.tokenConditions[selectedFigure.id] ?? []).map(entry => [entry.label, entry.rounds ? `${entry.rounds} rd` : "", entry.note].filter(Boolean).join(" · ")),
         ...(selectedFigure.kind === "enemy" && view.edges?.[selectedFigure.refId] ? (() => {
           const edge = view.edges[selectedFigure.refId];
           return [edge.blocked ? t("No line of sight") : edge.cover ? t("Cover: +{ac} AC", { ac: edge.cover }) : "", edge.flanking ? t("Flanked: advantage in melee") : "", edge.hostileBeside && !edge.adjacent ? t("Ranged at disadvantage: enemy beside you") : ""];
@@ -1319,7 +1343,7 @@ export function BattleMapPanel({
       case "measure-shape": setShape(value as TemplateShape); setMeasure(null); setMeasureOrigin(null); break;
       case "measure-size": setSizeFeet(Number(value)); setMeasure(null); setMeasureOrigin(null); break;
       case "measure-clear": setMeasure(null); setMeasureOrigin(null); break;
-      case "measure-copy": void navigator.clipboard?.writeText((liveMeasure?.caught ?? []).map(entry => entry.enemyId).filter(Boolean).join(", ")); break;
+      case "measure-copy": void copyText((liveMeasure?.caught ?? []).map(entry => entry.enemyId).filter(Boolean).join(", ")); break;
       case "draw-kind": setDrawKind(value as DrawingKind); break;
       case "draw-tone": setDrawTone(value as DrawingTone); break;
       case "draw-ttl": setDrawTtl(current => !current); break;
@@ -1427,7 +1451,7 @@ export function BattleMapPanel({
           }
           onTokenClick={handleToken}
           onTokenHover={(tokenId) => {
-            if (!plateHeld) {
+            if (!plateHeldRef.current) {
               setPlateTokenId(tokenId);
               setPlatePinned(false);
             }
@@ -1588,6 +1612,7 @@ export function BattleMapPanel({
                 face={faceOfToken(plateToken)}
                 health={view.tokenHealth[plateToken.id]}
                 conditions={view.tokenConditions[plateToken.id]}
+                mount={plateMount(plateToken)}
                 edge={plateToken.kind === "enemy" ? view.edges?.[plateToken.refId] : undefined}
                 pinned={platePinned}
                 onClose={closePlate}
@@ -1755,7 +1780,7 @@ export function BattleMapPanel({
           label={t("{rider} or {mount}?", { rider: pairAsk.token.name, mount: pairAsk.mount.name })}
           targets={[
             { token: pairAsk.token, face: faceOfToken(pairAsk.token), health: view.tokenHealth[pairAsk.token.id], feet: null, refId: pairAsk.token.refId },
-            { token: pairAsk.token, face: faceOfRef(pairAsk.mount.id), feet: null, refId: pairAsk.mount.id, name: pairAsk.mount.name },
+            { token: pairAsk.token, face: faceOfRef(pairAsk.mount.id), health: view.tokenMounts?.[pairAsk.token.id]?.health, feet: null, refId: pairAsk.mount.id, name: pairAsk.mount.name },
           ]}
           onPick={(tokenId, refId) => {
             if (!dialAsk) {
@@ -1772,8 +1797,8 @@ export function BattleMapPanel({
           targets={aimTargets.map((entry) => ({
             token: entry.token,
             face: entry.refId ? faceOfRef(entry.refId) : faceOfToken(entry.token),
-            // The token's health word is its rider's.
-            health: entry.refId ? undefined : view.tokenHealth[entry.token.id],
+            // The token's health word is its rider's; the mount has its own.
+            health: entry.refId ? view.tokenMounts?.[entry.token.id]?.health : view.tokenHealth[entry.token.id],
             feet: entry.feet,
             ...(entry.refId ? { refId: entry.refId, name: entry.name } : {}),
           }))}

@@ -5,7 +5,7 @@ import type { RollKind, RollVisibility } from "@/lib/db/rolls";
 import type { RollParts, RollSaid } from "@/lib/roll-parts";
 import { cardReason, makesWords, rollSentence, wordParts, type CardLine } from "@/lib/roll-words";
 import type { ContextTrace } from "@/lib/dm/context-budget";
-import { parkReasonFor, type ParkReason } from "@/lib/dice/held-rolls";
+import { parkReasonFor, readDiceChoices, type ParkReason } from "@/lib/dice/held-rolls";
 import type { ThrownRoll } from "@/lib/dm/after-roll-logic";
 import type { AfterRollId, WatchPower } from "@/lib/dm/after-roll-table";
 import type { RollTag } from "@/lib/dice-script-logic";
@@ -113,6 +113,46 @@ type TurnRow = {
   reverted_at?: string | null;
 };
 
+// The place a turn's narration was made to hold in the transcript, and
+// whether a person's message made it hold one (src/lib/dm/narration-slot.ts).
+// That lived in memory alone, so a turn parked on a player's dice across a
+// restart told its narration below the line posted while it waited, and the
+// line was never answered (audit 2026-12-06, E6). It is kept on the turn's
+// row, under a key of its own in the trace's JSON so the table gains no
+// column. It is no part of the trace: a turn in hand never carries it
+// (traceOf), and saveDmTurn keeps what the row holds (keepStoredLists), so a
+// copy read before the claim was made cannot write it away.
+export type NarrationClaim = { seq: number; person: boolean };
+
+const CLAIM_KEY = "narrationClaim";
+
+function traceOf(stored: string | null): ContextTrace | null {
+  const trace = parseJson<(ContextTrace & { [CLAIM_KEY]?: unknown }) | null>(stored, null);
+  if (trace && CLAIM_KEY in trace) {
+    delete trace[CLAIM_KEY];
+  }
+  return trace;
+}
+
+function claimOf(stored: string | null | undefined): NarrationClaim | null {
+  const claim = parseJson<Partial<NarrationClaim> | null>(stored ?? null, null);
+  return claim && typeof claim.seq === "number" ? { seq: claim.seq, person: claim.person === true } : null;
+}
+
+// Null lets the place go: its narration, or the notice of its halt, took it.
+// A turn that keeps no trace (a person's adjudication) keeps no claim either:
+// a row with a trace reads as a turn that sent a prompt (getLatestTracedDmTurnId).
+export function setNarrationClaim(turnId: string, claim: NarrationClaim | null) {
+  getDatabase()
+    .prepare(`UPDATE dm_turns SET context_trace_json = json_patch(context_trace_json, json_object('${CLAIM_KEY}', json(?))) WHERE id = ? AND context_trace_json IS NOT NULL`)
+    .run(claim ? JSON.stringify(claim) : null, turnId);
+}
+
+export function getNarrationClaim(turnId: string): NarrationClaim | null {
+  const row = getDatabase().prepare(`SELECT json_extract(context_trace_json, '$.${CLAIM_KEY}') AS claim FROM dm_turns WHERE id = ?`).get(turnId) as { claim: string | null } | undefined;
+  return claimOf(row?.claim);
+}
+
 function mapTurn(row: TurnRow): DmTurn {
   return {
     id: row.id,
@@ -136,7 +176,7 @@ function mapTurn(row: TurnRow): DmTurn {
     locationId: row.location_id ?? null,
     mutationCount: row.mutation_count,
     encounterCount: row.encounter_count ?? 0,
-    contextTrace: parseJson<ContextTrace | null>(row.context_trace_json, null),
+    contextTrace: traceOf(row.context_trace_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     ...(row.reverted_at ? { revertedAt: row.reverted_at } : {}),
@@ -254,9 +294,12 @@ export function payOnTurn(turn: DmTurn, rollId: string): boolean {
 // #915); it would write the marks away too, and a paid roll could pay again.
 // A call that parks is rolled back row and all (held-call.ts), so what it
 // took back is not on the row to be kept.
-function keepStoredLists(turn: DmTurn) {
-  const row = getDatabase().prepare(`SELECT roll_ids_json, asked_roll_ids_json, paid_roll_ids_json FROM dm_turns WHERE id = ?`).get(turn.id) as
-    | { roll_ids_json: string; asked_roll_ids_json: string | null; paid_roll_ids_json: string | null }
+//
+// The place the turn's narration holds is kept the same way (NarrationClaim
+// above): it is handed back for the save to write with the trace.
+function keepStoredLists(turn: DmTurn): NarrationClaim | null {
+  const row = getDatabase().prepare(`SELECT roll_ids_json, asked_roll_ids_json, paid_roll_ids_json, json_extract(context_trace_json, '$.${CLAIM_KEY}') AS claim FROM dm_turns WHERE id = ?`).get(turn.id) as
+    | { roll_ids_json: string; asked_roll_ids_json: string | null; paid_roll_ids_json: string | null; claim: string | null }
     | undefined;
   const keep = (stored: string | null | undefined, list: string[]) => {
     for (const id of parseJson<string[]>(stored ?? "[]", [])) {
@@ -268,10 +311,11 @@ function keepStoredLists(turn: DmTurn) {
   keep(row?.roll_ids_json, turn.rollIds);
   keep(row?.asked_roll_ids_json, turn.askedRollIds);
   keep(row?.paid_roll_ids_json, turn.paidRollIds);
+  return claimOf(row?.claim);
 }
 
 export function saveDmTurn(turn: DmTurn) {
-  keepStoredLists(turn);
+  const claim = keepStoredLists(turn);
   const saved = getDatabase()
     .prepare(
       `
@@ -298,7 +342,7 @@ export function saveDmTurn(turn: DmTurn) {
       turn.locationId,
       turn.mutationCount,
       turn.encounterCount,
-      turn.contextTrace ? JSON.stringify(turn.contextTrace) : null,
+      turn.contextTrace ? JSON.stringify(claim ? { ...turn.contextTrace, [CLAIM_KEY]: claim } : turn.contextTrace) : null,
       nowIso(),
       turn.id,
     );
@@ -391,14 +435,20 @@ export function getAwaitingTurn(campaignId: string): DmTurn | null {
 // was up (src/lib/dm/status.ts reads this when it has no status of its own).
 // Only AI turns count, because a person's adjudications (an opportunity
 // strike, a zone, the console) open turns of their own mid-play without
-// touching the status line. Of those, only one that asked the model
-// (call_index above 0) is the storyteller's: a monster pass a person
-// delegates, or an agent program's turn, never owned the line. An older
-// parked turn the table walked past, with a new action instead of the roll,
-// is not the newest and reads idle, as it did then.
+// touching the status line. Of those, only the storyteller's owns the line:
+// a turn whose conversation opens on the system prompt, as
+// restart-recovery.ts tells it. A monster pass a person delegates, or an agent
+// program's turn, never did. Whether it asked the model is not the test: a
+// fight still collecting initiative parks the storyteller's turn on the
+// heroes' cards before its first call (turn.ts askForInitiative), and read
+// as idle after a restart, the next session's start answered the move that
+// turn holds a second time, from the recap, while the cards were still out
+// (issue 1222). An older parked turn the table walked past, with a new
+// action instead of the roll, is not the newest and reads idle, as it did
+// then.
 export function latestTurnParkedByAi(campaignId: string): boolean {
   const row = newestAiTurn(campaignId);
-  return row?.status === "awaiting_rolls" && row.call_index > 0;
+  return row?.status === "awaiting_rolls" && row.first_role === "system";
 }
 
 // The campaign's newest AI turn: the one a parked roll may still finish
@@ -408,12 +458,21 @@ export function getLatestAiTurnId(campaignId: string): string | null {
   return newestAiTurn(campaignId)?.id ?? null;
 }
 
+// Whether the campaign's newest AI turn is still in play, and when it began:
+// a line posted after that was in no turn's prompt
+// (src/lib/dm/restart-recovery.ts).
+export function getLatestAiTurnState(campaignId: string): { inFlight: boolean; createdAt: string } | null {
+  const row = newestAiTurn(campaignId);
+  return row ? { inFlight: row.status === "running" || row.status === "awaiting_rolls", createdAt: row.created_at } : null;
+}
+
 function newestAiTurn(campaignId: string) {
   return getDatabase()
     .prepare(
-      `SELECT id, status, call_index FROM dm_turns WHERE campaign_id = ? AND actor = 'ai' ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      `SELECT id, status, created_at, json_extract(conversation_json, '$[0].role') AS first_role FROM dm_turns
+        WHERE campaign_id = ? AND actor = 'ai' ORDER BY created_at DESC, rowid DESC LIMIT 1`,
     )
-    .get(campaignId) as { id: string; status: DmTurnStatus; call_index: number } | undefined;
+    .get(campaignId) as { id: string; status: DmTurnStatus; created_at: string; first_role: string | null } | undefined;
 }
 
 // The AI turns a process was running when it stopped. After a restart no
@@ -433,6 +492,19 @@ export function listOrphanedParkedTurns(): Array<{ id: string; campaignId: strin
       `SELECT t.id AS id, t.campaign_id AS campaignId FROM dm_turns t
         WHERE t.actor = 'ai' AND t.status = 'awaiting_rolls'
           AND NOT EXISTS (SELECT 1 FROM pending_rolls p WHERE p.turn_id = t.id AND p.status = 'pending')
+        ORDER BY t.created_at, t.rowid`,
+    )
+    .all() as Array<{ id: string; campaignId: string }>;
+}
+
+// AI turns parked on a roll or a stop still open: what the last process held
+// in memory for them is put back at boot (src/lib/dm/restart-recovery.ts).
+export function listWaitingParkedTurns(): Array<{ id: string; campaignId: string }> {
+  return getDatabase()
+    .prepare(
+      `SELECT t.id AS id, t.campaign_id AS campaignId FROM dm_turns t
+        WHERE t.actor = 'ai' AND t.status = 'awaiting_rolls'
+          AND EXISTS (SELECT 1 FROM pending_rolls p WHERE p.turn_id = t.id AND p.status = 'pending')
         ORDER BY t.created_at, t.rowid`,
     )
     .all() as Array<{ id: string; campaignId: string }>;
@@ -702,13 +774,17 @@ export function dicePreferencesOf(campaignId: string, userId: string) {
   const settings = parseJson<{ dicePolicy?: string }>(campaign?.game_settings_json ?? null, {});
   const member = db
     .prepare(
-      `SELECT use_real_dice, hold_rolls FROM campaign_members WHERE campaign_id = ? AND user_id = ?`,
+      `SELECT use_real_dice, hold_rolls, dice_rolls_json FROM campaign_members WHERE campaign_id = ? AND user_id = ?`,
     )
-    .get(campaignId, userId) as { use_real_dice: number; hold_rolls: number } | undefined;
+    .get(campaignId, userId) as { use_real_dice: number; hold_rolls: number; dice_rolls_json: string | null } | undefined;
   return {
     dicePolicy: settings.dicePolicy ?? "digital_only",
     member: member
-      ? { useRealDice: Boolean(member.use_real_dice), holdRolls: Boolean(member.hold_rolls) }
+      ? {
+          useRealDice: Boolean(member.use_real_dice),
+          holdRolls: Boolean(member.hold_rolls),
+          diceRolls: member.dice_rolls_json ? readDiceChoices(parseJson<unknown>(member.dice_rolls_json, null)) : null,
+        }
       : null,
   };
 }
@@ -735,7 +811,9 @@ export type WatchRoll = { tag: RollTag; reverse: "success" | "failure" };
 // (a spell at a creature is the caster's attack or the creature's save,
 // whichever d20 comes first). An area holds one choice per creature in it.
 // `ref`: the creature a Cloud Rune stop's choice turns the attack onto.
-export type WatchChoice = { name: string; rolls: WatchRoll[]; ref?: string };
+// `calls`: what a reaction stop's choice runs (reaction-stop.ts), kept here
+// and never sent to the table.
+export type WatchChoice = { name: string; rolls: WatchRoll[]; ref?: string; calls?: Array<{ name: string; args: Record<string, unknown> }> };
 export type WatchStop = {
   calls: HeldCall[];
   tag: RollTag;
@@ -744,7 +822,15 @@ export type WatchStop = {
   also?: RollTag[];
   line: string;
   face: number | null;
-  deadline: string;
+  // When it goes ahead on its own. Absent on a reaction's stop while its
+  // player is alone at the table (reaction-stop.ts): the game waits for them.
+  deadline?: string;
+  // What a reaction's stop asked its watcher about (a hit, a creature's
+  // casting), so it is not asked again in the same GM turn; and what the
+  // reaction picked at an earlier stop did, still to be told to the GM when
+  // its calls were held again behind this one (turn.ts runHeldCalls).
+  asks?: string[];
+  reactedFirst?: Record<string, unknown>;
   // A resumed turn has begun running the calls: if they are still here after a
   // restart, the process died among them, and they do not run twice.
   taken?: boolean;
@@ -799,7 +885,8 @@ export function resolvePendingWatch(id: string, face: number | null, answer: { c
   return result.changes > 0 ? getPendingRoll(id) : null;
 }
 
-// Every stop still open, whatever the table: a restart lets them go.
+// Every stop still open, whatever the table: a restart lets them go, a
+// reaction's aside (src/lib/dm/restart-recovery.ts).
 export function listOpenWatchStops(): PendingRoll[] {
   ensureParkColumn();
   const rows = getDatabase().prepare(`SELECT * FROM pending_rolls WHERE status = 'pending' AND parked_for = 'watch'`).all() as PendingRow[];
@@ -832,6 +919,32 @@ export function foretoldPromised(turnId: string, characterId: string): number[] 
   return listPendingForTurn(turnId)
     .filter((entry) => entry.characterId === characterId && entry.status !== "pending" && entry.watch?.calls.length && entry.watch.face !== null)
     .map((entry) => entry.watch?.face as number);
+}
+
+// Who holds a player's character for its own player now, read from the row
+// (src/lib/lent-character-logic.ts borrowerOf is the same rule), or null.
+function borrowerOfSheet(characterId: string): string | null {
+  const row = getDatabase()
+    .prepare(`SELECT user_id, played_by, is_companion FROM character_sheets WHERE id = ?`)
+    .get(characterId) as { user_id: string; played_by: string | null; is_companion: number | null } | undefined;
+  return row && row.is_companion !== 1 && row.played_by && row.played_by !== row.user_id ? row.played_by : null;
+}
+
+// The rolls still waiting on a character go to whoever plays it now (issue
+// 997): handed over mid-roll, the card follows the character. The ids moved.
+export function readdressPendingRolls(campaignId: string, characterId: string, userId: string): string[] {
+  const db = getDatabase();
+  const rows = db
+    .prepare(`SELECT id FROM pending_rolls WHERE campaign_id = ? AND character_id = ? AND status = 'pending' AND user_id <> ?`)
+    .all(campaignId, characterId, userId) as Array<{ id: string }>;
+  if (rows.length) {
+    db.prepare(`UPDATE pending_rolls SET user_id = ? WHERE campaign_id = ? AND character_id = ? AND status = 'pending'`).run(
+      userId,
+      campaignId,
+      characterId,
+    );
+  }
+  return rows.map((row) => row.id);
 }
 
 export function createPendingRoll(input: RollSaid<RollParts> & {
@@ -868,13 +981,18 @@ export function createPendingRoll(input: RollSaid<RollParts> & {
 }): PendingRoll {
   const id = crypto.randomUUID();
   ensureParkColumn();
+  // A character in another player's hands rolls from those hands (issue
+  // 997, src/lib/lent-character-logic.ts): asked here, where every site
+  // that parks a roll passes, so none of them leaves the dice with a player
+  // who is away.
+  const userId = (input.characterId && borrowerOfSheet(input.characterId)) || input.userId;
   const line = input.line && makesWords(input.parts) ? input.line : null;
   const carry: PendingCarry | null = input.asked || line ? { ...(input.carry ?? {}), ...(input.asked ? { asked: true as const } : {}), ...(line ? { line } : {}) } : (input.carry ?? null);
-  const preferences = dicePreferencesOf(input.campaignId, input.userId);
+  const preferences = dicePreferencesOf(input.campaignId, userId);
   // A roll parked for somebody with neither preference (a test, a caller
   // that parks by its own rule) is a held roll: the server throws it.
   const parkedFor =
-    input.parkedFor ?? parkReasonFor(preferences.dicePolicy, preferences.member) ?? "held";
+    input.parkedFor ?? parkReasonFor(preferences.dicePolicy, preferences.member, input.kind) ?? "held";
   getDatabase()
     .prepare(
       `
@@ -891,7 +1009,7 @@ export function createPendingRoll(input: RollSaid<RollParts> & {
       input.campaignId,
       input.turnId,
       input.toolCallId,
-      input.userId,
+      userId,
       input.characterId,
       input.kind,
       rollSentence(input),

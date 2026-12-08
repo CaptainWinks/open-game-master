@@ -27,7 +27,7 @@ import { encumbranceFor } from "@/lib/srd/encumbrance";
 import { authoredCarryFactor } from "@/lib/srd/carry-jump-effects";
 import { magicItemRiders } from "@/lib/srd/magic-items";
 import type { WearConflict } from "@/lib/srd/wear-slots";
-import { resourceDef, resourceName } from "@/lib/srd/class-resources";
+import { sheetResourceDef, sheetResourceName } from "@/lib/srd/class-resources";
 import { foretoldLeft } from "@/lib/dm/foretold-logic";
 import { GameTerm } from "@/components/ui/GameTerm";
 import {
@@ -52,10 +52,10 @@ import { OwedPicks } from "@/components/sheet/OwedPicks";
 import { wearQuestion, type PendingAsk } from "@/components/sheet/SheetGearRow";
 import { SheetPaperdoll } from "@/components/sheet/SheetPaperdoll";
 import { DollDragGhost, useDollDrag } from "@/components/sheet/SheetDollDrag";
-import { dollDropPlace } from "@/components/sheet/paperdoll-logic";
+import { dollDropPlace, dollLiftPlace } from "@/components/sheet/paperdoll-logic";
 import { findNamed } from "@/lib/language/text-logic";
 import { inventoryItemIcon } from "@/lib/inventory-art-logic";
-import { rowName } from "@/lib/srd/item-row";
+import { carriedItemLabel } from "@/lib/content/item-labels";
 import type { EquipmentItem } from "@/lib/schemas/sheet";
 import { LoadBreakdown } from "@/components/sheet/LoadBreakdown";
 import { ResourceRow, SlotRow, STEP_BUTTON } from "@/components/sheet/SheetCounters";
@@ -64,6 +64,7 @@ import { workshopClassName } from "@/lib/classes/workshop-registry";
 import { StoryHopes } from "@/app/campaigns/[campaignId]/StoryHopes";
 import { SheetPersonality } from "@/app/campaigns/[campaignId]/SheetPersonality";
 import { classWordsAfterLevel, isSplit } from "@/lib/characters/class-words";
+import { alignmentLabel } from "@/lib/characters/alignment-labels";
 import { contentName, subclassName } from "@/lib/content/names";
 import { resourceDisplayName, resourceGuidance } from "@/lib/srd/class-resources-fr";
 import { useLocale } from "@/lib/locale";
@@ -78,8 +79,10 @@ function titleCase(value: string) {
 // row of the table: its help is read from its id too. The reader's words
 // come from the render-time map (class-resources-fr.ts) — the stored
 // English line stays what the engine and the DM's tools read — so the rows
-// try the locale first and fall back to this English map.
-const resourceHelp = (id: string) => resourceDef(id)?.guidance;
+// try the locale first and fall back to this English map. A workshop
+// feature's counter is named by the feature the sheet holds, whose id keeps
+// only an ASCII slug of it (class-resources.ts sheetResourceDef).
+const resourceHelp = (id: string, sheet: CharacterSheet) => sheetResourceDef(id, sheet)?.guidance;
 
 // Full character sheet, opened by selecting any party member. Read-only,
 // except the owner may mark counters their class actually has as spent
@@ -258,8 +261,19 @@ export function CharacterSheetDialog({
   // place's own row, with the same question before a second cloak.
   const dropPlace = (item: EquipmentItem | null | undefined) =>
     item && spends && !busy && !dead ? dollDropPlace(item, sheet.equipment, { inCombat, myTurn }) : null;
+  // The way back: what is worn is carried from its place to the list, which
+  // is the same row's press again.
+  const liftPlace = (item: EquipmentItem | null | undefined) =>
+    item && spends && !busy && !dead ? dollLiftPlace(item, sheet.equipment, { inCombat, myTurn }) : null;
   const carriedRow = (name: string) => findNamed(sheet.equipment, name, (item) => [item.name]);
   const dollDrag = useDollDrag({
+    liftOf: (name) => liftPlace(carriedRow(name)),
+    onLift: (name) => {
+      const item = carriedRow(name);
+      if (!item || !liftPlace(item)) return;
+      setPendingAsk(null);
+      void adjustUsage({ gear: { [item.name]: { equipped: false } } }, "gear");
+    },
     placeOf: (name) => dropPlace(carriedRow(name)),
     onDrop: (name) => {
       const item = carriedRow(name);
@@ -314,7 +328,9 @@ export function CharacterSheetDialog({
                           : ""
                       }`}
                   {backgroundShown ? ` · ${backgroundShown}` : ""}
-                  {sheet.alignment ? ` · ${sheet.alignment}` : ""}
+                  {/* English keeps the code a player picked ("NG"); the
+                      other catalogs spell it out in their language. */}
+                  {sheet.alignment ? ` · ${locale === "en" ? sheet.alignment : alignmentLabel(t, sheet.alignment)}` : ""}
                 </p>
               </div>
             </div>
@@ -357,7 +373,7 @@ export function CharacterSheetDialog({
                   title: explainParts(t, derived.parts.passivePerception),
                 },
                 { glyph: "rest-proficiency", label: t("Proficiency"), value: formatModifier(derived.proficiencyBonus) },
-                { glyph: "coin-gp", label: t("Coin"), value: formatPrice(purseCopper(sheet)) },
+                { glyph: "coin-gp", label: t("Coin"), value: formatPrice(purseCopper(sheet), " ", locale) },
                 { glyph: "rest-xp", label: t("Experience", { context: "table.sheet.experience" }), value: `${sheet.xp} XP` },
                 {
                   glyph: `die-${sheet.hitDice.die}`,
@@ -578,8 +594,8 @@ export function CharacterSheetDialog({
                     key={id}
                     id={id}
                     pool={pool}
-                    name={resourceDisplayName(id, locale) ?? resourceName(id) ?? titleCase(id)}
-                    help={resourceGuidance(id, locale) ?? resourceHelp(id)}
+                    name={resourceDisplayName(id, locale) ?? sheetResourceName(id, sheet) ?? titleCase(id)}
+                    help={resourceGuidance(id, locale) ?? resourceHelp(id, sheet)}
                     spends={spends}
                     corrects={corrects}
                     busy={busy}
@@ -610,8 +626,18 @@ export function CharacterSheetDialog({
 
           {sheet.equipment.length ? (
             <SheetBlock className="mt-4" title={t("Equipment")} aside={t("Attuned {count}/{max}", { count: attunedCount, max: attunementSlotsFor(sheet) })}>
-              {/* A chip is picked up here and carried to its place on the paperdoll below. */}
-              <div {...dollDrag.source}>
+              {/* A chip is picked up here and carried to its place on the paperdoll
+                  below; what is worn there is carried back here to take it off. */}
+              <div
+                {...dollDrag.source}
+                data-doll-pack
+                data-drop={dollDrag.drag?.off ? (dollDrag.drag.over ? "over" : "fits") : undefined}
+                className={cn(
+                  "rounded",
+                  dollDrag.drag?.off && "outline-2 outline-offset-4 outline-amber-500/60",
+                  dollDrag.drag?.off && dollDrag.drag.over && "bg-amber-900/20 outline-amber-300",
+                )}
+              >
                 <EquipmentChips
                   equipment={sheet.equipment}
                   extra={(index) => {
@@ -627,7 +653,7 @@ export function CharacterSheetDialog({
                   y={dollDrag.drag.y}
                   over={dollDrag.drag.over}
                   icon={inventoryItemIcon(carried)}
-                  label={contentName("items", { slug: carried.slug, name: rowName(carried) }, locale)}
+                  label={carriedItemLabel(carried, locale)}
                 />
               ) : null}
               {(mine || corrects) && wearable.length ? (
@@ -667,7 +693,9 @@ export function CharacterSheetDialog({
                     onPending={setPendingAsk}
                     onGear={(gear) => void adjustUsage({ gear }, "gear")}
                     drag={dollDrag.drag}
-                    canDrag={sheet.equipment.some((item) => dropPlace(item) !== null)}
+                    canDrag={sheet.equipment.some((item) => dropPlace(item) !== null || liftPlace(item) !== null)}
+                    lifts={(item) => liftPlace(item) !== null}
+                    dragSource={dollDrag.dollSource}
                   />
                   {refusal?.at === "gear" ? (
                     <p role="alert" className="reveal text-[11px] text-amber-300">
@@ -705,6 +733,14 @@ export function CharacterSheetDialog({
           {sheet.feats.length ? (
             <SheetBlock className="mt-4" title={t("Feats")}>
               <FeatChips feats={sheet.feats} classId={sheet.class} subclass={sheet.subclass} />
+            </SheetBlock>
+          ) : null}
+
+          {/* How they look, as the GM reads it (issue 1238): a human GM at
+              the console and the party see what the AI GM is told. */}
+          {sheet.appearance ? (
+            <SheetBlock className="mt-4" title={t("Appearance")}>
+              <p className="whitespace-pre-wrap font-serif text-sm leading-relaxed text-stone-300">{sheet.appearance}</p>
             </SheetBlock>
           ) : null}
 

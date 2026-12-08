@@ -16,6 +16,7 @@ import { rollExpression } from "@/lib/dice";
 import { publicDie } from "@/lib/dm/between-io";
 import { removeConditions } from "@/lib/dm/condition-logic";
 import { rollCharacterCheck } from "@/lib/dm/contest-roll";
+import { checkSaid, dieParts, dieSaid, effectUsed, foeCheckParts, foeTarget, sheetTarget } from "@/lib/roll-parts";
 import { applyEnemyDamage, publishEncounter } from "@/lib/dm/enemy-damage";
 import { isUndeadOrFiend } from "@/lib/dm/attack-rules";
 import { withOpportunityTurn } from "@/lib/dm/opportunity-strike";
@@ -64,7 +65,7 @@ export function burningTurnStart(campaign: Campaign, encounter: Encounter, id: s
     if (enemy.status !== "alive" || !holds(enemy.conditions, BURNING)) {
       return [];
     }
-    const burn = publicDie(campaign, null, "1d4", `${enemy.displayName}: alchemist's fire`);
+    const burn = publicDie(campaign, null, "1d4", dieParts(dieSaid("plain", { from: effectUsed("alchemists_fire") }), foeTarget(enemy)));
     const sheets = listSheets(campaign.id);
     const applied = withOpportunityTurn(campaign.id, (turn) =>
       applyEnemyDamage(campaign, turn, encounter, enemy, burn, sheets, new Map(sheets.map((sheet) => [sheet.id, sheet])), "fire", { holdVictory: true }),
@@ -77,7 +78,7 @@ export function burningTurnStart(campaign: Campaign, encounter: Encounter, id: s
   if (!sheet || sheet.currentHp <= 0 || !holds(sheet.conditions, BURNING)) {
     return [];
   }
-  const burn = publicDie(campaign, sheet, "1d4", `${sheet.name}: alchemist's fire`);
+  const burn = publicDie(campaign, sheet, "1d4", dieParts(dieSaid("plain", { from: effectUsed("alchemists_fire") }), sheetTarget(sheet)));
   withOpportunityTurn(campaign.id, (turn) => applyPcDamage(campaign, turn.id, sheet, { amount: burn, type: "fire", reason: "alchemist's fire" }));
   return [`${sheet.name} starts their turn burning and takes ${burn} fire damage (alchemist's fire) before resistances; their action on a DC 10 Dexterity check puts it out (take_action escape).`];
 }
@@ -94,7 +95,7 @@ export function enemyBurning(enemy: EncounterEnemy): boolean {
 // `spend` pays it.
 export function characterExtinguish(campaign: Campaign, turn: DmTurn, sheet: CharacterSheet, spend: () => void): ToolResult {
   spend();
-  const check = rollCharacterCheck(campaign, sheet, { ability: "dex", dc: EXTINGUISH_DC }, `${sheet.name}: DEX check to put out the alchemist's fire (DC ${EXTINGUISH_DC})`, turn);
+  const check = rollCharacterCheck(campaign, sheet, { ability: "dex", dc: EXTINGUISH_DC }, checkSaid("put_out", { dc: EXTINGUISH_DC, named: true }), turn);
   const out = !check.autoFailed && check.total >= EXTINGUISH_DC;
   if (out) {
     const fresh = getSheetById(sheet.id) ?? sheet;
@@ -122,7 +123,7 @@ export function enemyExtinguish(campaign: Campaign, turn: DmTurn, enemy: Encount
     characterId: null,
     requestedBy: "dm",
     kind: "ability_check",
-    detail: `${enemy.displayName}: DEX check to put out the alchemist's fire (DC ${EXTINGUISH_DC})`,
+    parts: foeCheckParts(enemy, { ability: "dex" }, checkSaid("put_out", { dc: EXTINGUISH_DC })),
     result: outcome,
     turn,
     // Thrown here, on the server's dice.

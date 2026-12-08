@@ -266,9 +266,18 @@ export const SPEECH_TIMEOUT_FLOOR_MS = 30_000;
 export const SPEECH_TIMEOUT_CEILING_MS = 60_000;
 const SPEECH_TIMEOUT_MS_PER_CHAR = 25;
 
-export function speechTimeoutMs(characters: number): number {
+// Winks fork: TTS_TIMEOUT_SCALE (1 to 4, default 1) stretches the whole wait
+// for a slower self-hosted voice, such as an expressive narrator on a shared
+// GPU that also renders scene pictures. The speech proxy in front of it
+// mirrors this wait and falls back to a fast voice before it runs out.
+export function speechTimeoutScale(raw: string | undefined = process.env.TTS_TIMEOUT_SCALE): number {
+  const asked = Number(raw);
+  return Number.isFinite(asked) && asked >= 1 && asked <= 4 ? asked : 1;
+}
+
+export function speechTimeoutMs(characters: number, scale = speechTimeoutScale()): number {
   const scaled = SPEECH_TIMEOUT_FLOOR_MS + Math.max(0, characters) * SPEECH_TIMEOUT_MS_PER_CHAR;
-  return Math.min(SPEECH_TIMEOUT_CEILING_MS, scaled);
+  return Math.round(Math.min(SPEECH_TIMEOUT_CEILING_MS, scaled) * scale);
 }
 
 export function isSpeechTimeout(error: unknown): boolean {
