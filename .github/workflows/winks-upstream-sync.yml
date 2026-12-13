@@ -62,6 +62,16 @@ jobs:
           git switch -c "sync/$TAG"
           if ! git merge --no-edit "$TAG"; then
             files=$(git diff --name-only --diff-filter=U | head -40)
+            # The fork's entries in scripts/name-lookups.json conflict whenever
+            # upstream touches the same line; that one is resolved by script.
+            if [ "$files" = "scripts/name-lookups.json" ] && python3 scripts/winks-resolve-lookups.py scripts/name-lookups.json; then
+              git add scripts/name-lookups.json
+              git commit --no-edit
+              files=""
+            fi
+          fi
+          if [ -n "$(git diff --name-only --diff-filter=U)" ] || [ -f .git/MERGE_HEAD ]; then
+            files=$(git diff --name-only --diff-filter=U | head -40)
             git merge --abort
             title="Upstream $TAG needs a hand merge into winks"
             if [ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')" ]; then
