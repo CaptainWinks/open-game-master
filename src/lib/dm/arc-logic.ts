@@ -3064,7 +3064,7 @@ export function renderArcPrompt(arc: StoryArc, cues?: SceneCues): { text: string
     trace.events = selection.picks;
     trace.chars = selection.chars;
     trace.budgetChars = RENDER_EVENT_CHARS;
-    const held = selection.picks.filter((pick) => !pick.included).sort((a, b) => inArcOrder(a.id, b.id));
+    const held = selection.picks.filter((pick) => !pick.included).sort((a, b) => (arcOrder.get(a.id) ?? 0) - (arcOrder.get(b.id) ?? 0));
     const carded = selection.included.some((event) => event.cardId);
     if (held.length || carded) {
       lines.push(
