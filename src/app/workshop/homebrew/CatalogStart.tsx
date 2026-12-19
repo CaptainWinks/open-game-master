@@ -1,9 +1,11 @@
 "use client";
 
+import { contentReadingData } from "@/lib/content/published-reading-logic";
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Search } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { ui } from "@/lib/ui";
+import { BookLine } from "@/components/ui/BookLine";
 import { GameIcon } from "@/components/ui/GameIcon";
 import { Select } from "@/components/ui/Select";
 import { homebrewIcon } from "@/app/workshop/homebrew/HomebrewIcon";
@@ -12,6 +14,7 @@ import { describeContentEntry, spellSummary } from "@/lib/help";
 import { useContentSearch, type PickerEntry } from "@/app/characters/builder/useContentSearch";
 import { CLASS_IDS, type EditorKind } from "@/app/workshop/homebrew/types";
 import { useT } from "@/lib/locale";
+import { contentName, subclassName } from "@/lib/content/names";
 
 // "Start from": a search over the content pack that hands back a row to
 // copy into the draft. Pick, do not type: a DM changing one number on an
@@ -42,13 +45,19 @@ export function CatalogStart({
   const [classSlug, setClassSlug] = useState<string>(kind === "archetype" && scope.class ? scope.class : "fighter");
   // mechanics=1: the row comes with what the engine runs for it, so the copy
   // starts with that and not only the words (catalog-mechanics.ts).
-  const extra: Record<string, string> = kind === "archetype" ? { class: classSlug, mechanics: "1" } : { ...scope, mechanics: "1" };
+  // anyClass=1: the class chosen here is the list to browse; words typed
+  // find a subclass of any class, and its row says whose it is. An older
+  // host reads no such word and answers for the chosen class, as before.
+  const extra: Record<string, string> = kind === "archetype" ? { class: classSlug, mechanics: "1", anyClass: "1" } : { ...scope, mechanics: "1" };
   const { query, setQuery, results, open, setOpen, loading, packMissing, failed } = useContentSearch(
     CONTENT_KIND[kind],
     extra,
   );
   const container = useRef<HTMLDivElement>(null);
   const t = useT();
+  const entryLabel = (entry: PickerEntry) => kind === "archetype" && entry.source !== "homebrew"
+    ? subclassName(entry.classSlug ?? classSlug, entry.name, t.locale)
+    : contentName(kind === "race" ? "species" : CONTENT_KIND[kind] as Parameters<typeof contentName>[0], entry, t.locale);
 
   useEffect(() => {
     function onClickOutside(event: MouseEvent) {
@@ -71,7 +80,7 @@ export function CatalogStart({
             value={classSlug}
             label={t("Class to browse")}
             onChange={setClassSlug}
-            options={CLASS_IDS.map((id) => ({ value: id as string, label: id, icon: { kind: "family" as const, key: `class-${id}` } }))}
+            options={CLASS_IDS.map((id) => ({ value: id as string, label: contentName("classes", id, t.locale), icon: { kind: "family" as const, key: `class-${id}` } }))}
           />
         </span>
       ) : null}
@@ -112,7 +121,13 @@ export function CatalogStart({
               <button
                 type="button"
                 onClick={() => {
-                  onPick(entry, { classSlug });
+                  // A subclass found under another class is copied under
+                  // that class, and the list to browse follows it.
+                  const picked = entry.classSlug ?? classSlug;
+                  onPick(entry, { classSlug: picked });
+                  if ((CLASS_IDS as readonly string[]).includes(picked)) {
+                    setClassSlug(picked);
+                  }
                   setQuery("");
                   setOpen(false);
                 }}
@@ -123,20 +138,20 @@ export function CatalogStart({
                     const icon = homebrewIcon(kind, entry.name, entry.data as Record<string, unknown>);
                     return icon ? <GameIcon icon={icon} size="size-6" /> : null;
                   })()}
-                  <span className="truncate">{entry.name}</span>
+                  <span className="truncate">{entryLabel(entry)}</span>
+                  {entry.className ? <span data-row-class className="shrink-0 text-[11px] text-stone-500">{contentName("classes", entry.className, t.locale)}</span> : null}
                 </span>
                 <span className="flex shrink-0 flex-col items-end text-[11px] text-stone-500">
                   <span>{entry.level !== undefined ? t("level {level}", { level: entry.level }) : entry.rarity || entry.kind || ""}</span>
                   {/* Where the row is from, so a pack's version and the SRD's are told apart. */}
-                  <span className="text-[10px] text-stone-600">
-                    {entry.source === "homebrew" ? t("your homebrew") : entry.document || (entry.source === "srd" || entry.source === "bundled" ? "SRD 5.1" : "")}
-                  </span>
+                  <BookLine entry={entry} className="text-[10px] text-stone-600" />
                 </span>
               </button>
               <InfoButton
-                label={entry.name}
-                meta={kind === "spell" ? spellSummary(entry.data) : undefined}
-                text={describeContentEntry(entry.data)}
+                label={entryLabel(entry)}
+                meta={kind === "spell" ? spellSummary(entry.data, t) : undefined}
+                text={describeContentEntry(contentReadingData(entry), undefined, t)}
+                reference={{ kind: CONTENT_KIND[kind] as "spells", slug: entry.slug, name: entry.name }}
               />
             </li>
           ))}

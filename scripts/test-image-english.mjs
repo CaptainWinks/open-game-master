@@ -237,9 +237,16 @@ const IMAGE_CALLS = {
   "src/lib/dm/world-ai.ts": { story: 1, fixed: 0 },
   // A companion's and an NPC's portrait; a library character's has no
   // campaign, so no table language.
-  "src/lib/portrait.ts": { story: 2, fixed: 1 },
+  // A library hero is story text too: rewritten when painted for a table
+  // (issue 1237), which is the one place a table language is known.
+  // A workshop species' face (issue 1375) is the author's words too:
+  // rewritten when painted from a workshop, which knows its language.
+  "src/lib/portrait.ts": { story: 4, fixed: 0 },
   // The agent program's test picture: a fixed English prompt.
   "src/lib/harness/picture-test.ts": { story: 0, fixed: 1 },
+  // A sanctuary creature's portrait: its form is the GM's word for it,
+  // rewritten with the table it came from.
+  "src/lib/sanctuary/creature-portrait.ts": { story: 1, fixed: 0 },
 };
 
 await test("every image call site is classified, and each built from story text rewrites it first", () => {

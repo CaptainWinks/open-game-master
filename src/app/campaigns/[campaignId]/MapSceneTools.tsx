@@ -6,6 +6,10 @@ import { cn } from "@/lib/cn";
 import { encodeImageForUpload } from "@/lib/image-encode";
 import { Select } from "@/components/ui/Select";
 import { Switch } from "@/components/ui/Switch";
+import { NumberStepper } from "@/components/ui/NumberStepper";
+import { DEFAULT_DROP_FEET, MAX_DROP_FEET, MIN_DROP_FEET, hasDrop } from "@/lib/battlemap/drop-logic";
+import { fallingDamageDice } from "@/lib/srd/hazards";
+import { hostOffers, useCapabilities } from "@/lib/use-capabilities";
 import { cueOptions } from "@/lib/ambience/catalog";
 import { LIGHT_LIMITS, LIGHT_PRESETS, describeLight, lightPresetLabel } from "@/lib/battlemap/lights";
 import type { ObjectEntry } from "@/lib/battlemap/render/painted";
@@ -125,8 +129,8 @@ export function PropDial({
   objects,
   ownSets = [],
 }: {
-  value: { name: string; kind: "prop" | "npc"; stamp?: string };
-  onChange: (next: { name: string; kind: "prop" | "npc"; stamp?: string }) => void;
+  value: { name: string; kind: "prop" | "npc"; stamp?: string; hidden?: boolean };
+  onChange: (next: { name: string; kind: "prop" | "npc"; stamp?: string; hidden?: boolean }) => void;
   count: number;
   // The cast, offered as a dropdown when the token is a bystander.
   npcNames?: readonly string[];
@@ -137,6 +141,9 @@ export function PropDial({
   const t = useT();
   const listId = useId();
   const suggest = value.kind === "npc" && npcNames.length > 0;
+  // A prop kept from the players until the GM shows it (scene.ts MapProp
+  // hidden); an older host drops the flag unread.
+  const hiding = hostOffers(useCapabilities(), "mapSecrets");
   return (
     <div className="space-y-2">
       <input
@@ -171,13 +178,20 @@ export function PropDial({
             onChange(
               object
                 ? { ...value, stamp: object.id, name: (object.label ?? object.id).slice(0, SCENE_LIMITS.propName) }
-                : { name: value.name, kind: value.kind },
+                : { name: value.name, kind: value.kind, ...(value.hidden ? { hidden: true } : {}) },
             )
           }
         />
       ) : null}
+      {hiding ? (
+        <label className="flex min-h-10 items-center gap-1.5 text-[11px] text-stone-300">
+          <Switch on={value.hidden === true} onChange={(hidden) => onChange({ ...value, hidden })} label={t("Only I see it")} />
+          {t("Only I see it")}
+        </label>
+      ) : null}
       <FinePrint>
         {t("Furniture and bystanders go on the table with the map as the GM's own tokens; nothing in the rules can target them. {placed} Up to {max}.", { placed: count ? t("{count} placed.", { count }) : "", max: SCENE_LIMITS.props })}
+        {value.hidden && hiding ? ` ${t("This one stays hidden from the players until you reveal it from its token.")}` : ""}
       </FinePrint>
     </div>
   );
@@ -354,6 +368,43 @@ export function OverlayControls({
         {t("Drawn over the map in the same register as the picture under it, for your eyes only: the version with the trap markings and the room numbers.")}
       </FinePrint>
       {error ? <p className="text-[11px] text-red-400">{error}</p> : null}
+    </div>
+  );
+}
+
+// How deep a map's chasm is (src/lib/battlemap/drop-logic.ts): what anyone
+// who falls in takes. Drawn only on a map with a chasm and on a host that
+// knows chasms, as the AGENTS.md settings rules ask; the default stands
+// until the GM says the canyon is shallower or deeper.
+export function DropDepthControl({
+  terrain,
+  value,
+  onChange,
+}: {
+  terrain: string;
+  value: number | null | undefined;
+  onChange: (feet: number) => void;
+}) {
+  const t = useT();
+  const offered = hostOffers(useCapabilities(), "chasmTerrain");
+  if (!offered || !hasDrop(terrain)) {
+    return null;
+  }
+  const feet = value ?? DEFAULT_DROP_FEET;
+  return (
+    <div className="space-y-1">
+      <NumberStepper
+        value={feet}
+        onChange={onChange}
+        min={MIN_DROP_FEET}
+        max={MAX_DROP_FEET}
+        step={10}
+        label={t("Drop depth")}
+        size="sm"
+        suffix={t("ft")}
+        className="w-full"
+      />
+      <FinePrint>{t("Anyone who falls into the chasm takes {dice} and leaves the fight.", { dice: fallingDamageDice(feet) })}</FinePrint>
     </div>
   );
 }

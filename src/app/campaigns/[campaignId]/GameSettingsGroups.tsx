@@ -17,6 +17,7 @@ import { NarrationNote } from "@/app/campaigns/[campaignId]/NarrationNote";
 import { CharacterVoices } from "@/app/campaigns/[campaignId]/CharacterVoices";
 import { VoicePreviewButton } from "@/components/VoicePreviewButton";
 import { SafetyToneFields } from "@/components/SafetyToneFields";
+import { normalizeSafety } from "@/lib/dm/safety-logic";
 import type { GameSettings } from "@/lib/schemas/game-settings";
 import { APPEARANCE_THEMES, themeName } from "@/lib/appearance-themes";
 import { ThemeButton } from "@/components/ThemePanelHost";
@@ -36,6 +37,7 @@ import {
 import { alliesShown, conscienceShown } from "@/app/campaigns/[campaignId]/table-settings-groups";
 import { NarrationStyleRows } from "@/app/campaigns/[campaignId]/NarrationStyleRows";
 import { useT, useTp } from "@/lib/locale";
+import { useThemePanel } from "@/lib/theme-mode";
 
 // The bodies of the table settings' named groups (table-settings-groups.ts
 // names them and says what each holds on its closed face). Every control is
@@ -148,7 +150,7 @@ export function WorldGroup({
           onChange={(tableLanguage) => patch({ tableLanguage })}
           className={selectClass}
         />
-        <span className="text-stone-500">{t("The Game Master writes the story in this language, and the server reads the story and your messages in it. The app, the rules reference and the rulebook read French. Any language but English needs a multilingual embedding model on the server (EMBEDDING_MODEL in the README).")}</span>
+        <span className="text-stone-500">{t("The Game Master writes the story in this language, and the server reads the story and your messages in it. The app and the rulebook read French, Spanish, German and Simplified Chinese; the rules reference reads French. Any language but English needs a multilingual embedding model on the server (EMBEDDING_MODEL in the README).")}</span>
       </div>
       <EmbeddingLanguageLine languages={[settings.tableLanguage]} />
       {aiNarrates ? (
@@ -178,7 +180,7 @@ export function CharacterGroup({ settings, patch, serverRerollLabel }: Base & { 
     <>
       <div className="flex flex-wrap items-center gap-2">
         <span className="pk-rowlabel">{t("Dice")}</span>
-        <Tooltip content={t("Real dice lets each player opt in to rolling at their table: the game parks until they type the result, read it from a paired Pixels Bluetooth die, or let the server roll per die (Dice sources, in the Party tab). They roll their attacks and damage, initiative, and the checks and saves the GM asks for; the table rolls the rest, such as death saves and concentration.")}>
+        <Tooltip content={t("Every player chooses who rolls their dice, in the Dice menu: the server (server dice) or themselves on screen (digital dice), where the server still draws every number. Allowing physical dice adds a third choice: a player rolls real dice and types the result, or a paired Pixels Bluetooth die reports it, and the game trusts what they enter.")}>
           <span className="inline-flex min-w-0 max-w-full">
             <Select<DicePolicy>
               size="sm"
@@ -186,8 +188,8 @@ export function CharacterGroup({ settings, patch, serverRerollLabel }: Base & { 
               value={settings.dicePolicy}
               onChange={(dicePolicy) => patch({ dicePolicy })}
               options={[
-                { value: "digital_only", label: t("Digital only"), icon: { kind: "glyph", key: "tab-dice" } },
-                { value: "real_allowed", label: t("Real dice allowed"), icon: { kind: "glyph", key: "die-d20" } },
+                { value: "digital_only", label: t("No physical dice"), icon: { kind: "glyph", key: "tab-dice" } },
+                { value: "real_allowed", label: t("Physical dice allowed"), icon: { kind: "glyph", key: "die-d20" } },
               ]}
               className={selectClass}
             />
@@ -274,7 +276,7 @@ export function NarrationGroup({
         </SettingToggle>
         {narrating ? (
           <>
-            <VoicePicker size="sm" label={t("Narration voice")} value={settings.ttsVoice} onChange={(ttsVoice) => patch({ ttsVoice })} language={settings.tableLanguage} />
+            <VoicePicker genre={settings.genre} size="sm" label={t("Narration voice")} value={settings.ttsVoice} onChange={(ttsVoice) => patch({ ttsVoice })} language={settings.tableLanguage} />
             <VoicePreviewButton voice={settings.ttsVoice} />
           </>
         ) : null}
@@ -301,12 +303,13 @@ export function AtmosphereGroup({
   const capabilities = useCapabilities();
   const t = useT();
   const tableThemeName = APPEARANCE_THEMES.find((theme) => theme.id === settings.appearanceTheme);
+  const { tableLook } = useThemePanel();
   return (
     <>
       {hostOffers(capabilities, "appearanceThemes") ? (
         <div className="flex flex-wrap items-center gap-2">
           <span className="pk-rowlabel">{t("Visual theme")}</span>
-          <span className="text-stone-200" data-table-theme="">{tableThemeName ? themeName(t, tableThemeName) : t("Matches the genre")}</span>
+          <span className="text-stone-200" data-table-theme="">{tableLook?.name ?? (tableThemeName ? themeName(t, tableThemeName) : t("Matches the genre"))}</span>
           <ThemeButton />
           <span className="text-stone-500">{t("Opens the theme panel: choose Whole table there. Each player keeps their own brightness and can choose a personal theme.")}</span>
         </div>
@@ -365,7 +368,7 @@ export function SafetyGroup({ settings, patch }: Base) {
       safety={settings.safety}
       gm={settings.gm}
       ttsVoice={settings.ttsVoice}
-      onSafety={(safety) => patch({ safety })}
+      onSafety={(safety) => patch({ safety: normalizeSafety(safety) })}
       onGm={(gm) => patch({ gm })}
       onVoice={(ttsVoice) => patch({ ttsVoice })}
       tableLanguage={settings.tableLanguage}

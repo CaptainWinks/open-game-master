@@ -19,7 +19,7 @@ import { MapRollPanel } from "@/app/workshop/maps/MapRollPanel";
 import { TerrainCanvas, type CanvasControls } from "@/app/campaigns/[campaignId]/TerrainCanvas";
 import type { HiddenLayers, MapLayer } from "@/app/campaigns/[campaignId]/terrainDraw";
 import { BackdropControls } from "@/app/campaigns/[campaignId]/MapTools";
-import { AmbienceControls, OverlayControls } from "@/app/campaigns/[campaignId]/MapSceneTools";
+import { AmbienceControls, DropDepthControl, OverlayControls } from "@/app/campaigns/[campaignId]/MapSceneTools";
 import { MapEditorShell } from "@/app/campaigns/[campaignId]/MapEditorShell";
 import { MapOptions } from "@/app/campaigns/[campaignId]/MapOptions";
 import { MapLayersPanel } from "@/app/campaigns/[campaignId]/MapLayersPanel";
@@ -229,7 +229,7 @@ export function MapEditor({
       void patch({
         props: [
           ...rest,
-          { x, y, name: tools.prop.name.trim(), kind: tools.prop.kind, ...(tools.prop.stamp ? { stamp: tools.prop.stamp } : {}) },
+          { x, y, name: tools.prop.name.trim(), kind: tools.prop.kind, ...(tools.prop.stamp ? { stamp: tools.prop.stamp } : {}), ...(tools.prop.hidden ? { hidden: true as const } : {}) },
         ],
       });
     }
@@ -494,6 +494,7 @@ export function MapEditor({
                   ]}
                 />
               </div>
+              <DropDepthControl terrain={selected.terrain} value={selected.dropFeet} onChange={(dropFeet) => void patch({ dropFeet })} />
               <AmbienceControls value={selected.ambience} onChange={(ambience) => void patch({ ambience })} />
             </MapDetailsPanel>
           </>

@@ -7,12 +7,29 @@ import {
 import { getDatabase, nowIso } from "@/lib/db/core";
 import { listSheets } from "@/lib/db/sheets";
 import { presetFor, packWorldHints } from "@/lib/worlds/preset";
+// The realm the party is in may carry its own world pack and look (issue 1352).
+import { settingHere } from "@/lib/realms/realm-here";
 import { nameRegisterHint } from "@/lib/genres";
 import { publishPersisted } from "@/lib/events";
 import { stripReasoningArtifacts } from "@/lib/story-prompt";
 import { requestDmMessage } from "@/lib/dm/model";
 import { partyStoryOf, partyStorySetupLines } from "@/lib/dm/party-story";
 import { backgroundWords, classWords, raceWords } from "@/lib/sheet-words";
+import { defaultClock } from "@/lib/dm/calendar";
+import { getClock, setClockInstant } from "@/lib/db/clock";
+import { getCurrentLocation, upsertCurrentLocation } from "@/lib/db/locations";
+import { placeArrival } from "@/lib/db/overworld-arrival";
+import { OPENING_FIELDS_RULE, OPENING_FIELDS_SHAPE, openingInstant, openingPlace, openingSeason, openingTime } from "@/lib/dm/opening-logic";
+
+// Where the table's own premise starts the party, the opening scene this pass
+// writes starts them there (issue 1319). The pass was handed the premise as
+// notes and told nothing of where it puts the party, yet its scene replaces
+// the campaign's current scene, which the opening narration reads beside the
+// premise: a scene at the workshop's bench for a premise that starts the
+// party before its door sets the two against each other. Last, so it
+// outranks the prepared arc's "where its first beat begins".
+const OPENING_PLACE_RULE =
+  " When the table's premise notes say where the party begins, openingScene puts them at exactly that spot (before a door stays before it), with nothing done there yet that the players have not chosen.";
 
 // Pre-session story setup: one model call that invents a premise, opening
 // scene, and a SECRET outline the DM steers by. Runs on the campaign's DM
@@ -22,7 +39,7 @@ export async function runStorySetup(campaignId: string) {
   if (!campaign || !campaign.gameSettings.aiStorySetup || campaign.dmOutline) {
     return;
   }
-  const preset = presetFor(campaign.gameSettings);
+  const preset = presetFor(settingHere(campaign));
   const sheets = listSheets(campaignId);
   const party = sheets
     .map((sheet) => `- ${sheet.name}: level ${sheet.level} ${raceWords(sheet)} ${classWords(sheet.class)}${sheet.subclass ? ` (${sheet.subclass})` : ""}, background ${backgroundWords(sheet) || "unknown"}${sheet.hopes ? `; their player hopes the story holds: ${sheet.hopes}` : ""}`)
@@ -39,7 +56,7 @@ export async function runStorySetup(campaignId: string) {
       : `Genre: ${preset.name}. ${preset.dmFlavor} ${nameRegisterHint(preset.nameHints)}`,
     // A selected world pack brings its own factions, places and hooks, which
     // is exactly the raw material this pass is trying to invent.
-    packWorldHints(campaign.gameSettings),
+    packWorldHints(settingHere(campaign)),
   ]
     .filter(Boolean)
     .join("\n");
@@ -62,9 +79,17 @@ export async function runStorySetup(campaignId: string) {
       {
         role: "system",
         content: withLanguage(
-          `You design the seed of a D&D 5e campaign. Reply with ONLY a JSON object, no code fences, shaped exactly: {"premise": string, "openingScene": string, "secretOutline": string}. premise: 2-3 sentences the players will read. openingScene: one sentence naming where the story opens. secretOutline: 6-10 numbered beats for the GM only, with a central antagonist, two twists, and a finale; players never see this.${
+          `You design the seed of a D&D 5e campaign. Reply with ONLY a JSON object, no code fences, shaped exactly: {"premise": string, "openingScene": string, "secretOutline": string, ${OPENING_FIELDS_SHAPE}}. premise: 2-3 sentences the players will read. openingScene: one sentence naming where the story opens. secretOutline: 6-10 numbered beats for the GM only, with a central antagonist, two twists, and a finale; players never see this.${OPENING_FIELDS_RULE}${
             prepared
               ? " The table has prepared a story arc: the premise restates it, the opening scene is where its first beat begins, and the secret outline follows its beats in their order, adding detail rather than a different plot."
+              : ""
+          }${
+            // The table's own start stands (issue 1318): an outline that
+            // opened somewhere else led the arc planner, which keeps to it,
+            // away from the job the table wrote. OPENING_PLACE_RULE last, as
+            // issue 1319 placed it.
+            campaign.description
+              ? " When the table's premise notes say where the story starts or name the party's first job, keep both as written: the opening scene is that place, and the secret outline's first beat is that job." + OPENING_PLACE_RULE
               : ""
           }`,
           campaign.gameSettings.tableLanguage,
@@ -97,6 +122,7 @@ export async function runStorySetup(campaignId: string) {
   let premise = "";
   let openingScene = "";
   let secretOutline = "";
+  let opening: Record<string, unknown> = {};
   try {
     const jsonStart = cleaned.indexOf("{");
     const jsonEnd = cleaned.lastIndexOf("}");
@@ -104,6 +130,7 @@ export async function runStorySetup(campaignId: string) {
     premise = String(parsed.premise ?? "").trim();
     openingScene = String(parsed.openingScene ?? "").trim();
     secretOutline = String(parsed.secretOutline ?? "").trim();
+    opening = parsed;
   } catch {
     // Model ignored the shape; use the whole text as the secret outline.
     secretOutline = cleaned.slice(0, 6_000);
@@ -119,6 +146,7 @@ export async function runStorySetup(campaignId: string) {
   }
   if (openingScene) {
     setCampaignScene(campaignId, openingScene);
+    openStoryAt(campaignId, opening);
   }
   setDmOutline(campaignId, secretOutline);
   const updated = getCampaignById(campaignId);
@@ -126,4 +154,27 @@ export async function runStorySetup(campaignId: string) {
     description: updated?.description ?? premise,
     scene: openingScene,
   });
+}
+
+// The clock and the map, as the opening scene has them
+// (src/lib/dm/opening-logic.ts). Only a clock nobody has set (a table that
+// set its own date keeps it) and a map with nobody on it yet. The scene's
+// sentence stays the campaign's current scene: the place is filed beside it,
+// not through move_party, which would replace the sentence with the name.
+export function openStoryAt(campaignId: string, opening: Record<string, unknown>): void {
+  const season = openingSeason(opening.season);
+  const time = openingTime(opening.timeOfDay);
+  const clock = getClock(campaignId);
+  if ((season || time) && clock.instant === defaultClock().instant) {
+    const instant = openingInstant(clock.calendar, clock.instant, { season, time });
+    if (instant !== clock.instant) {
+      publishPersisted(campaignId, "clock_changed", { clock: setClockInstant(campaignId, instant) });
+    }
+  }
+  const place = openingPlace(opening.startPlace);
+  if (place && !getCurrentLocation(campaignId)) {
+    const location = upsertCurrentLocation({ campaignId, name: place });
+    placeArrival(campaignId, { locationId: location.id, fromId: null, newIds: [location.id] });
+    publishPersisted(campaignId, "location_updated", { location });
+  }
 }

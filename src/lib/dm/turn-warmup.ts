@@ -15,17 +15,19 @@
 // never competes with play: it runs as background work, and stops the moment
 // any table's turn calls the same narrator (a two-slot server shares one
 // cache, and two long prompts do not fit it together).
-import { campaignSeats, getCampaignById, listMembers } from "@/lib/db/campaigns";
-import { getActiveEncounter } from "@/lib/db/encounters";
+import { settingHere } from "@/lib/realms/realm-here";
+import { campaignSeats, getCampaignById } from "@/lib/db/campaigns";
 import { listSheets } from "@/lib/db/sheets";
-import { createDmJobControl, runInDmJob, type DmJobControl } from "@/lib/dm/job-control";
+import { createDmJobControl, runInDmJob, withJobStage, type DmJobControl } from "@/lib/dm/job-control";
+import { MODEL_STAGE_GRACE_MS } from "@/lib/dm/job-stage-logic";
 import { interactiveInFlight } from "@/lib/dm/inference-gate";
 import { requestDmMessage, storyRouteKey } from "@/lib/dm/model";
 import { turnRulesMessage } from "@/lib/dm/prompt";
-import { keepPromptHead, keepsPromptSnapshots, notePromptReuse, promptHeadKey, readyPromptHead, type NarratorAddress } from "@/lib/dm/prompt-snapshot";
+import { SNAPSHOT_ACTION_TIMEOUT_MS, keepPromptHead, keepsPromptSnapshots, notePromptReuse, promptHeadKey, readyPromptHead, type NarratorAddress } from "@/lib/dm/prompt-snapshot";
 import { relationshipRosterForPrompt } from "@/lib/dm/relationship-tools";
 import { endpointKind } from "@/lib/dm/sampling-logic";
 import { hasHumanDm } from "@/lib/dm/viewer";
+import { knownCustomModel, resolveCustomModel } from "@/lib/model-client";
 import { serverEnv } from "@/lib/server-env";
 import type { StorySettings } from "@/lib/types";
 
@@ -61,22 +63,46 @@ function warmups() {
   return (globalThis.__odmTurnWarmups ??= new Map<string, Warming>());
 }
 
+// A turn's wait on the narrator's own server, up to `ms`, told to the turn's
+// watchdog as a wait on the model: an engine stage's deadline is for the
+// engine's work, and is shorter than what the narrator may take.
+const NARRATOR_ASKS_MS = 10_000;
+function onNarrator<T>(ms: number, wait: () => Promise<T>): Promise<T> {
+  return withJobStage("waiting_model", ms + MODEL_STAGE_GRACE_MS, wait);
+}
+
 // One key per narrator, model, first message and tool list: two that match
 // render the same prompt start.
 export function turnHeadKey(settings: StorySettings, rules: string, tools: readonly unknown[]): string {
   return promptHeadKey(narratorAddress(settings), rules, tools);
 }
 
+// The narrator under the name its server runs the model by: the table's own,
+// or for a table that names none the one model the server lists
+// (model-client.ts knownCustomModel), so both are one narrator with one set
+// of slots and snapshots.
 function narratorAddress(settings: StorySettings): NarratorAddress {
-  return { baseUrl: settings.customBaseUrl || "", model: settings.customModel, apiKey: settings.customApiKey };
+  return { baseUrl: settings.customBaseUrl || "", model: knownCustomModel(settings.customBaseUrl || "", settings.customModel), apiKey: settings.customApiKey };
 }
 
 // Before a turn's call with this first message, on a narrator that keeps
 // prompt snapshots (src/lib/dm/prompt-snapshot.ts): the slot the call is
 // pinned to, with the first message restored from its snapshot when the slot
 // holds another. Undefined for every other narrator.
+//
+// The restore waits for the slot to finish what it is doing, which is a wait
+// on the narrator's server and not a step of the engine's, so it is told to
+// the turn's watchdog as one. Told as nothing, it ran inside "setting the
+// scene", which may take 90 seconds: a restore queued 76 seconds behind
+// another table's warm-up on the same slot had the turn stopped with "it
+// went 2 minutes without progress while setting the scene" before its first
+// call (live table of 2026-12-12, two tables on a two-slot server just
+// restarted).
 export async function readyTurnHead(settings: StorySettings, campaignId: string, key: string, firstCall: boolean): Promise<number | undefined> {
-  return narratorKeepsPromptStart(settings) ? readyPromptHead(narratorAddress(settings), campaignId, key, firstCall) : undefined;
+  if (!narratorKeepsPromptStart(settings)) {
+    return undefined;
+  }
+  return onNarrator(SNAPSHOT_ACTION_TIMEOUT_MS + NARRATOR_ASKS_MS, () => readyPromptHead(narratorAddress(settings), campaignId, key, firstCall));
 }
 
 // After that call: how much of the prompt the narrator reused.
@@ -104,14 +130,14 @@ export async function settleTurnWarmup(campaignId: string, key: string): Promise
     return;
   }
   warming.awaited = true;
-  await Promise.race([warming.done, new Promise((resolve) => setTimeout(resolve, MAX_TURN_WAIT_MS).unref?.())]);
+  await onNarrator(MAX_TURN_WAIT_MS, () => Promise.race([warming.done, new Promise((resolve) => setTimeout(resolve, MAX_TURN_WAIT_MS).unref?.())]));
 }
 
 // Only a local OpenAI-compatible narrator (llama.cpp and its kind) keeps a
 // prompt's start this way. Exported so a check between turns costs nothing
 // at a table whose narrator does not (turn.ts).
 export function narratorKeepsPromptStart(settings: StorySettings): boolean {
-  return settings.textProvider === "custom" && Boolean(settings.customModel.trim()) && endpointKind(settings.customBaseUrl) === "local";
+  return settings.textProvider === "custom" && endpointKind(settings.customBaseUrl) === "local" && Boolean(narratorAddress(settings).model);
 }
 
 function warmable(settings: StorySettings, next: NextTurnCall): boolean {
@@ -146,42 +172,44 @@ export function scheduleNextTurnCheck(campaignId: string, check: () => void): vo
   }
   const timer = setTimeout(() => {
     timers.delete(campaignId);
-    check();
+    // A table that names no model has its server's one model named first:
+    // after a restart nothing has asked yet, and the check reads the name.
+    void nameNarrator(campaignId).then(check);
   }, SETTLE_MS);
   timer.unref?.();
   timers.set(campaignId, timer);
 }
 
-// A turn's first message as the table stands now: the rules, and the
-// fight's own while one runs. What a warm-up sends ahead and what a turn
-// whose fight began or ended swaps in (rulesAcrossFight), so the two agree
+// Never throws: a server that does not answer leaves the name unknown, and
+// the check then finds no narrator to send anything to.
+async function nameNarrator(campaignId: string): Promise<void> {
+  try {
+    const settings = getCampaignById(campaignId)?.settings;
+    if (settings?.textProvider === "custom" && endpointKind(settings.customBaseUrl) === "local" && !narratorAddress(settings).model) {
+      await resolveCustomModel(settings.customBaseUrl, settings.customModel, settings.customApiKey);
+    }
+  } catch (error) {
+    console.warn(`[dm] campaign ${campaignId}: could not ask the narrator for its model`, error);
+  }
+}
+
+// A turn's first message as the table stands now: the rules, the same in and
+// out of a fight (the fight's own ride in the next message, prompt.ts
+// buildDmMessages). What a warm-up sends ahead, so it agrees with the turn's
 // to the letter.
-function rulesNow(campaignId: string, inFight: boolean): string | null {
+function rulesNow(campaignId: string): string | null {
   const campaign = getCampaignById(campaignId);
   if (!campaign) {
     return null;
   }
   return turnRulesMessage({
     campaign,
-    members: listMembers(campaignId),
     sheets: listSheets(campaignId),
     relationships: campaign.gameSettings.relationships === "off" ? [] : relationshipRosterForPrompt(campaignId),
     ruleContext: null,
-    // Only whether a fight runs is read (turnRuleParts).
-    encounter: inFight ? ({} as never) : null,
+    // The realm's own setting, as the turn reads it (issue 1352).
+    setting: settingHere(campaign),
   });
-}
-
-// The rules for the side of a fight the turn's tools are now for, when its
-// first message holds the other side's: a fight that began or ended in the
-// turn. Null when the message is already right, or is neither side's as the
-// table stands (a sheet changed in the turn), which is then left alone.
-export function rulesAcrossFight(campaignId: string, current: string, inFight: boolean): string | null {
-  const wanted = rulesNow(campaignId, inFight);
-  if (!wanted || wanted === current) {
-    return null;
-  }
-  return rulesNow(campaignId, !inFight) === current ? wanted : null;
 }
 
 // After a turn: sends the next turn's first message ahead when the narrator
@@ -203,7 +231,7 @@ export function warmNextTurn(campaignId: string, next: NextTurnCall): void {
     if (!warmable(campaign.settings, next)) {
       return;
     }
-    const rules = rulesNow(campaignId, Boolean(getActiveEncounter(campaignId)));
+    const rules = rulesNow(campaignId);
     if (!rules) {
       return;
     }
@@ -249,6 +277,7 @@ export function warmNextTurn(campaignId: string, next: NextTurnCall): void {
           thinking: next.thinking,
           maxOutputTokens: 1,
           background: true,
+          turnAhead: true,
           meta: { task: "turn_warmup" },
           ...(slot !== undefined ? { slot } : {}),
         },

@@ -11,8 +11,9 @@ import { voiceConfig, type VoiceMode } from "@/lib/voice/config";
 import { harnessConfig, probeHarness } from "@/lib/harness/status";
 import { isHarnessId } from "@/lib/harness/types";
 import { harnessImagesReady } from "@/lib/harness/images";
-import { soleListedModel } from "@/lib/model-registry/discovery";
+import { soleListedModel, speechServerAnswered } from "@/lib/model-registry/discovery";
 import type { StorySettings } from "@/lib/types";
+import { kokoroInstalled } from "@/lib/kokoro-install";
 import { isOpenAiHost, narrationModel, ttsBackend, type TtsBackend, type TtsProvider } from "@/lib/tts-backend";
 
 // What this server can actually do, derived from the same resolution the DM
@@ -28,7 +29,7 @@ import { isOpenAiHost, narrationModel, ttsBackend, type TtsBackend, type TtsProv
 export type Capabilities = {
   // `model` is the storyteller's name for the title screen's status line
   // ("The DM is awake · qwen3.6-35b"); empty when nothing is configured.
-  story: { configured: boolean; reachable: boolean; model: string };
+  story: { configured: boolean; reachable: boolean; model: string; backendProbe: boolean };
   utility: { configured: boolean };
   // openaiPlace: where the OpenAI-kind image backend sends its requests,
   // "local" or the host's name (see `place` below). needsModel: the backend
@@ -40,7 +41,7 @@ export type Capabilities = {
   // host's name, so a table can see whether narration leaves the building.
   // needsModel: an OpenAI-kind server is there, but no model is picked and
   // it does not list exactly one, so nothing is read aloud.
-  tts: { configured: boolean; reachable: boolean; provider: TtsProvider; place: string; needsModel: boolean };
+  tts: { builtin?: boolean; configured: boolean; reachable: boolean; provider: TtsProvider; place: string; needsModel: boolean };
   // backend: which engine /api/stt will use; wantsWav: whether the browser
   // must send 16 kHz WAV instead of its own recording (the built-in engine).
   stt: { configured: boolean; backend: SttBackend; wantsWav: boolean };
@@ -63,6 +64,22 @@ export type Capabilities = {
 // only ever says this server's code has the thing.
 export const SERVER_FEATURES = {
   appearanceThemes: true,
+  // The sanctuary (src/app/sanctuary, /api/sanctuary): the creatures a
+  // player's characters gathered, kept across campaigns. An older host has
+  // no such page, so the home menu, the account menu and the friends list
+  // leave out their ways in.
+  sanctuary: true,
+  // Themes players make in a workshop (src/lib/db/custom-themes.ts).
+  customThemes: true,
+  // Several realms in one campaign (issue 1352): /api/campaigns/[id]/realms,
+  // `?realm=` and `realmId` on /overworld, and the realm fields of its
+  // answer. An older host has one region map, so the realm switcher and the
+  // "New realm" control hide there.
+  realms: true,
+  // Pop scares: story-settings' `popScares`, the Illustrate form's scare
+  // fields and the `scare` event (src/lib/dm/scare-logic.ts). An older host
+  // drops the field unread, so its switch would never stay on.
+  popScares: true,
   // The level-up's "change a choice": PATCH sheet's `levelUpChanges`, which
   // an older host drops unread (Storm Aura's environment, an invocation).
   levelUpChanges: true,
@@ -112,6 +129,11 @@ export const SERVER_FEATURES = {
   // GET /sheet answers the level the replacement joins at
   // (src/lib/characters/hero-door.ts). An older host refuses the seat.
   fallenHeroes: true,
+  // Posting to a campaign's Discord channel (docs/sharing.md): GET/PUT
+  // /api/campaigns/[id]/discord, its test and share routes, and the recap the
+  // server posts when a session ends. An older host has no channel to post to,
+  // so the share dialog's "Send to our Discord" and the settings row hide.
+  discordPosts: true,
   // An enemy's Dash, Disengage and Dodge (issue #621): take_action with
   // enemyId for any of them, the Monster Hand's cards for them, and
   // `movement` on an enemy's actions in the GM's view of the fight. An older
@@ -263,10 +285,29 @@ export const SERVER_FEATURES = {
   // which an older host drops unread and starts the test without them, so
   // the Test fight sheet offers no allies there.
   testFightAllies: true,
+  // The workshop's fight simulator: POST /api/workshops/[id]/fight-sim, a
+  // fight played out a few hundred times for the Test fight sheet, and the
+  // test-fight route's `creature` (a bestiary creature tested alone) and
+  // `condition` (how the party starts). An older host answers the
+  // simulator with a 404 and starts every test fresh, from a prepared fight
+  // only, so the sheet shows none of the three there.
+  fightSimulator: true,
+  // The workshop as an adventure book: POST
+  // /api/campaigns/[id]/dm/bundle/book and the book's typefaces under
+  // /assets/fonts/book. An older host has neither, so the Share panel
+  // offers no PDF there.
+  adventureBook: true,
   // "Resolve as played" on a waiting row of the GM console (issue 685):
   // GET and POST /api/campaigns/[id]/dm/resolve-card and the message's
   // `cardResolvedAt`. An older host has neither, so the button stays hidden.
   resolveAsPlayed: true,
+  // The GM's table timer and standby screen: /dm/timer, /dm/curtain, the
+  // snapshot's tableTimer and curtain, and their events
+  // (src/lib/dm/table-timer.ts, table-curtain.ts). An older host has neither
+  // route, so its GM is not offered the buttons.
+  gmTableTools: true,
+  // A board view can offer the owner of a PC a shared cosmetic choice.
+  boardPcStyles: true,
   // A prepared fight's Events (issue 685): the extras' `events`, which an
   // older host drops while saving the rest of the plan and never runs, so
   // the Events section of the fight's plan stays hidden there.
@@ -359,12 +400,30 @@ export const SERVER_FEATURES = {
   // (issue #833): the species editor's spell rows, which an older host
   // drops unread on save.
   speciesSpells: true,
+  // A workshop species' own faces (issue 1375): its `pictures` and
+  // `appearance`, /api/homebrew/[id]/pictures and the face route a hero of
+  // the species is drawn by. An older host drops the fields unread on save,
+  // so the species editor offers its Pictures section only here.
+  speciesPictures: true,
   // A workshop class's list of its own and a workshop subclass's additions
   // to its class's list (issue #833): the class's `spellList`/`spellStyle`,
   // the subclass's `expanded` and a homebrew spell tagged with a workshop
   // class. An older host drops the fields unread (the class falls back to
   // the wizard's list), so the editor offers none of them there.
   customSpellLists: true,
+  // A workshop feature's limited uses (src/lib/srd/workshop-uses.ts): the
+  // `uses` on a class or subclass feature row and a feat, a background's
+  // `featureUses` and a species' `traitUses`, each a card in the Hand. An
+  // older host drops the fields unread on save, so the editors offer the
+  // "Limited use" section only here.
+  workshopUses: true,
+  // A workshop feature's standing effects (src/lib/srd/workshop-effects.ts):
+  // the `effects` on a class or subclass feature row and a feat, a
+  // background's `featureEffects` and a species' `traitEffects`, added to
+  // the AC, saves, defences and speeds with a magic item's. An older host
+  // drops the fields unread on save, so the editors offer the "Always on"
+  // section only here.
+  featureEffects: true,
   // The light on the viewer's own square in the board view
   // (`PlayerMapView.self.bright`, src/lib/battlemap/view-tactics.ts): the Hand
   // shuts a card that works only in dim light or darkness (Shadow Step, Cloak
@@ -392,6 +451,8 @@ export const SERVER_FEATURES = {
   // (issue #984): GET /api/embeddings/language, which an older host answers
   // with a 404, so the screens ask nothing there.
   embeddingLanguage: true,
+  embeddingEnglishAvailability: true,
+  turkishTableLanguage: true,
   // Take back and rewrite the newest move: POST
   // /api/campaigns/[id]/messages/[messageId]/take-back, which an older host
   // answers with a 404, so the screens offer nothing there.
@@ -400,6 +461,101 @@ export const SERVER_FEATURES = {
   // `aboard`): what lies on its deck comes along. An older host drops it
   // unread and leaves the deck's things behind, so the field stays hidden.
   carriedDeck: true,
+  // "By roll type" in the dice picker (who rolls your dice): `diceRolls` on
+  // PATCH members/me, which an older host drops unread while taking the two
+  // flags sent beside it. The picker offers its three kinds of dice there
+  // and no choice by roll type.
+  diceByRollType: true,
+  // The workshop's "Borrow a feature" box asks GET /api/content/features
+  // for the class and subclass features past the SRD's twelve classes (the
+  // settings' classes, the pack's own subclasses, the table's workshop
+  // ones), which an older host answers with a 404. The box asks nothing
+  // there and searches the browser's own tables, as it always did.
+  featureSearch: true,
+  // An item's "Heals" in the workshop (`heals` in its data): what eating,
+  // drinking or using it heals, rolled by use_item and dealt as a Hand card.
+  // An older host drops it unread, so the field stays hidden there.
+  itemHeals: true,
+  // A magic weapon's "Save on a hit" rows in the workshop (`onHit` in its
+  // weaponRiders): the save a creature hit makes or falls to a condition,
+  // as Giant Slayer's. An older host's schema drops them unread, so the
+  // rows stay hidden there.
+  weaponOnHit: true,
+  // How a workshop item casts: the spell a scroll holds (`scrollSpell`) and
+  // a spell row's "Used up when cast", "Bonus action" and "Attack bonus".
+  // An older host drops them unread, so the controls stay hidden there.
+  itemCastFields: true,
+  // An item's "Runs as" in the workshop (`runsAs`): the published item the
+  // engines run it as under its own name, which a copy starts with. An
+  // older host drops it unread, so the field stays hidden there.
+  itemRunsAs: true,
+  // An item's "When used" in the workshop (`whenUsed`): what drinking,
+  // eating or using it does, in the potions' words the engine runs. An
+  // older host drops it unread, so the field stays hidden there.
+  itemWhenUsed: true,
+  // A workshop spell's area shape (spell block `areaShape`), which lays its
+  // blast's template on the card and the board. An older host's spell schema
+  // strips it unread, so the picker stays hidden there rather than lose the
+  // shape the author chose on save.
+  spellAreaShape: true,
+  // The monster editor's ability fields beyond rounds (a bonus action, a
+  // turn-tied or long-rest end, a shared limit, a second save, conditions
+  // laid beside, a worse one past a margin, immunity after a success, an end
+  // on damage), an attack's turn-tied or long-rest end and a regeneration
+  // only while bloodied: a host whose block check predates them drops them
+  // unread, so the fields stay hidden there.
+  monsterAbilityTiming: true,
+  // A player's character played by another player for a while (issue 997,
+  // src/lib/lent-character-logic.ts): the sheet's `playedBy` and PATCH
+  // /api/campaigns/[id]/sheets/[id]/played-by. An older host answers the
+  // route with a 404 and never sends the field, so the picker and the
+  // "playing as" choice are not drawn there.
+  lentCharacters: true,
+  // The "Plan" scope of Ask the GM (issue 1227): the ask route's `plan`
+  // scope and its proposals, and the facts route's `secret`. An older host
+  // refuses the scope and would store an approved secret as a fact the
+  // party reads, so the chip stays hidden there.
+  askPlan: true,
+  // A player leaving a running table for good, or removed from it (issue
+  // 997, src/lib/leave-table-logic.ts): DELETE /api/campaigns/[id]/members/me
+  // and /members/[userId], and the characters of the departed in the Gone
+  // list. An older host answers the routes with a 404 or a 405, so "Leave
+  // this table" and "Remove from the table" are not drawn there.
+  leaveTable: true,
+  // The console's Buy or sell reading what bought goods no list has are and
+  // a scroll's spell (issue 1317): purchase's tags and spell, which an older
+  // host's purchase drops unread, so the fields are not drawn there.
+  purchaseGoods: true,
+  // The chasm, the unseen platform and wall and the two mirrors (docs/
+  // mirror-canyon-audit-2026-12-13.md): brushes an older host refuses as no
+  // brush at all, and a map's drop depth it drops unread, so neither is
+  // drawn there.
+  chasmTerrain: true,
+  // The creators' tools: Adjust on an item or a spell (its data's `adjust`
+  // and `adjustBase`, which an older host's save drops unread, so the picks
+  // could not be taken off again), an entry's earlier versions
+  // (/api/homebrew/[id]/versions), a prepared fight fitted to a party
+  // (/dm/encounter-templates/[id]/fit) and a change described in words
+  // (/dm/describe-change). An older host answers those with a 404.
+  homebrewAdjust: true,
+  homebrewVersions: true,
+  fitEncounter: true,
+  describeChange: true,
+  // Hidden things on the map (src/lib/dm/board-secrets.ts): the console's
+  // "hidden" word on a fight's enemy lines, hidden props on a prepared map,
+  // hidden pins on the region map. An older host reads "hidden" as part of
+  // the monster's name and drops the props' and pins' flags unread, so the
+  // controls and the help that names them stay hidden there.
+  mapSecrets: true,
+  // Suggest (issue 1410, /api/campaigns/[id]/suggest): moves chosen among the
+  // Hand's cards on a player's turn, and drafts for the message box out of a
+  // fight. An older host has no such route, so the Hand and the composer
+  // leave the button out there.
+  playerSuggest: true,
+  // Built-in Kokoro in Admin > Speech: ttsProvider "builtin" and
+  // /api/admin/kokoro. An older host refuses the provider and answers the
+  // download with a 404, so the app leaves the choice out there.
+  builtinKokoro: true,
 } as const;
 export type ServerFeatures = { [K in keyof typeof SERVER_FEATURES]: boolean };
 
@@ -543,8 +699,8 @@ export function ttsProbeUrl(kokoroBaseUrl: string): string {
 // Where a liveness GET goes for the narration backend. Kokoro-FastAPI has
 // /health beside its /v1; an OpenAI-kind server is asked for its model list,
 // which every one of them serves. OpenAI itself is key-gated and not probed.
-export function speechProbeUrl(backend: Pick<TtsBackend, "provider" | "v1">): string {
-  if (backend.provider === "off" || isOpenAiHost(backend.v1)) {
+export function speechProbeUrl(backend: Pick<TtsBackend, "provider" | "v1" | "builtin">): string {
+  if (backend.builtin || backend.provider === "off" || isOpenAiHost(backend.v1)) {
     return "";
   }
   return backend.provider === "kokoro" ? ttsProbeUrl(backend.v1.replace(/\/v\d+$/, "")) : `${backend.v1}/models`;
@@ -611,19 +767,26 @@ function rememberProbe(url: string, entry: ProbeEntry) {
 // that arrive while the same address is already being asked share that one
 // request instead of each dialling a cold backend (several tabs opening the
 // admin panel at once).
+//
+// `answered` says which statuses count as up; by default only a 2xx. A
+// speech server that keeps no model list answers its probe 404 and is up
+// (issue 1434), so its probe passes its own, and is remembered apart from a
+// storyteller asked the same address.
 export async function probeReachable(
   url: string,
   now = Date.now(),
   headers: Record<string, string> = {},
+  answered?: (status: number) => boolean,
 ): Promise<boolean> {
   if (!url) {
     return false;
   }
-  const cached = probeStore().get(url);
+  const key = answered ? `${url}#answers` : url;
+  const cached = probeStore().get(key);
   if (cached && probeCacheFresh(cached.probedAt, now)) {
     return cached.reachable;
   }
-  const pending = probesInFlight().get(url);
+  const pending = probesInFlight().get(key);
   if (pending) {
     return pending;
   }
@@ -635,18 +798,18 @@ export async function probeReachable(
         headers,
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
       });
-      reachable = response.ok;
+      reachable = answered ? answered(response.status) : response.ok;
       // Only the status matters; the body is not left to the collector.
       await response.body?.cancel().catch(() => undefined);
     } catch {
       reachable = false;
     }
-    rememberProbe(url, { probedAt: now, reachable });
+    rememberProbe(key, { probedAt: now, reachable });
     return reachable;
   })().finally(() => {
-    probesInFlight().delete(url);
+    probesInFlight().delete(key);
   });
-  probesInFlight().set(url, probe);
+  probesInFlight().set(key, probe);
   return probe;
 }
 
@@ -783,7 +946,14 @@ export async function capabilitiesSnapshot(): Promise<Capabilities> {
       : configured || blankModel
       ? probeReachable(storyProbeUrl(settings, ollamaBase), Date.now(), storyHeaders)
       : Promise.resolve(false),
-    probeReachable(speechProbeUrl(speech), Date.now(), speech.apiKey ? { Authorization: `Bearer ${speech.apiKey}` } : {}),
+    speech.builtin
+      ? kokoroInstalled()
+      : probeReachable(
+          speechProbeUrl(speech),
+          Date.now(),
+          speech.apiKey ? { Authorization: `Bearer ${speech.apiKey}` } : {},
+          speech.provider === "openai" ? speechServerAnswered : undefined,
+        ),
     probeReachable(imagesProbeUrl(settings.imageBackend, comfyBase, fluxBase)),
     whisperSwitchedOff(sttBase) ? Promise.resolve(false) : probeReachable(sttProbeUrl(sttBase)),
   ]);
@@ -823,6 +993,8 @@ export async function capabilitiesSnapshot(): Promise<Capabilities> {
     story: {
       configured: storyReady,
       reachable: storyReachable,
+      // The HTTP probe does not test the separate sign-in/agent path.
+      backendProbe: storyReady && (settings.textProvider === "local" || settings.textProvider === "custom"),
       model: storyReady ? storyModelName(configured ? settings : { ...settings, customModel: soleStoryModel, localTextModel: soleStoryModel }) : "",
     },
     utility: { configured: utilityConfigured(settings) },
@@ -849,7 +1021,8 @@ export async function capabilitiesSnapshot(): Promise<Capabilities> {
       // reads nothing aloud. OpenAI itself is ready when it has a key, like
       // the image backend; a server with an address counts as configured
       // when the admin or env named it, or when the default one answers.
-      configured:
+      ...(speech.builtin ? { builtin: true } : {}),
+      configured: speech.builtin ? ttsReachable :
         speech.provider === "off" || (speech.provider === "openai" && !speechModel)
           ? false
           : isOpenAiHost(speech.v1)

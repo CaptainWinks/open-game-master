@@ -1,5 +1,6 @@
 "use client";
 
+import { workshopChoiceLabel } from "@/lib/workshop/option-labels";
 import { X } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { ui } from "@/lib/ui";
@@ -14,6 +15,9 @@ import { backgroundMechanics } from "@/lib/content/mechanics";
 import { splitPurse } from "@/lib/characters/options";
 import { rowIcon } from "@/app/workshop/kit";
 import { BACKGROUND_LIMITS, type BackgroundGrants } from "@/lib/homebrew/background-data";
+import { englishToolEntry, OPEN_TOOL_PICKS } from "@/lib/srd/tool-choices";
+import { FeatureUsesFields } from "@/app/workshop/homebrew/FeatureUsesFields";
+import { FeatureEffectsFields } from "@/app/workshop/homebrew/EffectListFields";
 import type { Data } from "@/app/workshop/homebrew/draft";
 import { useT, useTp } from "@/lib/locale";
 
@@ -86,12 +90,14 @@ function KitList({ items, onChange }: { items: string[]; onChange: (next: string
 
 export function BackgroundFields({ data, set }: Props) {
   const t = useT();
-  const tools = [
-    t("One type of gaming set"),
-    t("One type of artisan's tools"),
-    t("One type of musical instrument"),
-    ...TOOL_PROFICIENCIES,
-  ];
+  // Each pick is stored in English, which every reader of a background's
+  // tools knows (src/lib/srd/tool-choices.ts), and shown in the editor's
+  // language: a French GM's "One type of gaming set" was stored in French,
+  // and the character it went to was offered no gaming set.
+  // In OPEN_TOOL_PICKS's order.
+  const openLabels = [t("One type of gaming set"), t("One type of musical instrument"), t("One type of artisan's tools")];
+  const toolLabel = (value: string) => openLabels[OPEN_TOOL_PICKS.indexOf(englishToolEntry(value) as (typeof OPEN_TOOL_PICKS)[number])] ?? workshopChoiceLabel(value, TOOL_PROFICIENCIES, t.locale);
+  const tools = TOOL_PROFICIENCIES.map((value) => ({ value, label: toolLabel(value) }));
   const grants = grantsOfDraft(data);
   const put = (patch: Partial<BackgroundGrants>) => set({ grants: { ...grants, ...patch } });
   const choice = grants.skillChoice;
@@ -121,11 +127,11 @@ export function BackgroundFields({ data, set }: Props) {
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1.5 text-sm">
           <SectionHead title={t("Tools")} glyph="tab-loot" className="mb-1" />
-          <ChipList items={grants.tools} onChange={(tools) => put({ tools })} options={tools} prompt={t("Add a tool")} max={8} />
+          <ChipList items={grants.tools} onChange={(tools) => put({ tools })} options={tools} labelFor={toolLabel} prompt={t("Add a tool")} max={8} />
         </div>
         <div className="space-y-1.5 text-sm">
           <SectionHead title={t("Languages")} glyph="system-lore" className="mb-1" />
-          <ChipList items={grants.knownLanguages} onChange={(knownLanguages) => put({ knownLanguages })} options={LANGUAGES} prompt={t("Add a language")} max={6} />
+          <ChipList items={grants.knownLanguages} onChange={(knownLanguages) => put({ knownLanguages })} options={LANGUAGES} labelFor={(value) => workshopChoiceLabel(value, LANGUAGES, t.locale)} prompt={t("Add a language")} max={6} />
           <span className="flex items-center gap-2 text-[11px] text-stone-400">
             {t("Plus")}
             <NumberStepper size="sm" label={t("Languages of the player's choice")} value={grants.languages} min={0} max={8} onChange={(languages) => put({ languages })} />
@@ -139,8 +145,15 @@ export function BackgroundFields({ data, set }: Props) {
         <NumberField label={t("Coin (gp)")} value={grants.purse} min={0} max={10000} onChange={(purse) => put({ purse: purse === "" ? 0 : purse })} className="w-40" />
       </div>
       <div className="grid gap-2 sm:grid-cols-2">
-        <TextField label={t("Feature", { context: "workshop.homebrew.background.feature" })} value={String(data.feature ?? "")} onChange={(feature) => set({ feature })} placeholder="Salt Lore" maxLength={80} />
-        <TextArea label={t("What the feature does")} value={String(data.feature_desc ?? "")} onChange={(feature_desc) => set({ feature_desc })} rows={3} maxLength={4000} />
+        <TextField label={t("Feature", { context: "workshop.homebrew.background.feature" })} value={String(data.feature ?? "")} readingPath="feature" onChange={(feature) => set({ feature })} placeholder="Salt Lore" maxLength={80} />
+        <TextArea label={t("What the feature does")} value={String(data.feature_desc ?? "")} readingPath="feature_desc" onChange={(feature_desc) => set({ feature_desc })} rows={3} maxLength={4000} />
+        {/* Uses belong to a named feature: none to count without one. */}
+        {String(data.feature ?? "").trim() ? (
+          <div className="space-y-2 sm:col-span-2">
+            <FeatureUsesFields value={data.featureUses} onChange={(featureUses) => set({ featureUses })} />
+            <FeatureEffectsFields value={data.featureEffects} onChange={(featureEffects) => set({ featureEffects })} />
+          </div>
+        ) : null}
       </div>
     </div>
   );

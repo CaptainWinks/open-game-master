@@ -17,7 +17,7 @@ import { Sheet } from "@/components/ui/Sheet";
 import { useTourPrepare } from "@/lib/tours/prepare";
 import { DmWorkbenchPanel } from "@/app/campaigns/[campaignId]/DmWorkbenchPanel";
 import { EncounterForm } from "@/app/workshop/encounters/EncounterForm";
-import { EncounterRows } from "@/app/workshop/encounters/EncounterRows";
+import { ArrivalWarnings, EncounterRows } from "@/app/workshop/encounters/EncounterRows";
 import {
   EMPTY_ENCOUNTER_DRAFT,
   type EncounterDraft,
@@ -27,6 +27,7 @@ import {
 } from "@/app/workshop/encounters/types";
 import { useOpenOnArrival } from "@/app/workshop/world/WorldEntryLink";
 import { OpenTestFightCard, useTestFight } from "@/app/workshop/encounters/OpenTestFight";
+import { FitFightSheet } from "@/app/workshop/encounters/FitFightSheet";
 import { TestFightSheet } from "@/app/workshop/encounters/TestFightSheet";
 import { useLocale, useT, useTp } from "@/lib/locale";
 import { DeployOpeningDialog } from "@/app/campaigns/[campaignId]/DeployOpeningDialog";
@@ -159,6 +160,7 @@ export function DmEncounterPrepPanel({
   // the lead's cue and an older host deploy at once.
   const capabilities = useCapabilities();
   const asksOpening = !cue && !testFight && capabilities !== null && hostOffers(capabilities, "deployOpening");
+  const [fitting, setFitting] = useState<PreparedEncounter | null>(null);
   const [opening, setOpening] = useState<PreparedEncounter | null>(null);
 
   // The state lands in a .then callback rather than after an await, so the
@@ -514,10 +516,22 @@ export function DmEncounterPrepPanel({
             onDuplicate={(template) => void duplicate(template)}
             onDelete={(template) => void remove(template)}
             onRemoveSetup={(template) => void removeSetup(template)}
+            onFit={hostOffers(capabilities, "fitEncounter") ? setFitting : undefined}
           />
         </Listed>
         {feedback}
         {deployDialog}
+        <FitFightSheet
+          campaignId={campaignId}
+          encounter={fitting}
+          party={targetParty ?? { size: 4, level: 3 }}
+          onClose={() => setFitting(null)}
+          onKept={(name) => {
+            setFitting(null);
+            setNote(t("{name} is kept beside the first.", { name }));
+            void load();
+          }}
+        />
         {testFight ? (
           <TestFightSheet workshopId={testFight.workshopId} encounter={testing} info={test.info} onClose={() => setTesting(null)} />
         ) : null}
@@ -536,6 +550,7 @@ export function DmEncounterPrepPanel({
             submitLabel={editing ? t("Save", { context: "dm.prep.save" }) : t("Prepare it")}
             onSubmit={() => void save()}
             variant="sheet"
+            fresh={!editing}
           />
           <div ref={sheetFeedback} className="mt-2">{feedback}</div>
         </Sheet>
@@ -587,6 +602,7 @@ export function DmEncounterPrepPanel({
                         {template.battlefield ? t(" on {name}", { name: template.battlefield }) : ""}
                       </p>
                       <DifficultyLine readout={template.readout} cue={cue} />
+                      <ArrivalWarnings readout={template.readout} />
                       {template.notes ? (
                         <p className="reveal mt-0.5 whitespace-pre-wrap text-[11px] text-stone-500">
                           {template.notes}
@@ -621,7 +637,10 @@ export function DmEncounterPrepPanel({
         </Listed>
       </section>
 
+      {/* A new form, and a new pick to undo, after each one prepared. */}
       <EncounterForm
+        key={templates.length}
+        fresh
         campaignId={campaignId}
         value={draft}
         onChange={setDraft}

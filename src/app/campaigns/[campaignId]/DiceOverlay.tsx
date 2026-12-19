@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef } from "react";
 import { rollToDiceBoxNotation } from "@/lib/dice-notation";
-import { diceLookKey, diceLookTheme } from "@/lib/dice/dice-look";
+import { DICE_TRAY_LIGHT, diceLookKey, diceLookTheme } from "@/lib/dice/dice-look";
+import { thickenNumberOutlines } from "@/lib/dice/dice-number-outline";
 import {
   captureListeners,
   DICE_IDLE_MS,
@@ -16,6 +17,7 @@ import { holdAfterShown, placeRoll, toastShows, trimStage, type OpenAction, type
 import { hydrateDiceLook, useDiceLook } from "@/lib/dice/dice-look-store";
 import type { StoredRoll } from "@/lib/db/rolls";
 import { shellHost } from "@/lib/shell-host";
+import { prefersReducedMotion } from "@/lib/effects-mode";
 
 // The roll stage: every roll the table hears is shown once, in the order the
 // server rolled it (issue 843). With 3D dice on, a roll is thrown in a
@@ -348,10 +350,11 @@ export function DiceOverlay({
           assetPath: "/dice-box/",
           sounds: false,
           shadows: true,
-          light_intensity: 0.8,
+          light_intensity: DICE_TRAY_LIGHT,
           baseScale: 85,
           ...diceLookTheme(lookRef.current),
         }) as unknown as DiceBoxInstance;
+        thickenNumberOutlines(box);
         themedRef.current = diceLookKey(lookRef.current);
         // The resize listener is added before initialize()'s first await,
         // so the capture only spans that synchronous stretch.
@@ -397,7 +400,7 @@ export function DiceOverlay({
     const now = performance.now();
     // Nobody is looking at a hidden tab: a throw would freeze with the frame
     // loop.
-    const throwing = enabled && !document.hidden && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const throwing = enabled && !document.hidden && !prefersReducedMotion();
     for (const entry of unseen) {
       const placed = placeRoll(openRef.current, entry.roll, entry.seq, now);
       openRef.current = placed.open;

@@ -1,4 +1,7 @@
 import { getDatabase, parseJson } from "@/lib/db/core";
+import { homebrewSpeciesId } from "@/lib/homebrew/species-pictures-logic";
+import { speciesFace } from "@/lib/db/species-faces";
+import { awaySheet } from "@/lib/db/departures";
 import { getOpenChapter } from "@/lib/db/chapters";
 import { getCampaignById } from "@/lib/db/campaigns";
 import { actTitle, currentAct } from "@/lib/dm/arc-logic";
@@ -70,7 +73,7 @@ export function partyFacesByCampaign(campaignIds: string[], genreById: Map<strin
   const rows = getDatabase()
     .prepare(
       `SELECT campaign_id, name, race, class, gender, portrait_json FROM character_sheets
-       WHERE campaign_id IN (${marks}) AND (is_companion IS NULL OR is_companion = 0)
+       WHERE campaign_id IN (${marks}) AND (is_companion IS NULL OR is_companion = 0) AND NOT ${awaySheet()}
        ORDER BY created_at ASC`,
     )
     .all(...campaignIds) as FaceRow[];
@@ -80,16 +83,13 @@ export function partyFacesByCampaign(campaignIds: string[], genreById: Map<strin
       continue;
     }
     const portrait = parseJson<{ url?: string } | null>(row.portrait_json, null);
+    const look = { race: row.race, class: row.class, gender: row.gender, genre: genreById.get(row.campaign_id) ?? null };
+    // A workshop species' face is read here, not through its face route:
+    // the apps' home draws only stored pictures and plates (issue 1375).
+    const brewed = homebrewSpeciesId(row.race);
     list.push({
       name: row.name,
-      url:
-        portrait?.url ||
-        characterPlaceholder({
-          race: row.race,
-          class: row.class,
-          gender: row.gender,
-          genre: genreById.get(row.campaign_id) ?? null,
-        }),
+      url: portrait?.url || (brewed ? speciesFace({ campaignId: row.campaign_id }, brewed, look) : characterPlaceholder(look)),
     });
     faces.set(row.campaign_id, list);
   }

@@ -16,7 +16,8 @@
 // left ride the condition's name: "mirror image" is three, then
 // "mirror image (2)", "mirror image (1)".
 
-import { rollCard } from "@/lib/dm/roll-card";
+import { dieParts, dieSaid, saveSaid, sheetTarget, spellUsed } from "@/lib/roll-parts";
+import { wordedCard } from "@/lib/dm/roll-card";
 import { getSheetById, patchSheet } from "@/lib/db/sheets";
 import type { EncounterEnemy } from "@/lib/db/encounters";
 import { publishPersisted } from "@/lib/events";
@@ -43,7 +44,7 @@ export function sanctuaryRefusal(campaignId: string, enemy: EncounterEnemy, targ
   // A save against a spell: Magic Resistance gives it advantage (SRD 5.1),
   // which a fiend attacking the warded cleric was denied. On the record as
   // every enemy save is.
-  const save = rollEnemySave(campaignId, enemy, "wis", dc, { magical: true, record: { detail: `${enemy.displayName}: WIS save against ${target.name}'s Sanctuary` } });
+  const save = rollEnemySave(campaignId, enemy, "wis", dc, { magical: true, record: { save: saveSaid("against", "Sanctuary", { of: sheetTarget(target) }) } });
   if (save.success) {
     return null;
   }
@@ -79,7 +80,7 @@ export function mirrorImageDecoy(campaignId: string, targetId: string, attackTot
   }
   const left = Number(/\((\d)\)/.exec(held)?.[1] ?? 3);
   const needed = left >= 3 ? 6 : left === 2 ? 8 : 11;
-  const roll = rollCard({ id: campaignId }, null, target.id, "custom", `Mirror Image (${needed} or higher turns the attack)`, "1d20", null).total;
+  const roll = wordedCard({ id: campaignId }, null, target.id, "custom", dieParts(dieSaid("turns_attack", { from: spellUsed("Mirror Image"), at: needed })), "1d20", null).total;
   if (roll < needed) {
     return null;
   }

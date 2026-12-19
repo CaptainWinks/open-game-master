@@ -11,10 +11,10 @@ import type { DmTurn } from "@/lib/db/dm-turns";
 import { getActiveEncounter, getEnemy, patchEnemyConditions, patchEnemyHp, shiftEnemyMaxHp, type EncounterEnemy } from "@/lib/db/encounters";
 import { recordRoll } from "@/lib/dm/roll-record";
 import type { EnemyAttack } from "@/lib/bestiary/statblock";
-import { asleepOnFailure, riderSpares } from "@/lib/bestiary/attack-text";
+import { asleepOnFailure, manualNote, riderSpares } from "@/lib/bestiary/attack-text";
 import { sizeRank } from "@/lib/bestiary/enemy-numbers";
 import { isValidExpression, rollExpression } from "@/lib/dice";
-import { rollAgainst } from "@/lib/roll-labels";
+import { actionParts, actionUsed, foeTarget, riderNote, saveSaid } from "@/lib/roll-parts";
 import type { ConditionMetaMap } from "@/lib/dm/condition-logic";
 import { immuneToCondition } from "@/lib/dm/damage-logic";
 import { applyEnemyDamage } from "@/lib/dm/enemy-damage";
@@ -59,7 +59,7 @@ export function resolveRowOnHit(
   let saveTotal: number | null = null;
   if (rider.save && rider.dc) {
     const save = rollEnemySave(campaign.id, target, rider.save, rider.dc, {
-      record: { turn, detail: `${target.displayName}: ${rider.save.toUpperCase()} save vs ${attacker.displayName}'s ${attack.name}` },
+      record: { turn, save: saveSaid("vs", actionUsed(attack), { of: foeTarget(attacker) }) },
       // Cover between the attacker and the target counts on a DEX rider.
       origin: { ref: attacker.id },
     });
@@ -75,7 +75,7 @@ export function resolveRowOnHit(
       characterId: null,
       requestedBy: "dm",
       kind: "damage",
-      detail: rollAgainst(`${attack.name} (${rider.damageType ?? "rider"})`, target.displayName),
+      parts: actionParts(attack, foeTarget(target), riderNote(rider.damageType)),
       result: outcome,
       attacker: { kind: "enemy", id: attacker.id, name: attacker.displayName },
       turn,
@@ -167,8 +167,9 @@ export function resolveRowOnHit(
   if (rider.disease && !saved) {
     out.disease = `${target.displayName} is poisoned until the disease is cured; on a creature its save every 24 hours (${rider.disease.dice} off the maximum on a failure) is the GM's.`;
   }
-  if (rider.manual?.length) {
-    out.manual = `The server does not model this part of ${attack.name}; resolve it by hand: ${rider.manual.join(" ")}`;
+  const manual = manualNote(attack.name, rider, conditions.includes("unconscious"));
+  if (manual) {
+    out.manual = manual;
   }
   return Object.keys(out).length ? out : null;
 }

@@ -12,7 +12,8 @@
 // companion-tools.ts (each of them reaches those two).
 
 import { houndsWithoutQuarry } from "@/lib/dm/ar-ws-hound-quarry";
-import { rollCard } from "@/lib/dm/roll-card";
+import { wordedCard } from "@/lib/dm/roll-card";
+import { initiativeParts, nameTarget, sheetTarget } from "@/lib/roll-parts";
 import type { Campaign } from "@/lib/db/campaigns";
 import {
   createSheet,
@@ -182,10 +183,15 @@ function placeInFight(
     const casterInitiative = casterAt >= 0 ? encounter.order[casterAt].initiative : 0;
     // One roll for the group (SRD 5.1, Conjure Animals); a creature that
     // acts on its maker's turn goes right after the maker.
+    // The roll is filed under the first of them. One that came alone rolls
+    // under its own name, by its id, so its card names it once; several roll
+    // under the name of their kind, with how many roll as one, as a group of
+    // creatures does (encounter-spawn.ts).
+    const rolls = created.length > 1 ? initiativeParts(nameTarget("sheet", form.name), created.length) : initiativeParts(sheetTarget(created[0]));
     const initiative =
       mode !== "group" && casterAt >= 0
         ? casterInitiative
-        : rollCard(campaign, null, created[0].id, "initiative", `${form.name}: initiative`, d20Expression(mod(form.abilities.dex)), null).total;
+        : wordedCard(campaign, null, created[0].id, "initiative", rolls, d20Expression(mod(form.abilities.dex)), null).total;
     const entries: OrderEntry[] = created.map((sheet) => ({
       kind: "pc",
       characterId: sheet.id,

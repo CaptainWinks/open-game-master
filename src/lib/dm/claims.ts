@@ -7,11 +7,13 @@ import { getActiveEncounter, listEnemies, orderEntryId } from "@/lib/db/encounte
 import { budgetApplies } from "@/lib/dm/action-budget";
 import { listCastNpcs } from "@/lib/db/npcs";
 import { getSheetById } from "@/lib/db/sheets";
-import { playerWord, wordsThisTurn } from "@/lib/dm/player-word";
+import { justRested } from "@/lib/db/clock";
+import { turnClockMinutes } from "@/lib/db/clock-moves";
+import { isConditionNamed } from "@/lib/srd/feature-names";
+import { playerWord, sentMeanwhile, wordsThisTurn } from "@/lib/dm/player-word";
 import type { DmTurn } from "@/lib/db/dm-turns";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
-import { arcTextTimeoutMs } from "@/lib/model-client";
-import { requestUtilityMessage } from "@/lib/dm/model";
+import { askReader } from "@/lib/dm/reader-call";
 import { stripReasoningArtifacts } from "@/lib/story-prompt";
 import { SRD_SKILLS } from "@/lib/srd";
 import spellManifest from "@/lib/srd/manifest/spells.json";
@@ -22,9 +24,11 @@ import {
   type GuardMessage,
   type LiveState,
   type ResolvedOutcomes,
+  passedTime,
 } from "@/lib/dm/engine-boundary";
 import { hasQuotedLine, type Speaker } from "@/lib/dm/speech";
-import { textKey } from "@/lib/language/text-logic";
+import { soundsLikeCombatResult, textKey, words } from "@/lib/language/text-logic";
+import { turnEndInWords } from "@/lib/dm/turn-end-words-logic";
 import { mergedCallText } from "@/lib/dm/tool-merge-logic";
 import { bondRefs, exchangeWords, type ExchangeWords } from "@/lib/dm/story-moves";
 import {
@@ -41,6 +45,7 @@ import {
   type NarrationClaim,
   type PartRead,
   type ReaderGate,
+  type RitualReadingHint,
 } from "@/lib/dm/claims-logic";
 
 // The claims reader's rim: one utility-model call that reads a passage of
@@ -94,7 +99,17 @@ export function liveStateFor(campaignId: string): LiveState | null {
     ...(struck?.length ? { struck } : {}),
     // The party's fighters, so a blow the prose lands on one of them is
     // checked like a blow on an enemy (engine-boundary.ts unrolledBlowOn).
-    party: encounter.order.flatMap((entry) => (entry.kind === "pc" && entry.characterId ? [{ id: entry.characterId, name: entry.name }] : [])),
+    // With their hit points, so a drop the prose alone tells of one of them
+    // is ruled as an enemy's is (ruleClaims). A wild shape's hit points are
+    // the form's, not the sheet's: none are given for it.
+    party: encounter.order.flatMap((entry) => {
+      if (entry.kind !== "pc" || !entry.characterId) {
+        return [];
+      }
+      const sheet = getSheetById(entry.characterId);
+      const vitals = sheet && !sheet.wildShape ? { hp: sheet.currentHp, out: sheet.conditions.some((condition) => isConditionNamed(condition, "unconscious")) } : {};
+      return [{ id: entry.characterId, name: entry.name, ...vitals }];
+    }),
   };
 }
 
@@ -116,7 +131,7 @@ export function liveStateFor(campaignId: string): LiveState | null {
 // ("Jason (12) > The Sentry (12). It is your turn.") was read as handing the
 // turn on, the player's turn ended before they had one, and the enemies
 // went.
-export function turnOverFor(campaignId: string, turn: Pick<DmTurn, "resolvedCharacterIds" | "createdAt" | "conversation">): string | null {
+export function turnOverFor(campaignId: string, turn: Pick<DmTurn, "id" | "resolvedCharacterIds" | "createdAt" | "conversation">): string | null {
   const encounter = getActiveEncounter(campaignId);
   if (!encounter || !encounter.orderReady || encounter.kind === "scene") {
     return null;
@@ -130,6 +145,12 @@ export function turnOverFor(campaignId: string, turn: Pick<DmTurn, "resolvedChar
     return null;
   }
   if (encounter.createdAt >= turn.createdAt && !ruledFor(turn.conversation, sheet, OPENS_NO_TURN)) {
+    return null;
+  }
+  // A third (issue 1103): their player sent another move while this DM turn
+  // was running. The narration read the move before it and not this one, so
+  // the next reply answers it on a turn that is still theirs.
+  if (sentMeanwhile(campaignId, sheet.id, turn.id)) {
     return null;
   }
   // A player who chose to stay put and do nothing may have the turn handed
@@ -208,8 +229,15 @@ export async function readTurnEndInWords(
     return false;
   }
   const english = campaign.gameSettings.tableLanguage === "english";
+  // German, French and Spanish by their plain phrasings (turn-end-words-logic.ts),
+  // the reader for anything they leave open.
+  const decided = english ? null : turnEndInWords(text, campaign.gameSettings.tableLanguage);
+  if (decided !== null) {
+    return decided;
+  }
+  const walker = sheets.find((sheet) => sheet.id === characterId);
   if (english) {
-    if (englishEndsTurn(text)) {
+    if (englishEndsTurn(text, walker ? [walker.name, words(walker.name)[0] ?? ""] : [])) {
       return true;
     }
     if (englishKeepsTurn(text)) {
@@ -348,6 +376,9 @@ export async function readClaims(
     // The players' words this exchange, read for a bond beside the
     // narration (issue 641, src/lib/dm/story-moves.ts exchangeWords).
     words?: readonly ExchangeWords[];
+    ritual?: RitualReadingHint;
+    // Where the map has the party, for an arrival (issue 1315).
+    location?: string;
   },
 ): Promise<NarrationClaim[]> {
   if (!input.kinds.length || !input.text.trim()) {
@@ -389,12 +420,17 @@ export async function readClaims(
   const named = namedSpeakers(input.text, speakers);
   // A bond only of a passage that names someone tracked (issue 641).
   const bonds = input.kinds.includes("bond") ? bondRefs(campaign, input.sheets, input.text, input.words ?? [], Boolean(input.outcomes.liveFight)) : null;
-  const kinds = input.kinds.filter((kind) => (kind !== "speaker" || named.size > 0 || hasQuotedLine(input.text)) && (kind !== "bond" || bonds !== null));
+  const kinds = input.kinds.filter(
+    (kind) => (kind !== "speaker" || named.size > 0 || hasQuotedLine(input.text)) && (kind !== "bond" || bonds !== null) && (kind !== "arrived" || Boolean(input.location)),
+  );
   if (!kinds.length) {
     return [];
   }
   const reading = [
-    { role: "system" as const, content: readerSystem(SKILL_IDS, kinds.includes("speaker"), kinds.length > 1, bonds?.mode ?? null) },
+    {
+      role: "system" as const,
+      content: readerSystem(SKILL_IDS, kinds.includes("speaker"), kinds.length > 1, bonds?.mode ?? null, kinds.includes("settled"), kinds.includes("arrived"), kinds.includes("rested")),
+    },
     {
       role: "user" as const,
       content: renderReaderInput(
@@ -405,10 +441,12 @@ export async function readClaims(
           speakers: [...named].map(([ref, speaker]) => ({ ref, name: speaker.name, aliases: speaker.aliases })),
           spent,
           people: bonds ? [...bonds.people].map(([ref, name]) => ({ ref, name })) : [],
+          location: input.location,
         },
         input.text,
         input.heading,
         bonds?.words ?? "",
+        input.ritual,
       ),
     },
   ];
@@ -435,18 +473,12 @@ export async function readClaims(
     .digest("hex");
   let reply = rememberedReading(key);
   if (reply === null) {
-    const { message, error } = await requestUtilityMessage(campaign.settings, reading, {
-      meta: { task: "claims" },
-      timeoutMs: arcTextTimeoutMs(),
-      thinking: false,
-      temperature: 0,
-    });
-    if (error) {
+    reply = await askReader(campaign.settings, reading, { task: "claims" }, (text) => parseReaderReply(stripReasoningArtifacts(text)) !== null);
+    if (reply === null) {
       console.error(`[claims] ${input.label}: the reader call failed; the passage counts as claiming nothing`);
       input.onUnread?.();
       return [];
     }
-    reply = String(message?.content ?? "");
   }
   const raw = parseReaderReply(stripReasoningArtifacts(reply));
   // Only a reading that parsed is kept: an unreadable one is worth asking again.
@@ -471,6 +503,7 @@ export async function readClaims(
     spent: new Map(spent.map((spend) => [spend.ref, spend.characterId])),
     speakers: named,
     ...(bonds ? { companions: bonds.companions, people: bonds.people, words: input.words ?? [] } : {}),
+    ...(input.location ? { location: input.location } : {}),
   });
   if (process.env.DM_DEBUG) {
     console.log(`[dm-debug] claims ${input.label}: asked ${kinds.join(",")}; ${JSON.stringify(claims)}`);
@@ -508,17 +541,42 @@ export async function readReply(
   sheets: readonly CharacterSheet[],
   turn: Pick<DmTurn, "id" | "conversation" | "resolvedCharacterIds" | "createdAt">,
   text: string,
-  state: { inEncounter: boolean; encounterNudged: boolean; damageNudged: boolean; registering: readonly string[] },
+  // attempts: the turn can still send the narrator back to roll a deed its
+  // prose settled with no check (turn.ts, issue 1226). arrival: where the map
+  // has the party, while the turn can still send the narrator back to
+  // move_party for an arrival its prose told with no move (issue 1315).
+  // clock: the turn can still send it back to take_rest or pass_time for a
+  // rest or hours its prose told with no clock.
+  // endNudged: the one correction for a fight the prose ended is spent
+  // (turn.ts, issue 1316).
+  // fleeNudged: the same for a foe the prose ran off.
+  state: {
+    inEncounter: boolean;
+    encounterNudged: boolean;
+    endNudged?: boolean;
+    fleeNudged?: boolean;
+    damageNudged: boolean;
+    registering: readonly string[];
+    attempts?: boolean;
+    ritual?: RitualReadingHint;
+    arrival?: string;
+    clock?: boolean;
+  },
 ): Promise<PartRead & { outcomes: ResolvedOutcomes }> {
   const outcomes = guardOutcomes(turn.conversation, liveStateFor(campaign.id), campaign.gameSettings.tableLanguage);
   const kinds = claimKindsFor({
     ...guardGate(campaign, outcomes, sheets),
     rollAsk: true,
     fightStart: !state.inEncounter && !state.encounterNudged,
+    fightEnd: state.inEncounter && !state.endNudged,
+    foesFlee: state.inEncounter && !state.fleeNudged,
     unrolled: !state.damageNudged && !outcomes.damageNumbers.length,
     speech: hasQuotedLine(text),
     aside: true,
     turnOver: Boolean(turnOverFor(campaign.id, turn)),
+    attempts: !state.inEncounter && Boolean(state.attempts),
+    arrival: !state.inEncounter && Boolean(state.arrival),
+    clock: !state.inEncounter && Boolean(state.clock),
   });
   let unread = false;
   const claims = await readClaims(campaign, {
@@ -528,29 +586,56 @@ export async function readReply(
     outcomes,
     sheets,
     registering: state.registering,
+    ritual: state.ritual,
+    location: state.arrival,
     onUnread: () => {
       unread = true;
     },
     ...(kinds.includes("bond") ? { words: exchangeWords(campaign.id, sheets, turn.createdAt) } : {}),
   });
+  // The wide read can miss an otherwise explicit hit in a busy exchange.
+  // Give the same reader a narrow second pass only for possible combat
+  // claimed hits with no recorded success and no hit/miss in the first pass.
+  if (state.inEncounter && kinds.includes("hit") && ![...outcomes.attacks.values()].some((attack) => attack.anyHit)
+      && !claims.some((claim) => claim.kind === "hit" || claim.kind === "miss")) {
+    const sentences = text.split(/(?<=[.!?])\s+/u);
+    const index = sentences.findIndex((sentence) => soundsLikeCombatResult(sentence, campaign.gameSettings.tableLanguage));
+    if (index >= 0) {
+      // Keep the preceding sentence so references like "it" still have a target.
+      const passage = sentences.slice(Math.max(0, index - 1), index + 1).join(" ");
+      const blow = await readClaims(campaign, { label: `turn ${turn.id}`, text: passage, kinds: ["hit", "miss"], outcomes, sheets });
+      claims.push(...blow);
+    }
+  }
   return { kinds, claims, outcomes, ...(unread ? { unread: true } : {}) };
+}
+
+// The turn passed no hour on the clock, by a tool or otherwise, and the
+// party is not waking from a rest the clock has not moved on from: a rest or
+// hours told over it would be the prose's alone.
+export function clockStood(campaignId: string, sheets: readonly CharacterSheet[], turn: Pick<DmTurn, "id" | "conversation">): boolean {
+  return !passedTime(turn.conversation) && turnClockMinutes(campaignId, turn.id) < 60 && !sheets.some((sheet) => justRested(campaignId, sheet.id));
 }
 
 // The narrator's asides in prose no reply read covers and that goes to the
 // table as it is: the forced final call's and the rescue's after it
 // (src/lib/dm/turn.ts), a reroll's take (renarrate.ts) and a continuation
-// (continue-scene.ts). Asides alone are asked, since nothing else found
-// there could still run.
+// (continue-scene.ts). Asides are asked, since nothing else found there
+// could still run; and, for a take or a continuation of a turn that moved no
+// clock, the rests and hours it tells, which have no tools to make them
+// (claims-logic.ts withoutUntoldTime).
 export async function readAsides(
   campaign: Campaign,
   sheets: readonly CharacterSheet[],
   turn: Pick<DmTurn, "id" | "conversation">,
   text: string,
+  heldToClock = false,
 ): Promise<NarrationClaim[]> {
+  const clock = heldToClock && clockStood(campaign.id, sheets, turn);
   return readClaims(campaign, {
     label: `turn ${turn.id}`,
     text,
-    kinds: ["aside"],
+    kinds: clock ? ["aside", "rested", "elapsed"] : ["aside"],
     outcomes: guardOutcomes(turn.conversation, liveStateFor(campaign.id), campaign.gameSettings.tableLanguage),
     sheets,
   });

@@ -1,12 +1,15 @@
 import { currentUser, unauthorized } from "@/lib/auth";
 import { withBestEffort } from "@/lib/content/entry-labels";
 import { localizeItemEntryFr } from "@/lib/content/item-descriptions-fr";
+import { publicationCatalog } from "@/lib/content/publication-catalogs";
+import { bookLocaleOf as readerLocaleOf } from "@/lib/request-locale";
 import { catalogPrices } from "@/lib/characters/catalog";
 import { contentPackInstalled } from "@/lib/content/db";
 import { contentScopeFor, unadmittedNames } from "@/lib/content/scope";
 import { bundledItemRows, bundledSpellRows } from "@/lib/rulebook/catalog-rows";
 import { bundledGearRows } from "@/lib/workshop/bundled-gear-rows";
 import { bundledArchetypeRows, bundledBackgroundRows, bundledRaceRows, withMechanics } from "@/lib/workshop/catalog-mechanics";
+import { archetypesOfAnyClass } from "@/lib/workshop/archetype-start";
 import { hazardCatalog } from "@/lib/workshop/hazard-catalog";
 import {
   listArchetypes,
@@ -21,10 +24,11 @@ import {
   searchSpells,
   type ItemEntry,
 } from "@/lib/content";
-import { textKey } from "@/lib/language/text-logic";
+import { nearestFirst, textKey } from "@/lib/language/text-logic";
 import { srdNameFor } from "@/lib/dm/item-logic";
 import { withoutBonus } from "@/lib/srd/item-row";
 import { bundledClassRows } from "@/lib/workshop/class-catalog";
+import { servedFeatures } from "@/lib/workshop/feature-rows";
 import { bookLocaleOf, rulebookPage } from "@/lib/rulebook/book";
 
 export const runtime = "nodejs";
@@ -35,6 +39,7 @@ const ITEM_KINDS = new Set(["weapon", "armor", "gear", "magic_item"]);
 // GET /api/content/spells?q=fire&class=wizard&level=3
 // GET /api/content/items?q=rope&kind=gear
 // GET /api/content/archetypes?class=fighter
+// GET /api/content/features?q=aura
 //
 // `campaign=<id>`: the search a table makes, its homebrew read from whoever
 // runs it (src/lib/content/scope.ts); without it, the asker's own shelf.
@@ -62,6 +67,11 @@ export async function GET(
   const q = url.searchParams.get("q") ?? "";
   const limitRaw = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
   const offsetRaw = Number.parseInt(url.searchParams.get("offset") ?? "", 10);
+  // The language the reader picked (header, then the odm_locale cookie, then
+  // the server's language), as the Russian creature descriptions were chosen:
+  // the rulebook's resolver goes from the header straight to Accept-Language,
+  // which put Russian rows before a reader who had picked English.
+  const reader = publicationCatalog(readerLocaleOf(request));
   const mechanics = url.searchParams.get("mechanics") === "1";
   const base = {
     q,
@@ -82,7 +92,14 @@ export async function GET(
     return bundled.filter((row) => !filed.has(textKey(row.name)));
   };
 
+  // The bundled book's rows beside the search's own, as one list: the nearest
+  // find first (a spell by any name it is printed under), and the search's
+  // rows before the book's where they are as near.
+  const asOneList = (rows: unknown[]): unknown[] =>
+    nearestFirst(rows as Array<{ name: string; aliases?: string[] }>, q, (row) => [row.name, ...(row.aliases ?? [])]);
+
   let results: unknown[];
+  let anyClass = false;
   switch (kind) {
     case "spells": {
       const levelRaw = Number.parseInt(url.searchParams.get("level") ?? "", 10);
@@ -96,18 +113,22 @@ export async function GET(
         school: url.searchParams.get("school") ?? undefined,
         attack: url.searchParams.get("attack") === "1",
         exactLevel: url.searchParams.get("exact") === "1",
+        // `held=1` (the Hand's lookup of spells already on a sheet): an
+        // archived homebrew spell still casts (content findSpellByName keeps
+        // it), so its card is dealt too; it is only off new pickers.
+        includeArchived: url.searchParams.get("held") === "1",
       });
       // No pack: the bundled book's spells, whole, for the workshop to copy.
       // `book=1` (the rulebook's "start a copy"): the book's own rows beside
       // the pack's, for a page the pack files under no SRD row.
       if ((!packInstalled || fromBook) && mechanics) {
-        results = [...results, ...notFiled(results, bundledSpellRows(q)).slice(0, base.limit ?? 50)];
+        results = asOneList([...results, ...notFiled(results, bundledSpellRows(q)).slice(0, base.limit ?? 50)]);
       } else if (!packInstalled && url.searchParams.get("srd") === "1") {
         // `srd=1` (a picker that only names a spell, as a workshop species'
         // spells do, issue #833): with no pack the bundled book's spells
         // answer, so a bare server still offers the SRD's, not only the
         // author's homebrew.
-        results = [...results, ...notFiled(results, bundledSpellRows(q)).slice(0, base.limit ?? 50)];
+        results = asOneList([...results, ...notFiled(results, bundledSpellRows(q)).slice(0, base.limit ?? 50)]);
       }
       // `lite=1`: the names, levels and books a picker lists, without each
       // row's whole text, which a phone would download for nothing (the
@@ -153,7 +174,7 @@ export async function GET(
           ...(!itemKind || itemKind === "magic_item" ? bundledItemRows(q) : []),
           ...(itemKind === "magic_item" || packInstalled ? [] : bundledGearRows(q, itemKind)),
         ];
-        results = [...results, ...notFiled(results, bundled).slice(0, base.limit ?? 50)];
+        results = asOneList([...results, ...notFiled(results, bundled).slice(0, base.limit ?? 50)]);
       }
       if (bookLocaleOf(request) === "fr") {
         results = (results as Array<{ name: string; source?: "open5e" | "srd" | "homebrew"; data?: unknown }>).map((entry) => localizeItemEntryFr(entry));
@@ -191,7 +212,15 @@ export async function GET(
     }
     case "archetypes": {
       const classSlug = url.searchParams.get("class") ?? "";
-      results = classSlug ? listArchetypes(classSlug, base) : [];
+      // anyClass=1 (the workshop's "start from"): words typed find a
+      // subclass of any class, each row saying whose it is; with none typed
+      // the list is the chosen class's, as before (archetype-start.ts).
+      anyClass = url.searchParams.get("anyClass") === "1" && q.trim() !== "";
+      results = anyClass
+        ? archetypesOfAnyClass({ ...base, userIds: scope.userIds }, classSlug, !packInstalled && mechanics)
+        : classSlug
+          ? listArchetypes(classSlug, base)
+          : [];
       break;
     }
     case "monsters": {
@@ -206,10 +235,16 @@ export async function GET(
       // The table's own hazards, then the SRD's traps, poisons and diseases,
       // bundled (hazard-catalog.ts), so either can be started from.
       return Response.json({
-        results: [...searchHomebrewHazards(base), ...hazardCatalog(q)],
+        results: asOneList([...searchHomebrewHazards(base), ...hazardCatalog(q)]),
         packInstalled,
         unadmitted: unadmittedNames(scope, user.id, kind, q, url.searchParams.get("class") ?? ""),
       });
+    case "features":
+      // The class and subclass features the workshop's borrow box does not
+      // carry in the browser: the settings' classes, the pack's own
+      // subclasses and the table's workshop ones (feature-rows.ts).
+      const features = servedFeatures({ userIds: scope.userIds, q, limit: base.limit });
+      return Response.json({ results: reader ? await reader.features(features) : features, packInstalled });
     default:
       return Response.json({ error: "Unknown content kind." }, { status: 404 });
   }
@@ -221,23 +256,28 @@ export async function GET(
     // Artisan, a setting's Corpo Dropout) can be started from too, and with
     // no pack its races and subclasses.
     if (kind === "backgrounds") {
-      results = [...results, ...bundledBackgroundRows(q, results as Array<{ slug: string }>)];
+      results = asOneList([...results, ...bundledBackgroundRows(q, results as Array<{ slug: string }>)]);
     }
     if (kind === "races" && !packInstalled) {
-      results = [...results, ...bundledRaceRows(q, results as Array<{ name: string }>)];
+      results = asOneList([...results, ...bundledRaceRows(q, results as Array<{ name: string }>)]);
     }
-    if (kind === "archetypes" && !packInstalled) {
-      results = [...results, ...bundledArchetypeRows(url.searchParams.get("class") ?? "", q, results as Array<{ name: string }>)];
+    if (kind === "archetypes" && !packInstalled && !anyClass) {
+      results = asOneList([...results, ...bundledArchetypeRows(url.searchParams.get("class") ?? "", q, results as Array<{ name: string }>)]);
     }
     // The bundled classes, the SRD's and the settings', whole: a workshop
     // class starts from one with its features by level.
     if (kind === "classes") {
-      results = [...results, ...bundledClassRows(q, results as Array<{ name: string }>)];
+      results = asOneList([...results, ...bundledClassRows(q, results as Array<{ name: string }>)]);
     }
+  }
+  // An editor can request display fields alongside canonical mechanics.
+  const reading = url.searchParams.get("reading") === "1";
+  if (reader && (!mechanics || reading)) {
+    results = await reader.entries(kind, results, reading, mechanics);
   }
   // A row the engine plays from mechanics it read and nobody checked says
   // so (issue #570).
   const classSlug = url.searchParams.get("class") ?? undefined;
-  results = results.map((row) => withBestEffort(kind, row, { classSlug }));
-  return Response.json({ results, packInstalled, unadmitted: unadmittedNames(scope, user.id, kind, q, url.searchParams.get("class") ?? "") });
+  results = results.map((row) => withBestEffort(kind, row, { classSlug: (row as { classSlug?: string }).classSlug ?? classSlug }));
+  return Response.json({ results, packInstalled, unadmitted: unadmittedNames(scope, user.id, kind, q, anyClass ? "" : (classSlug ?? "")) });
 }

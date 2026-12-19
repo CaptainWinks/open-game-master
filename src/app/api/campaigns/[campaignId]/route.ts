@@ -1,7 +1,7 @@
 import { currentScene } from "@/lib/dm/sky";
 import { z } from "zod";
 import { capsFor, isErrorResponse, isLead, requireMember } from "@/lib/campaign-api";
-import { ADVENTURE_BEGINS_NOTE, CAMPAIGN_DIFFICULTIES } from "@/lib/campaign-types";
+import { ADVENTURE_BEGINS_NOTE, CAMPAIGN_DESCRIPTION_MAX, CAMPAIGN_DIFFICULTIES } from "@/lib/campaign-types";
 import { deleteCampaignWithFiles } from "@/lib/campaign-deletion";
 import { requestT } from "@/lib/request-locale";
 import {
@@ -41,7 +41,9 @@ import { speciesAtTable } from "@/lib/characters/species-rules";
 import { subclassExtrasAtTable } from "@/lib/db/subclass-extras";
 import { packClassTables } from "@/lib/classes/pack-class-registry";
 import { tableFeatsFrom } from "@/lib/db/table-feats";
+import { tableFeatureEffectsFrom } from "@/lib/db/table-uses";
 import { getDatabase } from "@/lib/db/core";
+import { campaignThemeLook } from "@/lib/db/custom-themes";
 import { requestDmTurn } from "@/lib/dm/loop";
 import { openPreStoryTies } from "@/lib/dm/known-before";
 import { hasHumanDm, isPrimaryDm, lobbyBlocker, narratorIsAi } from "@/lib/dm/viewer";
@@ -54,6 +56,8 @@ import { listUtilityCalls } from "@/lib/dm/call-tracker";
 import { listBlockedUserIds } from "@/lib/db/moderation";
 import { xCardRaised } from "@/lib/dm/safety";
 import { tableBreakOn } from "@/lib/dm/table-break";
+import { tableTimerOn } from "@/lib/dm/table-timer";
+import { curtainOn } from "@/lib/dm/table-curtain";
 import { sessionHoldOn } from "@/lib/dm/session-hold";
 import { latestEventOfType, publishPersisted, publishWithSeq } from "@/lib/events";
 import type { HandoutShown, TitleCard } from "@/lib/scene/state";
@@ -147,7 +151,7 @@ export async function GET(
     encounter: activePublicEncounter(campaignId, { enemyNumbers: caps.enemyNumbers }),
   });
   return Response.json({
-    campaign: publicCampaign(campaign),
+    campaign: { ...publicCampaign(campaign), customTheme: campaignThemeLook(campaign) },
     // A test fight's workshop (issue 553), for its way back there; null at
     // every other table.
     testFight: isPlaytest(campaign) ? testFightSource(campaign.id) : null,
@@ -192,6 +196,10 @@ export async function GET(
     packClasses: packClassTables(sheets.flatMap((sheet) => [sheet.class, ...(sheet.classes ?? []).map((entry) => entry.id)])),
     // The table's workshop feats: what each runs as, and its text.
     feats: Object.fromEntries(tableFeatsFrom(getDatabase(), campaignId)),
+    // And the standing effects of its workshop features and feats, so the
+    // sheet's AC, saves and defences add up in the browser as on the server
+    // (src/lib/srd/workshop-effects.ts).
+    featureEffects: Object.fromEntries(tableFeatureEffectsFrom(getDatabase(), campaignId)),
     // The character this user is playing when they have several (11.3).
     activeSheetId: getSheetForUser(campaignId, user.id)?.id ?? "",
     messages: record.messages,
@@ -239,6 +247,10 @@ export async function GET(
     safetyPause: safetyPauseOnTable(campaignId),
     // A table break: who paused and since when (src/lib/dm/table-break.ts).
     tableBreak: tableBreakOn(campaignId),
+    // The GM's table timer and standby screen (src/lib/dm/table-timer.ts,
+    // table-curtain.ts): published before this snapshot, so it is their way in.
+    tableTimer: tableTimerOn(campaignId),
+    curtain: curtainOn(campaignId),
     // Between sessions: which one ended, when and by whom
     // (src/lib/dm/session-hold.ts); null while the table plays.
     sessionHold: sessionHoldOn(campaignId),
@@ -259,7 +271,7 @@ export async function GET(
 const patchSchema = z.object({
   status: z.enum(["active", "ended"]).optional(),
   title: z.string().trim().min(1).max(80).optional(),
-  description: z.string().trim().max(500).optional(),
+  description: z.string().trim().max(CAMPAIGN_DESCRIPTION_MAX).optional(),
   theme: z.string().trim().max(120).optional(),
   maxPlayers: z.number().int().min(1).max(8).optional(),
   startingLevel: z.number().int().min(1).max(20).optional(),

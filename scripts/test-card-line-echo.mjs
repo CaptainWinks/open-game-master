@@ -82,6 +82,8 @@ const { unpaidCastPrompt } = await import("../src/lib/dm/slotless-cast-logic.ts"
 const { REPEATED_NARRATION_PROMPT, closingVarietyNote } = await import("../src/lib/dm/narration-tidy-logic.ts");
 const { RENARRATE_DIRECTIVE } = await import("../src/lib/dm/renarrate-logic.ts");
 const { buildPinnedMemoriesBlock } = await import("../src/lib/dm/pin-logic.ts");
+const { ADVENTURE_BEGINS_NOTE, OPENING_SCENE_CUE } = await import("../src/lib/campaign-types.ts");
+const { undoneLine } = await import("../src/lib/dm/refused-calls-logic.ts");
 
 // The draft as the table holds it: every piece the filter lets through, as
 // the reply arrives `size` characters at a time.
@@ -122,7 +124,7 @@ await test("The chronicle scroll and the title screen's glance never show a card
 // The other lines the server writes into the model's conversation, as it
 // writes them, each a line a model can copy back as its reply.
 const SERVER_LINES = [
-  "[Table note] The party is assembled and the adventure begins. Introduce the opening scene, set the premise, and give the party their first decision.",
+  `[Table note] ${ADVENTURE_BEGINS_NOTE} ${OPENING_SCENE_CUE}`,
   "[Kara | attempt] I swing at the goblin.",
   "[Authoritative direction from the party lead; weave it into the story now] A storm rolls in.",
   "[An offer was settled by the player's own answer; authoritative, and never to be offered or asked again] Kara took the ring.",
@@ -135,6 +137,7 @@ const SERVER_LINES = [
   intentCorrection(swing, HERO, "Kara"),
   unpaidCastPrompt({ caster: "Kara", casterId: HERO, spell: "Fire Bolt", quote: "flame leaps" }, "cast_at_enemy"),
   "[engine] pc_attack answered: the blow lands for 7.",
+  undoneLine([{ name: "use_resource", args: { characterId: HERO }, result: { error: "Kara has 0/1 Second Wind left.", refused: "rules" } }], [{ id: HERO, name: "Kara" }]),
 ];
 
 await test("Every other line of the server's a model copies back is cut as the card line is, with the ids it holds.", () => {
@@ -205,6 +208,11 @@ async function stage() {
 
 const attackCard = (enemy) => ({ card: "attack", targetKind: "enemy", targetId: enemy.id, targetName: enemy.displayName });
 const KARA_STORY = "Kara's longsword bites into the goblin's shield arm.";
+// Each turn below is told in its own words: a reply that is an earlier
+// passage word for word is a repeat, and is sent back
+// (narration-tidy-logic.ts repeatsEarlierNarration).
+const KARA_SECOND = "Kara's longsword comes down again on the goblin's shield arm.";
+const KARA_THIRD = "The goblin's shield arm buckles under Kara's third cut.";
 
 await test("A reply that is only the card line, copied back, is asked again, and the table reads the narration that follows.", async () => {
   const enemy = await stage();
@@ -221,7 +229,7 @@ await test("A reply that is only the card line, copied back, is asked again, and
 await test("A card line copied above the narration is cut, and the narration stands.", async () => {
   const enemy = await stage();
   const intent = attackCard(enemy);
-  model.script([reply({ text: `${describeIntent(intent, kara.id, { resolved: true })}\n\n${KARA_STORY}` })]);
+  model.script([reply({ text: `${describeIntent(intent, kara.id, { resolved: true })}\n\n${KARA_SECOND}` })]);
   const dm = await model.turn(world, "Kara attacks the goblin with her longsword.", kara.id, kara.userId, { intent });
   assert.equal(model.requests.length, 1, "one model call: the narration");
   assert.ok(dm, "the narration followed");
@@ -252,7 +260,7 @@ await test("A card line the reply streams never reaches the table's draft, and t
       sent.push(JSON.parse(/^data: (.+)$/m.exec(chunk)?.[1] ?? "{}").text);
     }
   });
-  model.script([reply({ text: `${describeIntent(intent, kara.id, { resolved: true })}\n\n${KARA_STORY}` })]);
+  model.script([reply({ text: `${describeIntent(intent, kara.id, { resolved: true })}\n\n${KARA_THIRD}` })]);
   let dm;
   try {
     dm = await model.turn(world, "Kara attacks the goblin with her longsword.", kara.id, kara.userId, { intent });
@@ -269,7 +277,7 @@ await test("A card line an older reply kept is not read back to the model as its
   const enemy = await stage();
   const [half] = tableNarrationParts([describeIntent(attackCard(enemy), kara.id)], [enemy.displayName], "english");
   messagesDb.insertCampaignMessage({ campaignId: world.campaignId, seq: campaignsDb.allocateSeq(world.campaignId), authorType: "dm", content: `${half}\n\n${KARA_STORY}` });
-  model.script([reply({ text: KARA_STORY })]);
+  model.script([reply({ text: "The goblin bares its teeth over the rim of its shield and gives no ground." })]);
   await model.turn(world, "Kara looks the goblin over.", kara.id, kara.userId);
   const said = model.requests[0].messages.filter((message) => message.role === "assistant").map((message) => String(message.content ?? "")).join("\n");
   assert.match(said, /shield arm/);

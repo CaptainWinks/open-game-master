@@ -9,6 +9,7 @@
 import path from "node:path";
 import type { DataType } from "@huggingface/transformers";
 import { serverEnv } from "./server-env.ts";
+import { sweepAbandonedParts } from "./embedding-cache.ts";
 import { embeddingModelFor, type EmbeddingModelChoice } from "./language/server-language.ts";
 import type { TableLanguage } from "./schemas/game-settings-options.ts";
 
@@ -114,23 +115,30 @@ type EmbedTask = { run: () => Promise<void>; dropped?: boolean };
 // embedder that never answered held the turn, and every turn after it,
 // forever). Background indexing waits as long as it takes.
 const FOREGROUND_EMBED_TIMEOUT_MS = 20_000;
-// One task holding the serial queue longer than this has hung; the queue
-// moves on and the embedder is treated as failed (the load backoff below).
+// One task holding the serial queue this long with nothing moving has hung;
+// the queue moves on and the embedder is treated as failed (the load backoff
+// below). A download still taking bytes is moving: declared hung on a slow
+// line, a second download started beside it after the backoff.
 const EMBED_TASK_CEILING_MS = 5 * 60_000;
+// However much is still moving, a task holds the queue no longer than this:
+// a line that trickles a chunk a minute keeps a download "moving" forever,
+// and every index batch and turn's search would wait behind it.
+const EMBED_TASK_MAX_MS = 60 * 60_000;
 
 declare global {
-  var __odmEmbedTimeouts: { foregroundMs: number; ceilingMs: number } | undefined;
+  var __odmEmbedTimeouts: { foregroundMs: number; ceilingMs: number; maxMs: number } | undefined;
 }
 
 function embedTimeouts() {
   return (globalThis.__odmEmbedTimeouts ??= {
     foregroundMs: FOREGROUND_EMBED_TIMEOUT_MS,
     ceilingMs: EMBED_TASK_CEILING_MS,
+    maxMs: EMBED_TASK_MAX_MS,
   });
 }
 
 // Tests run the deadlines fast.
-export function configureEmbedTimeouts(settings: { foregroundMs?: number; ceilingMs?: number }): void {
+export function configureEmbedTimeouts(settings: { foregroundMs?: number; ceilingMs?: number; maxMs?: number }): void {
   Object.assign(embedTimeouts(), Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined)));
 }
 
@@ -151,6 +159,11 @@ declare global {
   var __odmEmbedderPromise: Promise<Embedder> | undefined;
   var __odmEmbedderFailure: LoadFailure | undefined;
   var __odmEmbedTasks: { foreground: EmbedTask[]; background: EmbedTask[]; running: boolean } | undefined;
+  // When the model load last showed signs of life (a downloaded chunk).
+  var __odmEmbedderProgressAt: number | undefined;
+  // The load whose chunks count as that sign: one the queue gave up on may
+  // still be downloading, and its bytes must not keep a later task alive.
+  var __odmEmbedderLoad: object | undefined;
 }
 
 // bufferToVector reads a stored vector of any other size as "not indexed
@@ -163,11 +176,28 @@ export function checkEmbeddingDim(modelId: string, size: number): void {
   }
 }
 
-async function loadEmbedder(): Promise<Embedder> {
+// Bytes of one model file arriving, for npm run fetch-model to show.
+export type EmbedDownloadProgress = { file: string; loaded: number; total: number };
+
+async function loadEmbedder(onDownload?: (progress: EmbedDownloadProgress) => void): Promise<Embedder> {
   const { pipeline, env } = await import("@huggingface/transformers");
   env.cacheDir = path.join(/*turbopackIgnore: true*/ process.cwd(), "models", "embeddings");
+  sweepAbandonedParts(env.cacheDir);
   const { id, dtype } = embeddingModel();
-  const pipe = (await pipeline("feature-extraction", id, { dtype })) as unknown as Embedder;
+  const load = {};
+  globalThis.__odmEmbedderLoad = load;
+  globalThis.__odmEmbedderProgressAt = Date.now();
+  const pipe = (await pipeline("feature-extraction", id, {
+    dtype,
+    progress_callback: (info) => {
+      if (globalThis.__odmEmbedderLoad === load) {
+        globalThis.__odmEmbedderProgressAt = Date.now();
+      }
+      if (info.status === "progress") {
+        onDownload?.({ file: info.file, loaded: info.loaded, total: info.total });
+      }
+    },
+  })) as unknown as Embedder;
   const probe = await pipe(["probe"], { pooling: "mean", normalize: true });
   checkEmbeddingDim(id, probe.tolist()[0].length);
   return pipe;
@@ -220,6 +250,23 @@ function embedderPromise(now = Date.now()): Promise<Embedder> {
   ));
 }
 
+// The whole model download, however long it takes, for npm run fetch-model
+// and the backfill script (issue #1407: through embed() they had a turn's
+// 20 s, and a cold download died mid-file). Someone asked for this load, so
+// an earlier failure's backoff does not apply.
+export async function loadEmbeddingModel(onDownload?: (progress: EmbedDownloadProgress) => void): Promise<void> {
+  globalThis.__odmEmbedderFailure = undefined;
+  const loading = (globalThis.__odmEmbedderPromise ??= loadEmbedder(onDownload));
+  try {
+    await loading;
+  } catch (error) {
+    if (globalThis.__odmEmbedderPromise === loading) {
+      globalThis.__odmEmbedderPromise = undefined;
+    }
+    throw error;
+  }
+}
+
 function embedTasks() {
   return (globalThis.__odmEmbedTasks ??= { foreground: [], background: [], running: false });
 }
@@ -250,24 +297,41 @@ function pumpEmbedTasks() {
   };
   // A task that never settles (a model load that hung) would hold every
   // later embed behind it, in every campaign, for the life of the process.
-  const ceiling = setTimeout(() => {
-    console.error(
-      `[embeddings] an embed ran past ${Math.round(embedTimeouts().ceilingMs / 60_000)} minutes; the embedder is treated as failed and keyword search stands in until it loads again`,
-    );
-    globalThis.__odmEmbedderPromise = undefined;
-    const failures = (globalThis.__odmEmbedderFailure?.failures ?? 0) + 1;
-    globalThis.__odmEmbedderFailure = { at: Date.now(), failures, permanent: false, error: new Error("The embedding model stopped answering.") };
-    release();
-  }, embedTimeouts().ceilingMs);
-  ceiling.unref?.();
+  const { ceilingMs, maxMs } = embedTimeouts();
+  const started = Date.now();
+  let ceiling: ReturnType<typeof setTimeout> | undefined;
+  const watch = (delay: number) => {
+    ceiling = setTimeout(() => {
+      const still = Date.now() - (globalThis.__odmEmbedderProgressAt ?? 0);
+      const held = Date.now() - started;
+      if (still < ceilingMs && held < maxMs) {
+        watch(Math.min(ceilingMs - still, maxMs - held));
+        return;
+      }
+      console.error(
+        still < ceilingMs
+          ? `[embeddings] an embed held the queue for ${Math.round(maxMs / 60_000)} minutes while the model was still downloading; the embedder is treated as failed and keyword search stands in until it loads again`
+          : `[embeddings] an embed made no progress for ${Math.round(ceilingMs / 60_000)} minutes; the embedder is treated as failed and keyword search stands in until it loads again`,
+      );
+      globalThis.__odmEmbedderPromise = undefined;
+      globalThis.__odmEmbedderLoad = undefined;
+      const failures = (globalThis.__odmEmbedderFailure?.failures ?? 0) + 1;
+      globalThis.__odmEmbedderFailure = { at: Date.now(), failures, permanent: false, error: new Error("The embedding model stopped answering.") };
+      release();
+    }, delay);
+    ceiling.unref?.();
+  };
+  watch(ceilingMs);
   void next.run().finally(() => {
     clearTimeout(ceiling);
     release();
   });
 }
 
-// One task on the serial queue: the embedder over exactly these texts.
-function queueEmbed(texts: string[], background: boolean): Promise<Float32Array[]> {
+// One task on the serial queue: the embedder over exactly these texts. A
+// foreground task gives up at `deadline` (ms since the epoch), by default
+// the foreground budget from now.
+function queueEmbed(texts: string[], background: boolean, deadline?: number): Promise<Float32Array[]> {
   return new Promise<Float32Array[]>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const task: EmbedTask = {
@@ -285,10 +349,13 @@ function queueEmbed(texts: string[], background: boolean): Promise<Float32Array[
     };
     if (!background) {
       const ms = embedTimeouts().foregroundMs;
-      timer = setTimeout(() => {
-        task.dropped = true;
-        reject(new EmbedTimeout(ms));
-      }, ms);
+      timer = setTimeout(
+        () => {
+          task.dropped = true;
+          reject(new EmbedTimeout(ms));
+        },
+        deadline === undefined ? ms : Math.max(0, deadline - Date.now()),
+      );
       timer.unref?.();
     }
     embedTasks()[background ? "background" : "foreground"].push(task);
@@ -296,11 +363,30 @@ function queueEmbed(texts: string[], background: boolean): Promise<Float32Array[
   });
 }
 
-// Background indexing goes in batches this small, so a turn's query waits
-// behind at most one of them, never a whole re-index (the context audit's
-// F12: the queue puts the foreground first, but cannot stop a batch that has
-// already begun).
-export const BACKGROUND_EMBED_BATCH = 8;
+// Every embed runs in batches this small, a player's own included.
+// Background indexing needs them so a turn's query waits behind at most one,
+// never a whole re-index (the context audit's F12: the queue puts the
+// foreground first, but cannot stop a batch that has already begun). Every
+// call needs them because onnxruntime sizes its tensors by the whole batch:
+// in the desktop app's Electron, whose allocator traps on a request it cannot
+// place, 32 texts of 512 tokens killed the server outright (SIGTRAP), and 128
+// scene pieces, a chapter's worth handed over at once by the facts-on-file
+// ranking (fact-consolidation.ts), did the same on their second run. Batches
+// of 8 ran thousands of texts with memory flat.
+export const EMBED_BATCH = 8;
+
+// Embeds texts on the queue a batch at a time. A foreground call keeps the
+// one budget it had as a single embed, shared by its batches: a budget per
+// batch would let a chapter's 128 scene pieces hold the table on "writing
+// the chapter" for sixteen budgets instead of falling back to words.
+async function queueInBatches(texts: string[], background: boolean): Promise<Float32Array[]> {
+  const deadline = background ? undefined : Date.now() + embedTimeouts().foregroundMs;
+  const vectors: Float32Array[] = [];
+  for (let start = 0; start < texts.length; start += EMBED_BATCH) {
+    vectors.push(...(await queueEmbed(texts.slice(start, start + EMBED_BATCH), background, deadline)));
+  }
+  return vectors;
+}
 
 // A turn's query, search_lore's and recall's are often the same text twice
 // in a row (a retry, a resume, the scene line alone): its vector is kept, by
@@ -356,14 +442,10 @@ export async function embed(
     return [];
   }
   if (options.background) {
-    const vectors: Float32Array[] = [];
-    for (let start = 0; start < texts.length; start += BACKGROUND_EMBED_BATCH) {
-      vectors.push(...(await queueEmbed(texts.slice(start, start + BACKGROUND_EMBED_BATCH), true)));
-    }
-    return vectors;
+    return queueInBatches(texts, true);
   }
   if (!options.query || texts.length > QUERY_CACHE_TEXTS || texts.some((text) => text.length > QUERY_CACHE_CHARS)) {
-    return queueEmbed(texts, false);
+    return queueInBatches(texts, false);
   }
   const cache = queryVectors();
   const model = embeddingKey();

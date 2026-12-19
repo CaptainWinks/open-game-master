@@ -66,6 +66,7 @@ import { describeCastingTime, type SpellFacts } from "@/lib/srd/spell-facts";
 import { concentratesAtSlot } from "@/lib/srd/spell-duration";
 import { conditionTurnShape } from "@/lib/srd/condition-effects";
 import { canAct } from "@/lib/dm/can-act";
+import { companionQuestionRefusal, heldByCompanion } from "@/lib/dm/companion-question";
 import { heldTurnRefusal } from "@/lib/dm/held-turn";
 import { attacksAllowedFor, budgetFor, markReactionUsed, storeBudget } from "@/lib/dm/turn-budget";
 import { spellAuthorsFor } from "@/lib/dm/spell-authors";
@@ -76,6 +77,7 @@ import { beginHeldCasting, clearCompletedCasting, registerCastingCompletion } fr
 import {
   casterStateProblem,
   castComponents,
+  materialComponents,
   materialPlan,
   openCastOf,
   ritualProblem,
@@ -117,6 +119,8 @@ import { summonSlotProblem } from "@/lib/srd/summon-spells";
 import { spellSupportLine } from "@/lib/srd/spell-support";
 import { wardOnCast } from "@/lib/dm/arcane-ward";
 import { casterCost } from "@/lib/dm/spell-self";
+import { openPassage, passageCastProblem } from "@/lib/dm/magic-passage";
+import { noMarketHere } from "@/lib/dm/market-here";
 import { toolError, type ToolError, type ToolResult } from "@/lib/dm/tool-errors";
 import { textKey } from "@/lib/language/text-logic";
 import { holdsFeature, isConditionNamed } from "@/lib/srd/feature-names";
@@ -158,6 +162,9 @@ export type CastInput = {
   swapType?: string;
   // The dead character this casting returns to life (heal-spell.ts revive).
   revives?: string;
+  // The cast's own reason, which a travel spell reads for the plane or the
+  // place it names (src/lib/dm/magic-passage.ts).
+  reason?: string;
 };
 
 export type CastStoring = { ring: string; holderId: string };
@@ -400,6 +407,15 @@ export function castSpell(
   // War Caster's opportunity spell is a one-action spell cast with the
   // reaction (src/lib/dm/ar-wbf-feat-warcaster-logic.ts).
   const reactionTime = !input.storing && (facts?.castingTime === "reaction" || via === "reaction" || castsAsOpportunity(sheet.id));
+  // Answering a capability question should not start a companion's
+  // casting, even when it would be free. Their combat turns, reactions
+  // and a casting already in progress are not replies to a question.
+  if (turnId && sheet.isCompanion && !sheet.summon && !inFight && !completing && !reactionTime && !input.dryRun) {
+    const unasked = companionQuestionRefusal(campaign, turnId, sheet);
+    if (unasked) {
+      return unasked;
+    }
+  }
   // A summoning spell's creatures come through cast_buff (summon-cast.ts),
   // once its casting is done when that takes a minute in a fight.
   const summoning = via === "slot" && !input.dryRun && !input.storing && holdRounds === null ? summonSlotProblem(engine) : null;
@@ -480,6 +496,10 @@ export function castSpell(
       if (live) {
         itemCast = { ...itemCast, ...openItemShares(live, sheet, name, mech, facts, fromItem, input, via) };
       }
+      // A scroll of Teleport carries the party as a slot's casting does.
+      if (via === "slot" || via === "buff") {
+        itemCast = { ...itemCast, ...openPassage(campaign, sheet, engine, input.reason ?? "") };
+      }
       if (completing) {
         clearCompletedCasting(campaign, sheet.id);
       } else if (fromItem.storedIn && typeof facts?.castingTime === "number") {
@@ -534,7 +554,12 @@ export function castSpell(
   if (held) {
     // Their own list does not hold it, but a ring they carry might.
     const ring = storerHolding(sheet.equipment, name);
-    return ring ? { ...held, error: `${held.error} ${ring.name} holds it: use_item with spell casts it from there, then cast it with this tool.`, retry: true } : held;
+    if (ring) {
+      return { ...held, error: `${held.error} ${ring.name} holds it: use_item with spell casts it from there, then cast it with this tool.`, retry: true };
+    }
+    // Or a companion who offered it does (issue 1214, companion-question.ts).
+    const offered = turnId ? heldByCompanion(campaign, turnId, sheet, spell, facts, held) : null;
+    return offered ?? held;
   }
   // A spell an invocation or the race casts, which no class list holds
   // (src/lib/srd/granted-casts.ts): its own slot rule, level and counter.
@@ -584,7 +609,11 @@ export function castSpell(
   if (input.ritual && !completing) {
     const ritual = ritualProblem(sheet, spell, facts);
     if (ritual) {
-      return ritual;
+      // Only a named, rules-refused cast is a receipt. A capability question
+      // is gated before this, as are speculative/dry-run calls.
+      return !input.dryRun && !input.storing && via === "slot" && facts && "refused" in ritual && ritual.refused === "rules"
+        ? { ...ritual, ritualOutcome: { kind: "ritual-refused", casterId: sheet.id, caster: sheet.name, spell: facts.name } }
+        : ritual;
     }
   }
   // Every other tool resolves a spell's effect at once; a casting held across
@@ -597,9 +626,18 @@ export function castSpell(
   // raise dead, has the sole effect of restoring you to life (but not
   // undeath), the caster doesn't need material components to cast that
   // spell on you."
+  // A travel spell's own demands before anything is spent: Plane Shift's
+  // attuned rod, Find the Path's plane (src/lib/dm/magic-passage.ts).
+  const travelBar = input.storing || (via !== "slot" && via !== "buff") ? null : passageCastProblem(campaign, sheet, engine, input.reason ?? "");
+  if (travelBar) {
+    return travelBar;
+  }
+  // Out of a fight a missing component is bought, where something is sold
+  // (src/lib/dm/market-here.ts).
+  const noMarket = inFight || !materialComponents(castFacts).length ? null : noMarketHere(campaign.id);
   const material = input.revives && warriorOfTheGods(input.revives)
     ? ({ kind: "none" } as const)
-    : materialPlan(sheet, castFacts, { inFight, units: input.units, slotLevel: input.level ?? facts?.level ?? null });
+    : materialPlan(sheet, castFacts, { inFight, noMarket, units: input.units, slotLevel: input.level ?? facts?.level ?? null });
   if ("error" in material) {
     return material;
   }
@@ -951,8 +989,12 @@ export function castSpell(
     // Ten minutes longer than the spell's own casting time, unless Awakened
     // Spellbook's use of the day sped it.
     const minutes = (swift ? 0 : 10) + (typeof facts?.castingTime === "number" ? facts.castingTime : 0);
-    if (minutes > 0) {
-      advanceClock(campaign.id, minutes, "minutes");
+    const moved = minutes > 0 ? advanceClock(campaign.id, minutes, "minutes") : { minutes: 0 };
+    // A ritual whose effect cast_buff lays (Water Breathing, a familiar, an
+    // unseen servant) is as much a ritual done as one use_spell_slot casts:
+    // the tool that lays the effect hands this on with its own result.
+    if ((via === "slot" || via === "buff") && !input.storing && !inFight && !("error" in moved)) {
+      result.ritualOutcome = { kind: "ritual-completed", casterId: sheet.id, caster: sheet.name, spell: name, minutes: moved.minutes };
     }
     result.note = swift
       ? `${name} cast as a ritual: no slot spent. ${spendSwiftRitual(campaign, sheet.id)}${minutes > 0 ? ` ${minutes} minutes of casting; the clock moved on.` : ""}`
@@ -986,6 +1028,11 @@ export function castSpell(
   }
   // Contact Other Plane's toll on its caster (spell-self.ts).
   Object.assign(result, casterCost(campaign, sheet, engine, name));
+  // A travel spell leaves its passage for the next move_party, a ward or a
+  // sanctuary (src/lib/dm/magic-passage.ts).
+  if (!input.storing && (via === "slot" || via === "buff")) {
+    Object.assign(result, openPassage(campaign, sheet, engine, input.reason ?? ""));
+  }
   // An abjurer's Arcane Ward rises or recovers with an abjuration spell (arcane-ward.ts).
   Object.assign(result, wardOnCast(campaign, sheet.id, spellSchoolFor(name, authors), slotLevel ?? (facts?.level || null)));
   // Grasping Tentacles: casting the guarded spell gives temporary hit points

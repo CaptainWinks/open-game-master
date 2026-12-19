@@ -1,5 +1,5 @@
 import { capsFor, isErrorResponse, requireMember } from "@/lib/campaign-api";
-import { actingSheetFor } from "@/lib/character-seat";
+import { actingSheetFor, lentRefusal } from "@/lib/character-seat";
 import { dominatedRefusal } from "@/lib/dm/companion-command";
 import { getBattleMapForEncounter } from "@/lib/db/battle-maps";
 import { getActiveBoard } from "@/lib/db/encounters";
@@ -7,6 +7,7 @@ import { takeBack, undoableMove } from "@/lib/battlemap/move-undo";
 import { buildPlayerMapView } from "@/lib/battlemap/view";
 import { publishBattleMapUpdate } from "@/lib/dm/map-tools";
 import { refuseDuringBreak } from "@/lib/dm/table-break";
+import { requestT } from "@/lib/request-locale";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,7 +17,7 @@ export const dynamic = "force-dynamic";
 // the movement comes back, while nothing else has happened since. Like the
 // walk itself, this never wakes the DM.
 export async function POST(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ campaignId: string }> },
 ) {
   const { campaignId } = await params;
@@ -24,6 +25,7 @@ export async function POST(
   if (isErrorResponse(context)) {
     return context;
   }
+  const t = requestT(request);
   // Tokens stay where they stood while the table is on a break.
   const paused = refuseDuringBreak(campaignId);
   if (paused) {
@@ -32,9 +34,14 @@ export async function POST(
   const encounter = getActiveBoard(campaignId);
   const map = encounter ? getBattleMapForEncounter(encounter.id) : null;
   if (!encounter || !map) {
-    return Response.json({ error: "No active battle map." }, { status: 404 });
+    return Response.json({ error: t("No active battle map.") }, { status: 404 });
   }
   const sheet = actingSheetFor(campaignId, context.user.id, undefined, encounter);
+  // A character somebody plays for its own player is theirs to walk back.
+  const lent = lentRefusal(sheet, context.user.id);
+  if (lent) {
+    return Response.json({ error: lent }, { status: 409 });
+  }
   // A dominated character's walk is the GM's (companion-command.ts), so is
   // taking one back, as the move route refuses its player the walk.
   const held = sheet ? dominatedRefusal(campaignId, sheet) : null;
@@ -44,7 +51,7 @@ export async function POST(
   const step = sheet ? undoableMove(encounter, map.id, sheet.id) : null;
   if (!step) {
     return Response.json(
-      { error: "That move stands: something has happened since it was made, so it cannot be taken back." },
+      { error: t("That move stands: something has happened since it was made, so it cannot be taken back.") },
       { status: 409 },
     );
   }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { AlertTriangle, BookOpen, Copy, Info, Loader2, OctagonX, Trash2 } from "lucide-react";
 import { RulebookDialog } from "@/components/rulebook/RulebookDialog";
 import { ui } from "@/lib/ui";
@@ -9,7 +9,10 @@ import { KIND_GLYPHS } from "@/app/workshop/homebrew/HomebrewIcon";
 import { cn } from "@/lib/cn";
 import type { VariantRules } from "@/lib/rulesets/logic";
 import type { Finding } from "@/lib/rulesets/validate";
-import { CatalogStart } from "@/app/workshop/homebrew/CatalogStart";
+import { findingWords } from "@/lib/rulesets/finding-words";
+import { CatalogStart, CONTENT_KIND } from "@/app/workshop/homebrew/CatalogStart";
+import { PublishedReading, usePublishedReading } from "@/components/usePublishedReading";
+import type { CopiedFrom } from "@/app/workshop/homebrew/draft";
 import { TextArea, TextField } from "@/app/workshop/homebrew/fields";
 import { ItemFields } from "@/app/workshop/homebrew/ItemFields";
 import { OptionFields } from "@/app/workshop/homebrew/OptionFields";
@@ -23,6 +26,8 @@ import { CopySource } from "@/app/workshop/homebrew/CopySource";
 import dynamic from "next/dynamic";
 import { HOMEBREW_DESC_MAX } from "@/lib/schemas/homebrew";
 import { useT } from "@/lib/locale";
+import { SpeciesPictures } from "@/app/workshop/homebrew/SpeciesPictures";
+import { hostOffers, useCapabilities } from "@/lib/use-capabilities";
 
 // The class form and the catalog it borrows from load when a class is
 // opened, not with the workshop (scripts/bundle-budget.json).
@@ -73,6 +78,11 @@ export function HomebrewEditor({
   onDuplicate,
   onDelete,
   workshopClasses = [],
+  entryId = null,
+  campaignId,
+  ensureSaved,
+  onPicturesStored,
+  versions,
 }: {
   draft: HomebrewDraft;
   isNew: boolean;
@@ -89,8 +99,19 @@ export function HomebrewEditor({
   onDelete: () => void;
   // The author's own classes, for a subclass to sit under.
   workshopClasses?: Array<{ id: string; name: string; subclassLevel?: number }>;
+  // A species' faces (issue 1375): the stored entry, the workshop it is
+  // open in, a Keep that answers with the stored id, and word that a face
+  // was stored.
+  entryId?: string | null;
+  campaignId?: string;
+  ensureSaved?: () => Promise<string | null>;
+  onPicturesStored?: () => void;
+  // The way back to what it was before a save.
+  versions?: ReactNode;
 }) {
   const t = useT();
+  const sourceReading = usePublishedReading(CONTENT_KIND[draft.kind], draft.data.copiedFrom as CopiedFrom | undefined);
+  const pictures = hostOffers(useCapabilities(), "speciesPictures");
   const findings = draftFindings(draft, variantRules, isNew ? undefined : savedName);
   const refused = findings.some((finding) => finding.level === "error");
   const setData = (data: HomebrewDraft["data"]) => onDraft({ ...draft, data });
@@ -98,7 +119,7 @@ export function HomebrewEditor({
   const [reading, setReading] = useState<string | null>(null);
 
   return (
-    <div className="space-y-3">
+    <PublishedReading.Provider value={sourceReading}><div className="space-y-3">
       <div data-tour="homebrew-start">
         <SectionHead title={t("Start from the books")} glyph="tab-reference" />
         <CatalogStart
@@ -108,7 +129,7 @@ export function HomebrewEditor({
         />
       </div>
 
-      <CopySource kind={draft.kind} draft={draft} />
+      <CopySource kind={draft.kind} draft={draft} campaignId={campaignId} onDraft={onDraft} />
 
       <SectionHead title={({ "item": t("The item"), "spell": t("The spell"), "feat": t("The feat"), "background": t("The background"), "race": t("The species"), "class": t("The class"), "archetype": t("The subclass"), "hazard": t("The hazard") } as Record<string, string>)[draft.kind] ?? String(KIND_SINGULAR[draft.kind])} glyph={KIND_GLYPHS[draft.kind]} className="mb-0" />
       <TextField
@@ -118,6 +139,17 @@ export function HomebrewEditor({
         placeholder={t("What this {kind} is called", { kind: ({ "item": t("item"), "spell": t("spell"), "feat": t("feat"), "background": t("background"), "race": t("species"), "class": t("class"), "archetype": t("subclass"), "hazard": t("hazard") } as Record<string, string>)[draft.kind] ?? String(KIND_SINGULAR[draft.kind]) })}
         maxLength={80}
       />
+
+      {draft.kind === "race" && pictures && ensureSaved ? (
+        <SpeciesPictures
+          entryId={entryId}
+          data={draft.data}
+          campaignId={campaignId}
+          onData={setData}
+          ensureSaved={ensureSaved}
+          onStored={() => onPicturesStored?.()}
+        />
+      ) : null}
 
       {draft.kind === "item" ? <ItemFields data={draft.data} onChange={setData} /> : null}
       {draft.kind === "spell" ? <SpellFields data={draft.data} onChange={setData} workshopClasses={workshopClasses} /> : null}
@@ -129,13 +161,13 @@ export function HomebrewEditor({
 
       <TextArea
         label={t("Description")}
-        value={String(draft.data.desc ?? "")}
+        value={String(draft.data.desc ?? "")} readingPath="desc"
         onChange={(desc) => setData({ ...draft.data, desc })}
         maxLength={HOMEBREW_DESC_MAX}
         rows={draft.kind === "spell" ? 5 : 3}
         placeholder={
           draft.kind === "spell"
-            ? "Each creature in a 15-foot cone must make a Dexterity saving throw, taking 3d6 fire damage on a failed save, or half as much on a successful one."
+            ? t("Each creature in a 15-foot cone must make a Dexterity saving throw, taking 3d6 fire damage on a failed save, or half as much on a successful one.")
             : t("What it is, in the words the players will read.")
         }
         hint={
@@ -153,7 +185,7 @@ export function HomebrewEditor({
               <li key={index} className={cn("flex items-start gap-1.5 text-xs", className)}>
                 <Icon className="mt-0.5 size-3.5 shrink-0" />
                 <span>
-                  {finding.text}
+                  {findingWords(finding, t)}
                   {finding.page ? (
                     <button
                       type="button"
@@ -190,7 +222,7 @@ export function HomebrewEditor({
           className={ui.btnPrimary}
         >
           {busy ? <Loader2 className="size-4 animate-spin" /> : null}
-          {isNew ? t("Keep it") : t("Save", { context: "workshop.party.save" })}
+          {isNew ? t("Keep it", { context: "workshop.homebrew.save" }) : t("Save", { context: "workshop.party.save" })}
         </button>
         {!isNew ? (
           <>
@@ -210,10 +242,11 @@ export function HomebrewEditor({
             >
               <Trash2 className="size-3.5" /> {t("Forget it")}
             </button>
+            {versions}
           </>
         ) : null}
       </div>
-    </div>
+    </div></PublishedReading.Provider>
   );
 }
 

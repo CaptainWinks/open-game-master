@@ -26,6 +26,23 @@ const loaded = campaignReducer(INITIAL_CAMPAIGN_STATE, {
   payload: { lastSeq: 10, dmStatus: "idle" },
 });
 
+test("stream interruption warns the table without clearing or duplicating pending rolls", () => {
+  const pendingRolls = [{ id: "held-roll" }];
+  const before = campaignReducer(loaded, { type: "snapshot", payload: { lastSeq: 10, pendingRolls } });
+  assert.equal(before.streamInterrupted, false);
+  const interrupted = campaignReducer(before, { type: "streamInterrupted", interrupted: true });
+  assert.equal(interrupted.streamInterrupted, true);
+  assert.equal(interrupted.pendingRolls, pendingRolls);
+  assert.equal(interrupted.lastSeq, 10);
+  assert.equal(campaignReducer(interrupted, { type: "streamInterrupted", interrupted: true }), interrupted);
+  const probe = campaignReducer(interrupted, { type: "snapshot", payload: { lastSeq: 11, pendingRolls } });
+  assert.equal(probe.streamInterrupted, true, "a snapshot probe is not a reopened live stream");
+  const restored = campaignReducer(probe, { type: "streamInterrupted", interrupted: false });
+  assert.equal(restored.streamInterrupted, false);
+  assert.equal(restored.pendingRolls, pendingRolls);
+  assert.equal(restored.lastSeq, 11);
+});
+
 test("E1: a rolls refetch replaces the visible list", () => {
   const rolls = [{ id: "r1" }, { id: "r2" }];
   const next = campaignReducer(loaded, { type: "rolls", rolls });
@@ -236,6 +253,20 @@ test("a secret revealed to the party reads every seat's lore again (WF-10)", () 
   assert.deepEqual(EVENT_AUDIENCE.lore_updated, { kind: "table" });
   const next = campaignReducer(loaded, event("lore_updated", { at: 1 }));
   assert.equal(next.loreVersion, loaded.loreVersion + 1);
+});
+
+test("a realm's map changed reaches the seats viewing that realm, and a realm list change reaches every seat (issue 1352)", () => {
+  for (const type of ["region_updated", "realms_updated"]) {
+    assert.ok(STREAMED_EVENTS.includes(type), `${type} is not streamed`);
+    assert.deepEqual(EVENT_AUDIENCE[type], { kind: "table" }, `${type} reaches every seat`);
+  }
+  const painted = campaignReducer(loaded, event("region_updated", { realmId: "r_east" }));
+  assert.deepEqual(painted.regionVersions, { r_east: 1 });
+  const again = campaignReducer(painted, event("region_updated", { realmId: "r_east" }));
+  const home = campaignReducer(again, event("region_updated", { realmId: "" }));
+  assert.deepEqual(home.regionVersions, { r_east: 2, "": 1 }, "each realm counts its own changes; the home realm is the empty id");
+  const listed = campaignReducer(home, event("realms_updated", { at: 1 }));
+  assert.equal(listed.realmsVersion, home.realmsVersion + 1);
 });
 
 test("every table event the reducer handles is one the stream listens for", () => {

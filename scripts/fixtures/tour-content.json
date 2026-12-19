@@ -1,8 +1,8 @@
 {
   "table-player": {
     "version": 1,
-    "edition": 2,
-    "content": "39a12de9a3ca9ce0"
+    "edition": 3,
+    "content": "0694cc1cf57cd9ff"
   },
   "table-dm": {
     "version": 2,
@@ -60,6 +60,10 @@
   "workshop-lore": {
     "version": 2,
     "content": "cba4b4600efb3c7b"
+  },
+  "workshop-themes": {
+    "version": 1,
+    "content": "51273828580c6ebd"
   },
   "workshop-tables": {
     "version": 1,

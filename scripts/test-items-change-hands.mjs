@@ -55,6 +55,38 @@ await test("The read's message names its one kind, the packs by ref, the players
   assert.ok(!readerSystem(["stealth"], false).includes('"kind":"item"'));
 });
 
+// The live table of 2026-12-12: a relic only promised, a key set on a counter
+// and a lantern held out at a price were each read as the hero's gain, and
+// each sent the narrator back to grant what nobody had taken.
+await test("A gain and an amount of money are asked about once more, each on its own: has the character got it, have they parted with it.", () => {
+  const gain = { kind: "item", character: "j", name: "Jason", change: "gains", item: "lantern", quote: "holds the lantern out" };
+  const coin = { kind: "item", character: "j", name: "Jason", change: "loses", item: "2 sp", copper: 20, quote: "Two silver" };
+  assert.equal(logic.needsSecondLook(gain), true);
+  assert.equal(logic.needsSecondLook(coin), true);
+  assert.equal(logic.needsSecondLook({ ...coin, change: "gains" }), true);
+  assert.equal(logic.needsSecondLook({ ...gain, change: "gives", item: "Rations (1 day)", carried: true }), false, "a carried thing is held to the pack that holds it");
+  assert.equal(logic.needsSecondLook({ ...gain, change: "uses", item: "Potion of Healing", carried: true }), false);
+  const taken = logic.secondLookRequest({ ...gain, qty: 2 }, "Jason: What does he want for it?", "The pedlar holds the lantern out.");
+  assert.ok(taken.startsWith(logic.ITEM_LOOK_STARTS[0]), "the harness and the reader both know it by its first line");
+  assert.match(taken, /Say whether Jason has that thing in their keeping when the narration ends\./);
+  assert.match(taken, /\{"has":"yes"\|"no"\}/);
+  assert.match(taken, /Thing: 2 lantern\nCharacter: Jason\n\nPlayer's words:\n<<<\nJason: What does he want for it\?\n>>>\n\nNarration:\n<<<\nThe pedlar holds the lantern out\.\n>>>$/);
+  const paid = logic.secondLookRequest(coin, "", "\"Two silver, and it is yours.\"");
+  assert.ok(paid.startsWith(logic.ITEM_LOOK_STARTS[1]));
+  assert.match(paid, /Say whether Jason has parted with that money when the narration ends\./);
+  assert.match(paid, /\{"paid":"yes"\|"no"\}/);
+  assert.match(paid, /Money: 2 sp\nCharacter: Jason\n\nPlayer's words:\n<<<\n\(none\)\n>>>/);
+  // It rides the claims reader's prompt as the read does, so neither is a prompt of its own.
+  assert.ok(!readerSystem(["stealth"], false).includes("Ask: taken"));
+  assert.equal(logic.secondLookAnswer('{"has":"no"}'), false);
+  assert.equal(logic.secondLookAnswer('Here: {"has":"Yes"}'), true);
+  assert.equal(logic.secondLookAnswer('{"paid":"no"}'), false);
+  assert.equal(logic.secondLookAnswer('{"paid":true}'), true);
+  assert.equal(logic.secondLookAnswer('{"has":"maybe"}'), null, "an answer that is neither leaves the claim as it was read");
+  assert.equal(logic.secondLookAnswer('{"claims":[]}'), null);
+  assert.equal(logic.secondLookAnswer("not json"), null);
+});
+
 await test("A thing leaves only the pack that holds it, by its ref or its own name; a thing nobody carries is no claim, and money is read by its codes.", () => {
   const text = "Mira takes the ration and the three silver, and presses a soot-stained ledger into your hands.";
   const gives = read(text, [{ kind: "item", who: "j", change: "gives", item: "i1", said: true, quote: "Mira takes the ration" }]);
@@ -84,6 +116,15 @@ await test("A thing leaves only the pack that holds it, by its ref or its own na
   assert.equal(read(text, [{ kind: "item", who: "j", change: "gives", item: "i1", to: "mira", quote: "Mira takes the ration" }])[0].to, undefined);
   // A thing the world takes was never the player's word, whatever the reader ticked.
   assert.equal(read(text, [{ kind: "item", who: "j", change: "loses", item: "i1", said: true, quote: "Mira takes the ration" }])[0].said, undefined);
+  // A quote copied with a word changed still stands when most of it is the
+  // narration's, in a row: the claim keeps the narration's own sentence. A
+  // quote of a few stray words, or of words the narration never wrote, does not.
+  const relic = "\"The relic I mentioned is that little iron disk you just pulled out of that hidden panel. It is an old family heirloom.\"";
+  const disk = read(relic, [{ kind: "item", who: "j", change: "gains", item: "little iron disk", quote: "the little iron disk you just pulled out of that hidden panel" }]);
+  assert.deepEqual(disk.map((claim) => [claim.item, claim.quote]), [["little iron disk", "\"The relic I mentioned is that little iron disk you just pulled out of that hidden panel."]]);
+  assert.deepEqual(read(relic, [{ kind: "item", who: "j", change: "gains", item: "disk", quote: "you take the iron disk and pocket it" }]), []);
+  assert.deepEqual(read(relic, [{ kind: "item", who: "j", change: "gains", item: "disk", quote: "the iron disk" }]), []);
+  assert.equal(logic.standingQuote(relic, "that little iron disk"), "that little iron disk", "a quote that is there whole is kept as written");
   // A reply that is no reading at all is told apart from one that found nothing.
   assert.equal(logic.checkItemMoves("I could not say.", { ...CONTEXT, text }), null);
   assert.deepEqual(logic.checkItemMoves('{"claims":[]}', { ...CONTEXT, text }), []);
@@ -112,6 +153,30 @@ await test("A claim is recorded by a call of the turn that moved that thing that
   assert.equal(logic.unrecordedItems([given], [ok("handle_item", { characterId: "j", action: "equip", item: "Rations (1 day)" })]).length, 1);
   // The same hand-off read in two parts of the narration is one.
   assert.equal(logic.unrecordedItems([given, claim({ quote: "the ration is hers" })], []).length, 1);
+});
+
+// Audit of 2026-12-06, A8: a turn that called take_rest, travel, pass_time or
+// downtime counted every hand-off as recorded, so a letter given, a ring
+// gained and a potion drunk in the same telling were never asked about.
+await test("A rest, the road, hours passing and downtime answer only food or drink used; downtime also answers what it finished.", () => {
+  const letter = claim({ item: "Sealed letter", said: true, quote: "The captain takes the sealed letter" });
+  const ring = claim({ change: "gains", item: "silver signet ring", carried: undefined, quote: "presses a silver signet ring into your palm" });
+  const potion = claim({ change: "uses", item: "Potion of Healing", said: true, quote: "Jason drains the potion" });
+  const coin = claim({ item: "5 gp", copper: 500, carried: undefined, said: true, quote: "counts five gold into her hand" });
+  const ration = claim({ change: "uses", quote: "Jason eats by the fire" });
+  const water = claim({ change: "uses", item: "Waterskin", quote: "Jason drinks deep" });
+  const told = [letter, ring, potion, coin, ration, water];
+  for (const name of ["take_rest", "travel", "pass_time"]) {
+    assert.deepEqual(logic.unrecordedItems(told, [ok(name, {})]), [letter, ring, potion, coin], name);
+  }
+  assert.deepEqual(logic.unrecordedItems(told, [ok("downtime", {})]), [letter, potion, coin], "downtime hands over what it finished");
+  // A ration given away at a rest is a hand-off, not the night's meal.
+  assert.deepEqual(logic.unrecordedItems([claim({})], [ok("take_rest", {})]), [claim({})]);
+  // The sheet's own line says what is food, where its name does not: a caller with the sheets says so.
+  const stew = claim({ change: "uses", item: "Ragoût de voyage" });
+  assert.deepEqual(logic.unrecordedItems([stew], [ok("take_rest", {})]), [stew]);
+  assert.deepEqual(logic.unrecordedItems([stew], [ok("take_rest", {})], () => true), []);
+  assert.deepEqual(logic.unrecordedItems(told, [{ name: "travel", args: {}, result: { error: "x", retry: true } }]), told, "a refused call eats nothing");
 });
 
 await test("A gain is recorded by a grant under any name, one grant a gain, and money by coin moved the same way.", () => {
@@ -163,6 +228,50 @@ await test("The engine carries out only what the player's own words declared: a 
   assert.equal(logic.engineItemCall(paid, { ...input, said: "I pay the ferryman." }), null, "no amount of theirs");
   assert.equal(logic.engineItemCall({ ...paid, change: "loses" }, { ...input, said: "I walk on." }), null, "coin the world takes is the narrator's");
   assert.equal(logic.engineItemCall(paid, { ...input, said: "I pay the ferryman 5 gold.", purse: 300 }), null, "more than the purse holds");
+  // Play-test 2026-12-18 (Qwen3.6-35B, German table): "Sera hält Grom eine
+  // Goldmünze hin" was read as "5 gp", the ask's own example, and five gold
+  // left the purse. Digits the player wrote are the amount: a reading that
+  // names others is not carried out, however the reader filed it.
+  assert.equal(logic.engineItemCall({ ...paid, said: true }, { ...input, said: "I give the beggar 1 gold." }), null, "the player wrote 1, the reader 5");
+  assert.equal(logic.engineItemCall({ ...paid, said: true }, { ...input, said: "Sera gibt Grom 2 Goldmünzen." }), null);
+  const one = claim({ item: "1 gp", copper: 100, carried: undefined, said: true });
+  assert.deepEqual(logic.engineItemCall(one, { ...input, said: "I give the beggar 1 gold." })?.args.coins, "-1 gp");
+  // The reported reading itself: no digits in the player's words, and the
+  // reader's 5 gp named by nothing the player or the narration wrote.
+  const german = { ...input, language: "german", said: "Sera hält Grom eine Goldmünze hin." };
+  assert.equal(logic.engineItemCall({ ...paid, said: true, quote: "Grom nimmt die Münze." }, german), null, "eine Goldmünze is not 5 gp");
+  assert.deepEqual(logic.engineItemCall({ ...one, quote: "Grom nimmt die Münze." }, german)?.args.coins, "-1 gp", "one coin named alone is one coin");
+  // An amount written in words, in the table's language or English, or in
+  // the narration's quote as digits, is the amount.
+  assert.deepEqual(logic.engineItemCall({ ...paid, said: true, quote: "Grom nimmt das Gold." }, { ...german, said: "Sera gibt Grom fünf Goldmünzen." })?.args.coins, "-5 gp");
+  assert.deepEqual(logic.engineItemCall({ ...paid, said: true }, { ...input, said: "I pay the ferryman five gold." })?.args.coins, "-5 gp");
+  assert.deepEqual(logic.engineItemCall({ ...paid, said: true, quote: "He pockets the 5 gold." }, { ...input, said: "I pay the ferryman." })?.args.coins, "-5 gp");
+});
+
+test("the read asks for a coin counted from the words, never the example's amount", () => {
+  const asked = logic.itemRequest({ party: [{ ref: "j", name: "Jason" }], carried: [] }, "Sera hält Grom eine Goldmünze hin.", "Grom nimmt sie.");
+  assert.match(asked, /"a gold coin" is "1 gp"/, "a single coin has an amount of its own");
+  assert.match(asked, /do not say how much[^.]*leave the money out/i, "an amount the words never give is not guessed");
+});
+
+await test("Words that name a carried thing only to ask about it, or to keep it, declare nothing (audit 2026-12-06, B2).", () => {
+  const input = { said: "", language: "english", others: [{ id: "b", name: "Bram" }], receiverId: null, purse: 1200 };
+  const potion = claim({ change: "uses", item: "Potion of Healing" });
+  const dagger = claim({ item: "Dagger" });
+  // A question, as typed and as the Say box sends it, at any table.
+  assert.equal(logic.engineItemCall(potion, { ...input, said: "What does this healing potion do?" }), null);
+  assert.equal(logic.engineItemCall(dagger, { ...input, said: '"Tamsin, would you want my dagger?"' }), null);
+  assert.equal(logic.engineItemCall(claim({}), { ...input, said: "Does she want one of my rations?" }), null);
+  assert.equal(logic.engineItemCall(dagger, { ...input, language: "german", said: "„Tamsin, willst du meinen Dagger?“" }), null);
+  // Turned down, in English.
+  assert.equal(logic.engineItemCall(potion, { ...input, said: "I don't want to drink my healing potion yet." }), null);
+  assert.equal(logic.engineItemCall(dagger, { ...input, said: "I won't give her my dagger. I keep walking." }), null);
+  // Declared: the words still settle it, and so does the reader's reading of a question.
+  assert.equal(logic.engineItemCall(potion, { ...input, said: "I drink my healing potion." })?.name, "use_item");
+  assert.equal(logic.engineItemCall(claim({}), { ...input, said: "I hand her a ration." })?.name, "remove_item");
+  assert.equal(logic.engineItemCall(dagger, { ...input, said: "Do you want it?\nI hand her my dagger." })?.name, "remove_item", "a later line gives it");
+  assert.equal(logic.engineItemCall(potion, { ...input, said: "I can't wait any longer, so I drink my healing potion." })?.name, "use_item");
+  assert.equal(logic.engineItemCall({ ...dagger, said: true }, { ...input, said: "Want my dagger? Here." })?.name, "remove_item", "the reader read them giving it");
 });
 
 await test("The narrator is told what moved, which tool makes each real, and that it may answer nothing changed hands.", () => {
@@ -172,6 +281,28 @@ await test("The narrator is told what moved, which tool makes each real, and tha
   assert.match(prompt, /grant_item for a thing gained/);
   assert.match(prompt, /If nothing changed hands .* call no tool and give the same narration again/);
   assert.match(logic.itemNote([claim({ change: "gains", item: "soot-stained ledger", carried: undefined })]), /make it real now with grant_item; if it did not/);
+});
+
+// Issue 1317: a buy at a stall, told with no call, had its coin settled alone
+// ("Paid in the story") and its goods left to the narrator: the purse paid for
+// nothing, and under inventory approvals "Take 5 gp" was the only offer.
+await test("Coin paid beside goods gained, or goods handed over beside coin gained, is a trade: neither half is the engine's alone, and the GM is told purchase.", () => {
+  const paid = claim({ item: "5 gp", copper: 500, carried: undefined, said: true });
+  const wraps = claim({ change: "gains", item: "silverleaf wrap", qty: 2, carried: undefined });
+  const ration = claim({});
+  const earned = claim({ change: "gains", item: "3 sp", copper: 30, carried: undefined });
+  const bram = (entry) => ({ ...entry, character: "b", name: "Bram" });
+  assert.deepEqual([...logic.tradeHalves([paid, wraps])], [paid, wraps], "a buy");
+  assert.deepEqual([...logic.tradeHalves([ration, earned])], [ration, earned], "a sale");
+  assert.equal(logic.tradeHalves([{ ...paid, change: "loses" }, wraps]).size, 2, "coin the reader filed as lost is still the price");
+  // Coin alone, goods alone, or the halves on two characters: no trade.
+  assert.equal(logic.tradeHalves([paid]).size, 0);
+  assert.equal(logic.tradeHalves([wraps, ration]).size, 0);
+  assert.equal(logic.tradeHalves([paid, bram(wraps)]).size, 0);
+  assert.equal(logic.tradeHalves([bram(paid), bram(wraps), ration]).size, 2);
+  assert.match(logic.itemNote([paid, wraps]), /make it real now with purchase \(the goods and the coin in one call\); if it did not/);
+  assert.doesNotMatch(logic.itemNote([paid, wraps]), /modify_gold|grant_item/);
+  assert.match(logic.unrecordedItemsPrompt([paid, wraps]), /purchase for a sale or a buy, the goods and the coin in one call \(never grant_item or remove_item beside modify_gold\)/);
 });
 
 // ---- whole turns ----
@@ -270,6 +401,62 @@ await test("A narrator that answers nothing changed hands keeps its story, nothi
   assert.equal(notes().length, 0, "a note lasts one exchange");
 });
 
+await test("A thing only held out, which the second look says nobody took, sends the narrator nowhere and leaves no note; one it says was taken is granted as before.", async () => {
+  fresh();
+  const held = `The pedlar holds a brass lantern out across his tray. "Two silver, and it is yours," he says.${LONG}`;
+  const gains = { kind: "item", who: jason.id, change: "gains", item: "brass lantern", quote: "holds a brass lantern out across his tray" };
+  const price = { kind: "item", who: jason.id, change: "loses", item: "2 sp", quote: "Two silver, and it is yours" };
+  model.script([reply({ text: held })]);
+  model.items([[gains, price], [gains, price]]);
+  model.looks([false, false]);
+  const message = await model.turn(world, "What does he want for the lantern?", jason.id, jason.userId);
+  assert.equal(model.requests.length, 1, "one narrator call: nothing was sent back");
+  assert.ok(!asked().some((text) => /no tool moved this turn/.test(text)));
+  assert.match(message?.content ?? "", /holds a brass lantern out/);
+  assert.equal(pack("brass lantern"), 0);
+  assert.equal(world.sheet(jason.id).gold, 12, "and no price was paid");
+  assert.equal(notes().length, 0, "nothing is left for the GM to settle");
+  // Each was asked about once, alone, and the end of the turn asked nothing again.
+  const looks = model.lookRequests.map((body) => String(body.messages[1].content));
+  assert.equal(looks.length, 2);
+  assert.match(looks[0], /^Ask: taken\n[\s\S]*Thing: brass lantern\nCharacter: Jason\n\nPlayer's words:\n<<<\nJason: What does he want for the lantern\?\n>>>/);
+  assert.match(looks[1], /^Ask: paid\n[\s\S]*Money: 2 sp\nCharacter: Jason/);
+  assert.equal(String(model.lookRequests[0].messages[0].content), readerSystem((await import("../src/lib/srd/index.ts")).SRD_SKILLS.map((skill) => skill.id), false), "on the claims reader's own system prompt");
+  // The same passage with a look that says he took it: sent back, as ever.
+  fresh();
+  // (Told in words of its own: a passage that repeats an earlier one is sent
+  // back for that alone.)
+  const took = `A tinker on the road puts a dented brass lantern into your hands and waves your thanks away.${LONG}`;
+  const taken = { ...gains, quote: "puts a dented brass lantern into your hands" };
+  model.script([reply({ text: took }), reply({ calls: [call("grant_item", { characterId: jason.id, items: [{ item: "Brass Lantern", tags: [] }] })] }), reply({ text: took.replace("dented", "battered") })]);
+  model.items([[taken], [taken], [taken]]);
+  model.looks([true]);
+  await model.turn(world, "I hold out my hands.", jason.id, jason.userId);
+  assert.ok(asked().some((text) => /no tool moved this turn/.test(text) && /Jason gains brass lantern/.test(text)));
+  assert.equal(pack("Brass Lantern"), 1);
+  assert.equal(model.lookRequests.length, 1, "what a tool then recorded is not asked about again");
+});
+
+await test("The second look is asked only of what would send the narrator back: not of a thing a player's own words handed over, and a look that cannot be read leaves the claim standing.", async () => {
+  fresh();
+  const folded = `Mira folds the ration into her shawl with a nod, and for a moment the fire seems warmer.${LONG}`;
+  model.script([reply({ text: folded })]);
+  model.items([[given("Mira folds the ration into her shawl")], [given("Mira folds the ration into her shawl")]]);
+  model.looks([]);
+  await model.turn(world, "I hand her another of my rations.", jason.id, jason.userId);
+  assert.equal(pack("Rations (1 day)"), 9);
+  assert.equal(model.lookRequests.length, 0, "the pack and the player's words settled it");
+  fresh();
+  const held = `Mira holds a tarnished locket out over the embers, saying nothing at all.${LONG}`;
+  const gains = { kind: "item", who: jason.id, change: "gains", item: "tarnished locket", quote: "holds a tarnished locket out over the embers" };
+  model.script([reply({ text: held }), reply({ text: held })]);
+  model.items([[gains], [gains], [gains]]);
+  model.looks(["perhaps", "perhaps"]);
+  await model.turn(world, "What is that in her hand?", jason.id, jason.userId);
+  assert.equal(asked().filter((text) => /no tool moved this turn/.test(text)).length, 1, "the narrator is asked, as it was before there was a second look");
+  assert.equal(notes().length, 1);
+});
+
 await test("A reply held back for a thing it moved stands when the narrator then tells nothing, and the move is left as a note (issues 1097 and 1100 together).", async () => {
   fresh();
   const pressed = `Mira presses a sealed letter into your hands, its wax stamped with a heron.${LONG}`;
@@ -314,6 +501,42 @@ await test("Coin a player counts out and the story takes is paid from the purse;
   assert.ok(asked().some((text) => /Jason hands over Rations \(1 day\)/.test(text)));
 });
 
+// Issue 1317, as it was played: two wraps from a stall no list prices, five
+// gold for both. The engine paid the five gold itself and left the wraps;
+// the purchase the narrator tried was refused toward grant_item and
+// modify_gold. Now the narrator is sent back for the trade whole, and the
+// purchase that names what the wraps are and their price moves both.
+await test("Issue 1317: a stall's goods bought in prose alone are one purchase, coin and goods together, and the engine never pays for them alone.", async () => {
+  fresh();
+  const sold = `Bea takes your five gold and folds both silverleaf wraps into a scrap of linen for you.${LONG}`;
+  const paid = { kind: "item", who: jason.id, change: "gives", item: "5 gp", said: true, quote: "Bea takes your five gold" };
+  const wraps = { kind: "item", who: jason.id, change: "gains", item: "silverleaf wrap", qty: 2, quote: "folds both silverleaf wraps" };
+  const buy = (entry) => call("purchase", { characterId: jason.id, action: "buy", items: [{ item: "Silverleaf wrap", qty: 2, price: 2.5, ...entry }] });
+  model.script([reply({ text: sold }), reply({ calls: [buy({})] }), reply({ calls: [buy({ tags: [] })] }), reply({ text: sold.replace("scrap", "square") })]);
+  model.items([[paid, wraps], [paid, wraps], [paid, wraps], [paid, wraps]]);
+  await model.turn(world, "I buy both fresh silverleaf wraps from Bea for five gold in all, as agreed.", jason.id, jason.userId);
+  const sentBack = asked().find((text) => /no tool moved this turn/.test(text)) ?? "";
+  assert.match(sentBack, /Jason hands over 5 gp/, "the coin is the narrator's to settle, not paid by the engine alone");
+  assert.match(sentBack, /purchase for a sale or a buy, the goods and the coin in one call/);
+  const refusal = model.requests.flatMap((request) => request.messages).filter((message) => message.role === "tool").map((message) => String(message.content)).find((text) => /No item the game knows has that name/.test(text)) ?? "";
+  assert.match(refusal, /tags naming what it is \(tags \[\] when none fits\) and price, the gold each agreed, in this same purchase/, refusal);
+  assert.doesNotMatch(refusal, /modify_gold/, "never sent to split the coin from the goods");
+  assert.equal(world.sheet(jason.id).gold, 7, "five gold paid, once");
+  assert.equal(pack("Silverleaf wrap"), 2, "and both wraps in the pack");
+  assert.equal(notes().length, 0);
+});
+
+await test("A thing a player only asked about stays in the pack: the narrator is sent back for it, and the engine uses nothing up (audit 2026-12-06, B2).", async () => {
+  fresh();
+  const offered = `Mira takes the ration from your open hand and tucks it away beneath her furs.${LONG}`;
+  const claimed = { ...given("Mira takes the ration from your open hand"), said: false };
+  model.script([reply({ text: offered }), reply({ text: `Mira looks at the ration and shakes her head.${LONG}` })]);
+  model.items([[claimed], []]);
+  await model.turn(world, '"Mira, would you want one of my rations?"', jason.id, jason.userId);
+  assert.equal(pack("Rations (1 day)"), 10, "a ration left the pack on a question");
+  assert.ok(asked().some((text) => /Jason hands over Rations \(1 day\)/.test(text)), "the narrator was not asked whether it changed hands");
+});
+
 await test("With the table's outcome check off nothing is read, and nothing moves.", async () => {
   fresh();
   const off = await openWorld({ gameSettings: { ttsEnabled: false, narrationGuard: false } });
@@ -354,6 +577,54 @@ await test("In a fight the exchange is read only when a player's own words name 
   await kit.endFight();
 });
 
+// Audit of 2026-12-06, A9: in a fight the read ran only when the player's
+// words held every stem of the line's name, so "I drink my potion" beside a
+// Potion of Healing was never read, and the potion told as drunk stayed in
+// the pack.
+await test("In a fight a potion, a scroll or food is read on the head word of its name alone, and in the table's own name for it; a weapon or a rope still needs its whole name.", async () => {
+  for (const said of ["I drink my potion.", "I quaff the potion and keep fighting.", "I drink a health potion.", "I drink my healing potion."]) {
+    assert.equal(logic.wordsNameHead(said, "Potion of Healing", "english"), true, said);
+  }
+  assert.equal(logic.wordsNameHead("I read the scroll at the ogre.", "Spell Scroll (Identify)", "english"), true);
+  assert.equal(logic.wordsNameHead("I cast a spell at the ogre.", "Spell Scroll (Identify)", "english"), false, "the kind is the head word, not the word before it");
+  assert.equal(logic.wordsNameHead("I wolf down a ration.", "Rations (1 day)", "english"), true);
+  assert.equal(logic.wordsNameHead("Je bois ma potion.", "Potion de guérison", "french"), true);
+  assert.equal(logic.wordsNameHead("I heal myself.", "Potion of Healing", "english"), false);
+  assert.equal(logic.isUsedUp({ name: "Potion of Healing" }) && logic.isUsedUp({ name: "Spell Scroll" }) && logic.isUsedUp({ name: "Rations (1 day)" }), true);
+  assert.equal(logic.isUsedUp({ name: "Rope, hempen (50 feet)" }) || logic.isUsedUp({ name: "Longsword" }), false);
+
+  fresh();
+  await import("../src/lib/i18n/fr-catalog.ts");
+  const { itemsReadable } = await import("../src/lib/dm/item-claims.ts");
+  world.patch(jason.id, { currentHp: 12, equipment: [...world.sheet(jason.id).equipment, { name: "Potion of Healing", qty: 2 }, { name: "Rope, hempen (50 feet)", qty: 1 }] });
+  const kit = await combatKit(world);
+  await kit.fight(1);
+  const [goblin] = world.enemies();
+  kit.setEnemy(goblin.id, { maxHp: 200, currentHp: 200 });
+  kit.place(jason.id, 2, 2);
+  kit.place(goblin.id, 6, 2);
+  kit.giveTurn(jason.id);
+  const opens = (text, tableLanguage = "english") => {
+    const campaign = world.campaign();
+    return itemsReadable({ ...campaign, gameSettings: { ...campaign.gameSettings, tableLanguage } }, [world.sheet(jason.id)], [{ characterId: jason.id, name: "Jason", text }]);
+  };
+  assert.equal(opens("I grab the rope and hold on."), false, "a rope is no consumable: its whole name, as before");
+  assert.equal(opens("I swing my sword at it."), false);
+  assert.equal(opens("I drink my potion."), true);
+  assert.equal(opens("Je bois ma potion de guérison.", "french"), true, "the catalog's own name for the line");
+  assert.equal(opens("Je bois ma potion.", "french"), true);
+  assert.equal(opens("J'attaque le gobelin.", "french"), false);
+  // The whole turn: read, and drunk through use_item.
+  const drunk = { kind: "item", who: jason.id, change: "uses", item: "Potion of Healing", said: true, quote: "tips the red draught back" };
+  model.script([reply({ text: `Jason thumbs the stopper loose and tips the red draught back, and the cut along his ribs knits shut as the goblin circles.${LONG}` })]);
+  model.items([[drunk], [drunk]]);
+  await model.turn(world, "I drink my potion.", jason.id, jason.userId);
+  assert.ok(model.itemRequests.length >= 1, "the exchange was read");
+  assert.equal(pack("Potion of Healing"), 1, "one potion drunk");
+  assert.ok(world.sheet(jason.id).currentHp > 12, `healed (${world.sheet(jason.id).currentHp})`);
+  await kit.endFight();
+});
+
 await test("A connected agent program's narration is read the same way and told what it moved, never done for it.", async () => {
   fresh();
   const { readAgentNarration } = await import("../src/lib/dm/agent-turn.ts");
@@ -367,6 +638,101 @@ await test("A connected agent program's narration is read the same way and told 
   assert.equal(notes().length, 1);
   assert.match(notes()[0].fact, /Jason hands over Rations \(1 day\) .* make it real now with remove_item/);
 });
+
+// ---- a hand-off sent beside the roll that decides it (issue 1165) ----
+
+await test("A thing or coin sent in the same reply as a check, a social roll or a charming beat is held; beside a deed, an attack or nothing it runs.", () => {
+  const held = (calls) => [...logic.handOffsBesideRolls(calls).keys()];
+  const remove = { name: "remove_item", args: { item: "roher Stahlblock" } };
+  const gift = { name: "relationship_beat", args: { beat: "gift", subject: "Bram Quill" } };
+  assert.deepEqual(held([gift, remove]), [1], "the issue's reply: the gift's Persuasion roll decides it");
+  assert.deepEqual(held([remove, gift]), [0], "sent first, it is still sent before the result");
+  const roll = { name: "request_roll", args: { kind: "skill_check", skill: "sleight_of_hand" } };
+  assert.deepEqual(
+    held([roll, { name: "grant_item", args: { items: [{ item: "Silver key" }] } }, { name: "modify_gold", args: { coins: "-5 gp" } }, { name: "handle_item", args: { action: "hand", item: "Rope" } }, { name: "purchase", args: { action: "buy", item: "Rope" } }]),
+    [1, 2, 3, 4],
+  );
+  // What no roll turns down runs: a dagger thrown, a potion drunk, a deed that simply counts.
+  assert.deepEqual(held([roll, { name: "handle_item", args: { action: "drop", item: "Dagger" } }, { name: "use_item", args: { item: "Potion of Healing" } }]), []);
+  assert.deepEqual(held([{ name: "relationship_beat", args: { beat: "helped" } }, remove]), [], "a deed rolls nothing");
+  assert.deepEqual(held([{ name: "pc_attack", args: {} }, remove]), []);
+  assert.deepEqual(held([remove]), []);
+  const [error] = logic.handOffsBesideRolls([gift, remove]).values();
+  assert.equal(error.retry, true);
+  assert.match(error.error, /^Nothing changed: remove_item was sent in the same reply as relationship_beat, whose result decides whether this happens/);
+});
+
+// ---- a coin move sent beside a purchase (issue 1317) ----
+
+await test("A coin move sent in the same reply as a purchase for the same character is refused; for someone else it runs.", () => {
+  const held = (calls) => [...logic.coinBesidePurchases(calls).keys()];
+  // The live run's reply: the coin first, the purchase the forge refused after.
+  const pay = { name: "modify_gold", args: { characterId: "kara-id", delta: -5, coins: "5 gp" } };
+  const buy = { name: "purchase", args: { characterId: "kara-id", action: "buy", items: [{ item: "Silverleaf wrap", qty: 2 }], shop: "Hilda's Forge" } };
+  assert.deepEqual(held([pay, buy]), [0]);
+  assert.deepEqual(held([buy, pay]), [1], "sent after, it would pay twice");
+  assert.deepEqual(held([{ ...pay, args: { ...pay.args, characterId: "Kara" } }, { ...buy, args: { ...buy.args, characterId: " kara" } }]), [0], "by name as by id");
+  assert.deepEqual(held([{ ...pay, args: { ...pay.args, characterId: "brom-id" } }, buy]), [], "another character's coin");
+  assert.deepEqual(held([pay]), []);
+  assert.deepEqual(held([pay, { name: "grant_item", args: { characterId: "kara-id", item: "Rope" } }]), [], "a grant is not a purchase");
+  const [error] = logic.coinBesidePurchases([pay, buy]).values();
+  assert.equal(error.refused, "rules");
+  assert.match(error.error, /^Nothing changed: the purchase in this same reply moves this character's coin itself/);
+  assert.match(error.error, /never pay with modify_gold/);
+});
+
+{
+  const npcs = await import("../src/lib/db/npcs.ts");
+  await world.invoke("set_npc", { name: "Bram Quill", gender: "Male", location: "the forge" });
+  const BLOCK = "roher Stahlblock";
+  const withBlock = () => {
+    fresh();
+    world.patch(jason.id, { equipment: [...world.sheet(jason.id).equipment, { name: BLOCK, qty: 1 }] });
+  };
+  const offer = [call("relationship_beat", { characterId: jason.id, subject: "Bram Quill", beat: "gift", note: "Jason gives Bram a block of raw steel." }), call("remove_item", { characterId: jason.id, item: BLOCK })];
+  const results = () =>
+    model.requests
+      .flatMap((request) => request.messages)
+      .filter((message) => message.role === "tool")
+      .map((message) => String(message.content));
+
+  await test("Issue 1165: a gift sent beside its failed Persuasion roll stays in the pack, and the prose written before the dice never reaches the table.", async () => {
+    withBlock();
+    assert.ok(npcs.getNpcByName(world.campaignId, "Bram Quill"));
+    world.dice(1);
+    model.script([
+      reply({ text: `Bram beams and takes the block gladly.${LONG}`, calls: offer }),
+      reply({ text: `Bram turns the block over once and pushes it back across the anvil. "I've no need of it."${LONG}` }),
+    ]);
+    model.items([[], []]);
+    const message = await model.turn(world, "I give Bram my raw steel block as a token of respect.", jason.id, jason.userId);
+    world.clearDice();
+    assert.equal(pack(BLOCK), 1, "the block is still carried");
+    assert.ok(results().some((text) => /Nothing changed: remove_item was sent in the same reply as relationship_beat/.test(text)), results().join("\n").slice(0, 1200));
+    assert.match(message?.content ?? "", /pushes it back across the anvil/);
+    assert.doesNotMatch(message?.content ?? "", /takes the block gladly/, "the guess beside the roll was withheld");
+  });
+
+  await test("A gift the roll lands is taken once the narrator sends remove_item after the result, or, told without it, from the player's own words.", async () => {
+    withBlock();
+    world.dice(20);
+    model.script([reply({ calls: offer }), reply({ calls: [call("remove_item", { characterId: jason.id, item: BLOCK })] }), reply({ text: `Bram weighs the block in one hand and nods, setting it by the forge.${LONG}` })]);
+    model.items([[], []]);
+    await model.turn(world, "I give Bram my raw steel block as a token of respect.", jason.id, jason.userId);
+    world.clearDice();
+    assert.equal(pack(BLOCK), 0, "taken after the result");
+
+    withBlock();
+    world.dice(20);
+    const taken = { kind: "item", who: jason.id, change: "gives", item: BLOCK, said: true, quote: "slides it onto the shelf above his bellows" };
+    // (Told in words of its own: a passage that repeats an earlier one is sent back for that alone.)
+    model.script([reply({ calls: offer }), reply({ text: `Bram grunts his thanks and slides it onto the shelf above his bellows.${LONG}` })]);
+    model.items([[taken], [taken]]);
+    await model.turn(world, "I give Bram my raw steel block as a token of respect.", jason.id, jason.userId);
+    world.clearDice();
+    assert.equal(pack(BLOCK), 0, "the player gave it and the story took it: the engine records it");
+  });
+}
 
 model.close();
 await finish();

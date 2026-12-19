@@ -22,6 +22,7 @@
 // beside the damage type (resource-tools.ts, case "aoe", calls breathAugment):
 // one call, one breath, the ki paid only if the breath is breathed.
 
+import { featureParts, featureUsed, saveSaid } from "@/lib/roll-parts";
 import type { Campaign } from "@/lib/db/campaigns";
 import { getActiveEncounter, getEnemy, type Encounter, type EncounterEnemy } from "@/lib/db/encounters";
 import type { CharacterSheet, FullPatchSheetInput } from "@/lib/schemas/sheet";
@@ -33,7 +34,7 @@ import { layEnemyConditionInstance } from "@/lib/dm/enemy-condition-lay";
 import { rollEnemySave } from "@/lib/dm/forced-save";
 import { bindsWorthResisting } from "@/lib/dm/legendary-logic";
 import { holdsRow } from "@/lib/dm/mt-mr-turn";
-import { rollCard, sheetAttacker } from "@/lib/dm/roll-card";
+import { sheetAttacker, wordedCard } from "@/lib/dm/roll-card";
 import { foesOfSheet, resolveTargetFoe } from "@/lib/dm/sheet-foe";
 import { swallowCoverBetween } from "@/lib/dm/swallow";
 import type { ToolError } from "@/lib/dm/tool-errors";
@@ -95,14 +96,14 @@ function explosiveFury(ctx: SpendContext, targets: EncounterEnemy[], type: strin
   }
   const { sheet } = ctx;
   const dc = kiSaveDc(sheet);
-  const rolled = rollCard(ctx.campaign, ctx.turn, sheet.id, "damage", "Explosive Fury", "3d10", sheetAttacker(sheet)).total;
+  const rolled = wordedCard(ctx.campaign, ctx.turn, sheet.id, "damage", featureParts("Explosive Fury"), "3d10", sheetAttacker(sheet)).total;
   const lines: string[] = [];
   for (const target of targets) {
     const enemy = getEnemy(target.id) ?? target;
     const save = rollEnemySave(ctx.campaign.id, enemy, "dex", dc, {
       magical: true,
       origin: { ref: sheet.id },
-      record: { turn: ctx.turn ?? undefined, detail: `${enemy.displayName}: DEX save against Explosive Fury` },
+      record: { turn: ctx.turn ?? undefined, save: saveSaid("against", featureUsed("Explosive Fury")) },
     });
     if (save.success) {
       lines.push(`Explosive Fury: ${enemy.displayName} saves (DEX ${save.total} vs DC ${dc}) and takes nothing.`);
@@ -176,7 +177,7 @@ export function wyrmFrightens(campaign: Campaign, encounter: Encounter, enemyId:
       resist: bindsWorthResisting(["frightened"]),
       against: "frightened",
       origin: { ref: holder.id },
-      record: { detail: `${enemy.displayName}: WIS save against Aspect of the Wyrm` },
+      record: { save: saveSaid("against", featureUsed("Aspect of the Wyrm")) },
     });
     if (save.success) {
       lines.push(`Aspect of the Wyrm: ${enemy.displayName} holds its nerve (WIS ${save.total} vs DC ${dc}).`);

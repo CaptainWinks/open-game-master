@@ -8,8 +8,9 @@
 // is written; these only answer or roll.
 import { patchSheet, getSheetById } from "@/lib/db/sheets";
 import { publishPersisted } from "@/lib/events";
-import { rollCard } from "@/lib/dm/roll-card";
-import { diceFor, rollOwnDice } from "@/lib/dm/character-roll";
+import { wordedCard } from "@/lib/dm/roll-card";
+import { rollOwnDice } from "@/lib/dm/character-roll";
+import { dieParts, dieSaid, featureUsed, healedTarget, tempHpParts } from "@/lib/roll-parts";
 import type { SpendContext } from "@/lib/dm/authored-spend-effects";
 import type { SpendAction, SpendDoes } from "@/lib/srd/authored-effects-types";
 import { resolveFormula } from "@/lib/srd/authored-effects";
@@ -51,7 +52,7 @@ type Option = { does: SpendDoes; action?: SpendAction; afterWeaponHit?: boolean 
 // more faces than options wraps round, so every face lands on one.
 export function rollOption(ctx: SpendContext, does: Extract<SpendDoes, { kind: "variants" }>): { key: string; option: Option } {
   const keys = Object.keys(does.options);
-  const face = Math.max(1, Number(rollCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", `${ctx.spend.name}: its effect`, `1${does.roll ?? "d6"}`, null).total));
+  const face = Math.max(1, Number(wordedCard(ctx.campaign, ctx.turn, ctx.sheet.id, "custom", dieParts(dieSaid("its_effect", { from: featureUsed(ctx.spend.name) })), `1${does.roll ?? "d6"}`, null).total));
   const key = keys[(face - 1) % keys.length];
   return { key, option: does.options[key] };
 }
@@ -71,7 +72,7 @@ export function drinkerTempHp(ctx: SpendContext): string | null {
   }
   const dice = resolveFormula(rider.tempHp, ctx.held.level, ctx.mods);
   // The artificer's own dice (character-roll.ts rollOwnDice), whoever drinks.
-  const rolled = Math.max(1, Number(rollOwnDice(ctx.campaign, ctx.sheet, diceFor(`${rider.feature}: temporary hit points`, ctx.sheet, drinker), String(dice), { turn: ctx.turn }).total));
+  const rolled = Math.max(1, Number(rollOwnDice(ctx.campaign, ctx.sheet, tempHpParts(rider.feature, healedTarget(ctx.sheet, drinker)), String(dice), { turn: ctx.turn }).total));
   if (rolled <= drinker.tempHp) {
     return `${drinker.name} keeps their ${drinker.tempHp} temporary hit points (${rider.feature} rolled ${rolled}).`;
   }

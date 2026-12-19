@@ -96,7 +96,7 @@ export const CREATE_CHOICES: CreateChoice[] = [
     steps: [
       {
         id: "editor",
-        ways: ["blank", "draft"],
+        ways: ["blank", "copy", "draft"],
         system: "cast",
         prepare: "open-npc-editor",
         drafts: "story",
@@ -165,7 +165,7 @@ export const CREATE_CHOICES: CreateChoice[] = [
     steps: [
       {
         id: "open",
-        ways: ["blank"],
+        ways: ["blank", "copy"],
         system: "lore",
         prepare: "open-shop-editor",
       },
@@ -224,7 +224,7 @@ export const CREATE_CHOICES: CreateChoice[] = [
     steps: [
       {
         id: "editor",
-        ways: ["blank"],
+        ways: ["blank", "copy"],
         system: "encounters",
         prepare: "open-encounter-editor",
       },
@@ -236,7 +236,7 @@ export const CREATE_CHOICES: CreateChoice[] = [
     steps: [
       {
         id: "editor",
-        ways: ["blank", "draft"],
+        ways: ["blank", "copy", "draft"],
         system: "tables",
         prepare: "open-table-editor",
         drafts: "story",
@@ -251,6 +251,14 @@ export const CREATE_CHOICES: CreateChoice[] = [
         id: "portrait",
         ways: ["upload", "draft"],
         system: "cast",
+        drafts: "images",
+      },
+      {
+        // A workshop species' faces (issue 1375), on its own editor.
+        id: "species",
+        ways: ["upload", "draft"],
+        system: "homebrew",
+        prepare: "show-homebrew-kind:race",
         drafts: "images",
       },
       {
@@ -286,11 +294,11 @@ export function choiceLands(t: Translator, id: string): string {
 }
 
 export function stepLabel(t: Translator, choiceId: string, stepId: string): string {
-  return ({ "outline.draft": t("Draft a world from an idea"), "outline.extract": t("Extract from your notes"), "outline.entry": t("Start with one entry"), "npc.editor": t("Open the NPC editor"), "place.name": t("Name a new place"), "pc.build": t("Build a character"), "pc.pregen": t("A pregen for this party"), "creature.build": t("Build a monster"), "item.editor": t("Open the item editor"), "shop.open": t("Open a shop"), "spell.editor": t("Open the spell editor"), "option.editor": t("Open the option editor"), "region.open": t("Open the Region"), "map.make": t("Make a battle map"), "encounter.editor": t("Open the encounter editor"), "table.editor": t("Open the table editor"), "illustration.portrait": t("An NPC's portrait"), "illustration.atlas": t("A map of the world"), "illustration.backdrop": t("The Region's backdrop") } as Record<string, string>)[`${choiceId}.${stepId}`] ?? stepId;
+  return ({ "outline.draft": t("Draft a world from an idea"), "outline.extract": t("Extract from your notes"), "outline.entry": t("Start with one entry"), "npc.editor": t("Open the NPC editor"), "place.name": t("Name a new place"), "pc.build": t("Build a character"), "pc.pregen": t("A pregen for this party"), "creature.build": t("Build a monster"), "item.editor": t("Open the item editor"), "shop.open": t("Open a shop"), "spell.editor": t("Open the spell editor"), "option.editor": t("Open the option editor"), "region.open": t("Open the Region"), "map.make": t("Make a battle map"), "encounter.editor": t("Open the encounter editor"), "table.editor": t("Open the table editor"), "illustration.portrait": t("An NPC's portrait"), "illustration.species": t("A species' faces"), "illustration.atlas": t("A map of the world"), "illustration.backdrop": t("The Region's backdrop") } as Record<string, string>)[`${choiceId}.${stepId}`] ?? stepId;
 }
 
 export function stepDetail(t: Translator, choiceId: string, stepId: string): string {
-  return ({ "outline.draft": t("Write a line or two. A model drafts an outline of people, places, factions and lore, with a few creatures and items, each counted. You tick what to make; creatures and items are built and checked by the Bestiary and Homebrew."), "outline.extract": t("Paste notes and WorldForge lists who and what they name. You keep the ones you want; it does not invent what the notes leave out."), "outline.entry": t("A new World entry of any type, in the wiki."), "npc.editor": t("A new person in the Cast. Generate in the editor drafts one from a line."), "place.name": t("A place in the wiki, which the Region map can then pin."), "pc.build": t("The character builder. It saves to your library."), "pc.pregen": t("The Party tool: put one of your library's characters on this workshop's roster, or build a new one for it."), "creature.build": t("Name it and pick a starting CR, or start from a rulebook monster. From its stat block, give it a World entry; from that entry, add it to a fight."), "item.editor": t("A new item on your Homebrew shelf, or a copy of a rulebook one. Shops and inventories can offer it."), "shop.open": t("Name the shop, where it stands and who keeps it, then stock its shelf from the content pack or line by line."), "spell.editor": t("A new spell on your Homebrew shelf, or a copy of a rulebook one."), "option.editor": t("Starts on feats; the editor's kind picker has backgrounds, species and subclasses."), "region.open": t("Roll the terrain, place locations, and lay art behind it."), "map.make": t("Roll one, start blank, or bring in a drawing."), "encounter.editor": t("Pick monsters from your Bestiary or the rulebook, and a map to fight on."), "table.editor": t("Write the rows, or have them drafted from a line."), "illustration.portrait": t("Open the person in the Cast, then Add a face."), "illustration.atlas": t("An Atlas map in WorldForge: a picture with places pinned on it."), "illustration.backdrop": t("The art laid behind the Region map.") } as Record<string, string>)[`${choiceId}.${stepId}`] ?? "";
+  return ({ "outline.draft": t("Write a line or two. A model drafts an outline of people, places, factions and lore, with a few creatures and items, each counted. You tick what to make; creatures and items are built and checked by the Bestiary and Homebrew."), "outline.extract": t("Paste notes and WorldForge lists who and what they name. You keep the ones you want; it does not invent what the notes leave out."), "outline.entry": t("A new World entry of any type, in the wiki."), "npc.editor": t("A new person in the Cast, or a ready-made one to name and change."), "place.name": t("A place in the wiki, which the Region map can then pin."), "pc.build": t("The character builder. It saves to your library."), "pc.pregen": t("The Party tool: put one of your library's characters on this workshop's roster, or build a new one for it."), "creature.build": t("Name it and pick a starting CR, or start from a rulebook monster. From its stat block, give it a World entry; from that entry, add it to a fight."), "item.editor": t("A new item on your Homebrew shelf, or a copy of a rulebook one. Shops and inventories can offer it."), "shop.open": t("Name the shop, where it stands and who keeps it, then stock its shelf from the content pack or line by line, or open a ready-made one."), "spell.editor": t("A new spell on your Homebrew shelf, or a copy of a rulebook one."), "option.editor": t("Starts on feats; the editor's kind picker has backgrounds, species and subclasses."), "region.open": t("Roll the terrain, place locations, and lay art behind it."), "map.make": t("Roll one, start blank, or bring in a drawing."), "encounter.editor": t("Pick monsters from your Bestiary or the rulebook and a map to fight on, or start from a ready-made fight."), "table.editor": t("Write the rows, have them drafted from a line, or start from a ready-made table."), "illustration.portrait": t("Open the person in the Cast, then Add a face."), "illustration.species": t("Open the species on the Homebrew shelf, then Faces: upload or paint one for each look."), "illustration.atlas": t("An Atlas map in WorldForge: a picture with places pinned on it."), "illustration.backdrop": t("The art laid behind the Region map.") } as Record<string, string>)[`${choiceId}.${stepId}`] ?? "";
 }
 
 // The ways a step offers on this server: drafting only where its model is.

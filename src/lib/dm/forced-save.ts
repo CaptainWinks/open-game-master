@@ -9,7 +9,8 @@
 // in here; cast_at_player and cast_at_enemy are meant to.
 
 import { recordRoll } from "@/lib/dm/roll-record";
-import { saveParts, type RollParts, type RollPurpose } from "@/lib/roll-parts";
+import { foeTarget, forcedSaveParts, namedSave, saveParts, saveSaid, sheetTarget, type RollParts, type RollPurpose, type SaveSaid } from "@/lib/roll-parts";
+import { rollSentence } from "@/lib/roll-words";
 import { magnumOpusBinds } from "@/lib/dm/genre-gb-alchemy";
 import { ruinsInitiative } from "@/lib/dm/genre-gb-ruins";
 import { ashenHymnSources, explodedDie } from "@/lib/dm/genre-cc-a-saves";
@@ -343,6 +344,10 @@ export type SaveExtra = {
   // What a rule later asks of this save (src/lib/roll-parts.ts): the save
   // to keep concentration says so here, as a field, not in its words.
   purpose?: RollPurpose;
+  // The spell whose area forces the save, where the save's words name the
+  // area alone ("STR save vs area", aoe-characters.ts): Land's Stride reads
+  // it, so an enemy's Entangle cast over a druid is a save against Entangle.
+  area?: string;
 };
 
 export type SaveOrigin = { ref: string } | { at: { x: number; y: number } };
@@ -380,7 +385,9 @@ export function rollCharacterSave(
   stale: CharacterSheet,
   ability: SaveAbility,
   dc: number,
-  detail: string,
+  // The save's words, as its site says them in fields (issue #1064,
+  // src/lib/roll-parts.ts saveSaid): this door takes no sentence.
+  said: SaveSaid,
   // What the save resists, for the traits keyed to it (src/lib/dm/roll-about.ts).
   resists?: SaveAgainst,
   // The creature forcing the save, for the features that answer it
@@ -395,6 +402,9 @@ export function rollCharacterSave(
   extra?: SaveExtra,
 ): ForcedSave {
   const sheet = getSheetById(stale.id) ?? stale;
+  // The save is made into its parts once what a rule reads back of it is
+  // known (below). The rules here read what its site said in fields.
+  const wordedSave = (base: RollParts) => forcedSaveParts(base, said, said.named ? sheetTarget(sheet) : null);
   // Slayer's Counter's attack hit at the stop before this save
   // (slayers-counter-mark.ts): it succeeds with no roll.
   if (from && takeCounteredSave(sheet.id, from.id)) {
@@ -406,8 +416,12 @@ export function rollCharacterSave(
   // Diehard: advantage against what would exhaust them.
   const diehard = diehardSaveAdvantage(sheet, resists?.against);
   // Land's Stride: advantage against Entangle and its kind (mt-srd-druid.ts).
+  // A save to keep concentration names the area it is made in, and is not
+  // made against the plants: no trait keyed to what a save resists reads one
+  // (its sites hand no `resists`).
   // Nemesis Study: a save the detective's nemesis forces (genre-b-mystery-dossier.ts).
-  const claimed = claim ?? horrorCultSave(sheet, resists, from) ?? (diehard ? { advantage: "advantage" as const, reason: "Diehard: advantage against exhaustion" } : null) ?? nemesisClaim(campaign.id, sheet, from) ?? landsStrideClaim(sheet, detail);
+  const stride = extra?.purpose === "concentration" ? null : landsStrideClaim(sheet, extra?.area ? { name: extra.area } : said.from);
+  const claimed = claim ?? horrorCultSave(sheet, resists, from) ?? (diehard ? { advantage: "advantage" as const, reason: "Diehard: advantage against exhaustion" } : null) ?? nemesisClaim(campaign.id, sheet, from) ?? stride;
   const waits = heldDieWaits(sheet, dc);
   const resolved = resolveRollExpression(
     {
@@ -447,8 +461,9 @@ export function rollCharacterSave(
   // number may use it, and a failure waits on what they hold (Lucky, Bardic
   // Inspiration), all before the damage or the condition lands
   // (src/lib/dm/character-roll.ts).
-  const parts: RollParts = { ...resolved.parts, ...(extra?.purpose ? { purpose: extra.purpose } : {}) };
-  let outcome = rollCharacterD20(campaign, sheet, { kind: "saving_throw", tag: purpose, expression, detail: detail.slice(0, 200), parts, dc, throwIt: throwSave, adjust: floored, settle: settled });
+  const read: RollParts = { ...resolved.parts, ...(extra?.purpose ? { purpose: extra.purpose } : {}) };
+  const parts = wordedSave(read);
+  let outcome = rollCharacterD20(campaign, sheet, { kind: "saving_throw", tag: purpose, expression, parts, dc, throwIt: throwSave, adjust: floored, settle: settled });
   // A Chronal Shift a watching wizard set on this save (chronal-shift.ts).
   const shiftedBy = takeShift(campaign.id, purpose, outcome.total >= dc);
   const shiftLine = shiftedBy ? `${shiftedBy}'s Chronal Shift: rolled again (${outcome.total} became ` : null;
@@ -476,7 +491,6 @@ export function rollCharacterSave(
     characterId: sheet.id,
     requestedBy: "dm",
     kind: "saving_throw",
-    detail: detail.slice(0, 200),
     parts,
     dc,
     result: outcome,
@@ -552,7 +566,10 @@ export function rollEnemySave(
     channel?: boolean;
     advantage?: boolean;
     disadvantage?: boolean;
-    record?: { turn?: DmTurn; detail: string; purpose?: RollPurpose };
+    // Its words are what the site says of the save in fields (`save`,
+    // src/lib/roll-parts.ts saveSaid), with the creature named in front:
+    // the record takes no sentence.
+    record?: { turn?: DmTurn; purpose?: RollPurpose; save: SaveSaid };
     // The failed save would bind the creature (a condition that takes its
     // turn, its movement or its mind): a creature with Legendary Resistance
     // spends one and succeeds instead, as a DM running it would
@@ -578,6 +595,12 @@ export function rollEnemySave(
   if (options.origin && "ref" in options.origin) {
     beguilingBroken(campaignId, options.origin.ref, enemy.id);
   }
+  // What the record says of the save: parts that make its words, and the
+  // English sentence they make, for the note a failed save leaves
+  // (noteFailedSave).
+  const record = options.record;
+  const wordedSave = record ? forcedSaveParts(saveParts(ability, record.purpose), record.save, foeTarget(enemy)) : null;
+  const sentence = wordedSave ? rollSentence({ parts: wordedSave }) : null;
   // A character fighting the party, seen as a foe (sheet-foe.ts), saves as
   // the character it is: proficiency, auras, Bless and its dice card.
   const asSheet = isSheetFoe(enemy) ? getSheetById(enemy.id) : null;
@@ -590,7 +613,7 @@ export function rollEnemySave(
       asSheet,
       ability,
       dc,
-      options.record?.detail ?? `${asSheet.name}: ${ability.toUpperCase()} save`,
+      namedSave(record ? record.save : saveSaid("plain")),
       {
         ...(against ? { against } : {}),
         ...(options.magical ? { magical: true } : {}),
@@ -608,14 +631,14 @@ export function rollEnemySave(
     if (options.resist === true && spendLegendaryResistance(campaignId, enemy.id)) {
       return { success: true, total: null, autoFailed: false, legendaryResistance: true, notes: ["Legendary Resistance: the failed save becomes a success", ...derivation.notes] };
     }
-    noteFailedSave(campaignId, enemy.id, options.record?.detail ?? `${ability.toUpperCase()} save`);
+    noteFailedSave(campaignId, enemy.id, sentence ?? `${ability.toUpperCase()} save`);
     return { success: false, total: null, autoFailed: true, notes: derivation.notes };
   }
   // Magnum Opus: a construct cannot resist the machinist's capstone cast
   // (genre-gb-alchemy.ts). Legendary Resistance is resisting too.
   const opus = magnumOpusBinds(campaignId, enemy, options.magical === true);
   if (opus) {
-    noteFailedSave(campaignId, enemy.id, options.record?.detail ?? `${ability.toUpperCase()} save`);
+    noteFailedSave(campaignId, enemy.id, sentence ?? `${ability.toUpperCase()} save`);
     return { success: false, total: null, autoFailed: true, notes: [opus] };
   }
   const effect = effectOutcome(campaignId, { kind: "enemy", id: enemy.id }, "save");
@@ -668,19 +691,18 @@ export function rollEnemySave(
   // Convergent Future or Bend Luck a watcher set on this save: a success made
   // one less than the Difficulty Class, or a d4 taken off it.
   outcome = takeFate(campaignId, purpose, enemy.displayName, outcome, dc)?.outcome ?? outcome;
-  if (options.record) {
+  if (record && wordedSave) {
     recordRoll({
       campaignId,
       characterId: null,
       requestedBy: "dm",
       kind: "saving_throw",
-      detail: options.record.detail.slice(0, 200),
-      parts: saveParts(ability, options.record.purpose),
+      parts: wordedSave,
       dc,
       ...(advantage === "none" ? {} : { advantage }),
       result: outcome,
       visibility: "dm",
-      turn: options.record.turn,
+      turn: record.turn,
       // Thrown here, on the server's dice.
       landing: null,
       // Read on the turn's cards by the seats that may; no seat is sent it.
@@ -696,7 +718,7 @@ export function rollEnemySave(
   const made = !undone?.hard && outcome.total >= dc;
   const resisted = !made && !undone?.hard && options.resist === true && spendLegendaryResistance(campaignId, enemy.id);
   if (!made && !resisted) {
-    noteFailedSave(campaignId, enemy.id, options.record?.detail ?? `${ability.toUpperCase()} save`);
+    noteFailedSave(campaignId, enemy.id, sentence ?? `${ability.toUpperCase()} save`);
   }
   return {
     success: made || resisted,

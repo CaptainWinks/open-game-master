@@ -1,6 +1,6 @@
 "use client";
 
-import { Check, Loader2, Music, VolumeX } from "lucide-react";
+import { Check, Loader2, Music, Repeat1, VolumeX } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useAmbienceInstall } from "@/app/admin/useAmbienceInstall";
 import type { AmbienceAudio } from "@/app/campaigns/[campaignId]/useAmbienceAudio";
@@ -44,6 +44,12 @@ const LAYER_LABEL: Record<AmbienceLayerName, string> = { bed: "Room", music: "Mu
 // The layer's level slider, said whole ("Room level"), so French keeps its
 // elisions without composing.
 const LAYER_LEVEL: Record<AmbienceLayerName, string> = { bed: "Room level", music: "Music level" };
+// What Repeat keeps on each row, said whole for the same reason.
+const LAYER_REPEAT_HINT: Record<AmbienceLayerName, string> = {
+  bed: "Keep playing this room sound until the room changes. Next picks another, which then repeats.",
+  music: "Keep playing this song until the music changes. Next picks another, which then repeats.",
+};
+const LAYER_REPEAT_LABEL: Record<AmbienceLayerName, string> = { bed: "Repeat the room sound", music: "Repeat the song" };
 
 async function steer(t: T, campaignId: string, body: Record<string, unknown>): Promise<string | null> {
   try {
@@ -75,12 +81,19 @@ function LayerRow({ layer, ambience }: { layer: AmbienceLayerName; ambience: Amb
   const noFile = Boolean(cue) && !takes.length;
   const level = layer === "bed" ? ambience.bedLevel : ambience.musicLevel;
   const setLevel = layer === "bed" ? ambience.setBedLevel : ambience.setMusicLevel;
+  // Repeat only matters where there is another take to move on to: a cue
+  // with one take loops it already (issue 1262). Every shipped room has one
+  // take, so the Room row shows it only where a table added room takes.
+  const repeatOn = layer === "bed" ? ambience.bedRepeat : ambience.musicRepeat;
+  const setRepeat = layer === "bed" ? ambience.setBedRepeat : ambience.setMusicRepeat;
+  const canRepeat = takes.length > 1;
+  const repeating = canRepeat && repeatOn;
   return (
     <div className="sound-layer" data-playing={snapshot.playing ? "" : undefined}>
       <div className="flex items-center gap-3">
         <span className="sound-layer-art">
           {cue ? (
-            <GameIcon icon={{ kind: "glyph", key: `cue-${cue.id}` }} size="size-11" />
+            <GameIcon icon={{ kind: "glyph", key: `cue-${cue.glyph ?? cue.id}` }} size="size-11" />
           ) : (
             <GameIcon icon={{ kind: "glyph", key: "tab-ambience" }} size="size-11" className="opacity-40" />
           )}
@@ -99,12 +112,28 @@ function LayerRow({ layer, ambience }: { layer: AmbienceLayerName; ambience: Amb
             {noFile
               ? t("No audio for this cue on this server")
               : take
-                ? `${take.title}${takes.length > 1 ? ` · ${t("take {n} of {total}", { n: snapshot.take, total: takes.length })}` : ""}`
+                ? `${take.title}${takes.length > 1 ? ` · ${t("take {n} of {total}", { n: snapshot.take, total: takes.length })}` : ""}${repeating ? ` · ${t("on repeat")}` : ""}`
                 : cue
                   ? cue.blurb
                   : t("Nothing is playing here.")}
           </div>
         </div>
+        {canRepeat ? (
+          <Tooltip content={t(LAYER_REPEAT_HINT[layer])}>
+            <button
+              type="button"
+              onClick={() => setRepeat(!repeatOn)}
+              aria-pressed={repeatOn}
+              aria-label={t(LAYER_REPEAT_LABEL[layer])}
+              data-on={repeatOn ? "" : undefined}
+              className={cn(ui.btnSmall, repeatOn && "border-amber-500/70 bg-amber-400/10 text-amber-100")}
+            >
+              <Repeat1 className="size-4" aria-hidden="true" />
+              {/* The icon alone on a phone, where the word squeezed the song's name off the row. */}
+              <span className="sr-only sm:not-sr-only">{t("Repeat")}</span>
+            </button>
+          </Tooltip>
+        ) : null}
         {takes.length > 1 ? (
           <button type="button" onClick={() => ambience.skip(layer)} className={ui.btnSmall} aria-label={t("Next {layer} take", { layer: t(LAYER_LABEL[layer]).toLowerCase() })}>
             {t("Next")}
@@ -245,7 +274,7 @@ function Pickers({ ambience, steering }: { ambience: AmbienceAudio; steering: So
         {cues.map((cue) => (
           <CueTile
             key={cue.id}
-            glyph={`cue-${cue.id}`}
+            glyph={`cue-${cue.glyph ?? cue.id}`}
             label={t(cue.label)}
             on={tab !== "sting" && current === cue.id}
             available={Boolean(ambience.tracks[cue.id]?.length)}

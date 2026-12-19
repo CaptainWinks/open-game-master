@@ -14,7 +14,8 @@ import { board, holdTurn, nextTurn as nextZoneTurn } from "./lib/enforce-zones.m
 
 const { test, finish } = suite("test-enforce-damage-cards");
 const { listRecentRolls } = await import("../src/lib/db/rolls.ts");
-const { rollCard } = await import("../src/lib/dm/roll-card.ts");
+const { sheetAttacker, wordedCard } = await import("../src/lib/dm/roll-card.ts");
+const { featureParts, nameTarget } = await import("../src/lib/roll-parts.ts");
 
 const snapshot = (world) => new Set(listRecentRolls(world.campaignId, 200).map((roll) => roll.id));
 const cardsSince = (world, before) =>
@@ -157,6 +158,30 @@ await test("Bestow Curse: the extra necrotic when the curser's spell harms the c
   assert.deepEqual(burn[0].attacker, asSheet(world, cleric.id));
   assert.equal(burn[0].detail, `Bestow Curse vs ${goblin.displayName}`);
   assert.equal(burn[0].total, 3);
+});
+
+// At a live table of 2026-12-12 a Sacred Flame the target saved against still
+// showed a damage card of 6 beside "takes no damage".
+await test("A save that stops all of a spell's damage throws no damage dice: no card for a Sacred Flame the target saved against, one for the failure.", async () => {
+  const { world, sheets: [cleric], enemies: [goblin] } = await table([caster("cleric", "wis", [], ["Sacred Flame"])]);
+  const { freshTurn } = await import("./lib/enforce-spells.mjs");
+  let before = snapshot(world);
+  // Its DEX save alone: a natural 20 saves.
+  world.dice(20);
+  const saved = await world.invoke("cast_at_enemy", { characterId: cleric.id, targetEnemyId: goblin.id, spell: "Sacred Flame", saveAbility: "dex" });
+  assert.equal(world.clearDice(), 0, "the save was not rolled");
+  assert.equal(saved.ok, true, saved.error);
+  assert.deepEqual([saved.result.saved, saved.result.damage], [true, 0]);
+  assert.deepEqual(cardsSince(world, before), [], "a damage card for dice that landed on nobody");
+  await freshTurn(world);
+  before = snapshot(world);
+  // The save failed on a 1, then Sacred Flame's 2d8 at 9th level.
+  world.dice(1, 5, 5);
+  const failed = await world.invoke("cast_at_enemy", { characterId: cleric.id, targetEnemyId: goblin.id, spell: "Sacred Flame", saveAbility: "dex" });
+  assert.equal(world.clearDice(), 0, "the damage was not rolled");
+  assert.equal(failed.ok, true, failed.error);
+  assert.deepEqual([failed.result.saved, failed.result.damage], [false, 10]);
+  assert.equal(cardsSince(world, before).length, 1);
 });
 
 // ---- costs paid in the caster's own hit points ----
@@ -328,10 +353,11 @@ await test("Mirror Image: the d20 that decides whether a duplicate is struck is 
 await test("A flat amount rolls no dice and stores no card; dice always do.", async () => {
   const { world, sheets: [fighter] } = await table([FIGHTER]);
   const before = snapshot(world);
-  assert.equal(rollCard(world.campaign(), null, fighter.id, "damage", "Aura of Conquest vs Goblin", "5", null).total, 5);
+  const aura = featureParts("Aura of Conquest", nameTarget("enemy", "Goblin"));
+  assert.equal(wordedCard(world.campaign(), null, fighter.id, "damage", aura, "5", sheetAttacker(fighter)).total, 5);
   assert.equal(cardsSince(world, before).length, 0, "a flat 5 was carded");
   world.dice(3);
-  rollCard(world.campaign(), null, fighter.id, "damage", "Aura vs Goblin", "1d4", null);
+  wordedCard(world.campaign(), null, fighter.id, "damage", aura, "1d4", sheetAttacker(fighter));
   world.clearDice();
   assert.equal(cardsSince(world, before).length, 1);
 });

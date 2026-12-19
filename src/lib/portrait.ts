@@ -16,12 +16,14 @@ import { presetFor } from "@/lib/worlds/preset";
 import { configuredDefaultStorySettings } from "@/lib/runtime-defaults";
 import type { CharacterSheet, SheetAttachment } from "@/lib/schemas/sheet";
 import { recordMediaFile } from "@/lib/media-access";
-import { homebrewLabel } from "@/lib/db/homebrew";
+import { getAuthorsHomebrew, getHomebrew, homebrewLabel, setSpeciesPicture, tableAuthors } from "@/lib/db/homebrew";
+import { homebrewSpeciesId, type SpeciesLook } from "@/lib/homebrew/species-pictures-logic";
 import { serverSpeciesName } from "@/lib/characters/species-rules";
 import { workshopClassName } from "@/lib/classes/workshop-registry";
 import { ancestryOf, findDraconicAncestry } from "@/lib/srd/racial-grants";
 import { npcRoleLabel } from "@/lib/placeholders";
-import { characterPortraitPrompt, idWords, npcPortraitPrompt, type CharacterLook } from "@/lib/portrait-prompt";
+import { characterPortraitPrompt, idWords, npcPortraitPrompt, speciesPortraitPrompt, type CharacterLook, type SpeciesSubject } from "@/lib/portrait-prompt";
+import { portraitDirection, type PortraitDirection } from "@/lib/art-direction";
 import { raceWords } from "@/lib/npc-race";
 
 // One-shot portrait render at character creation. Status lives in memory
@@ -44,21 +46,53 @@ export function portraitStatus(characterId: string): PortraitState | null {
   return statusMap().get(characterId) ?? null;
 }
 
+// The table a face is painted for: its art style and world (issue 1237,
+// src/lib/art-direction.ts portraitDirection), and its language, which the
+// words are rewritten from.
+export type PortraitTable = Pick<Campaign, "id" | "settings" | "gameSettings" | "theme">;
+
+function faceDirection(campaign: PortraitTable) {
+  return portraitDirection(campaign.settings, presetFor(campaign.gameSettings), campaign.theme);
+}
+
+// The look goes to the English rewrite with the job's words only when it
+// holds the table's own (its typed style, its theme); the rest is English.
+function lookToRewrite(direction: PortraitDirection): string {
+  return direction.typed ? direction.style : "";
+}
+
+function lookFrom(direction: PortraitDirection, rewritten: string): string {
+  return direction.typed ? rewritten : direction.style;
+}
+
 // A dragonborn's dragon in a word: the builder's choice, or on a campaign
 // sheet (which keeps no racial choices) the race feature that choice wrote.
 function dragonOf(choice: string | undefined, features: ReadonlyArray<{ name: string }> = []): string | undefined {
   return (findDraconicAncestry(choice) ?? ancestryOf([...features]))?.id;
 }
 
+// What a workshop species' people look like, in its author's words (issue
+// 1375), when one of these authors keeps it; "" for any other race.
+function speciesLooksOf(race: string, authors: () => string[]): string {
+  const id = homebrewSpeciesId(race);
+  const entry = id ? getAuthorsHomebrew(authors(), id) : null;
+  return entry?.kind === "race" && typeof entry.data.appearance === "string" ? entry.data.appearance.trim() : "";
+}
+
 // A library character as a face: the names its homebrew race, background and
 // workshop class were given, never their ids (src/lib/portrait-prompt.ts). A
 // content-pack species is painted from the builder's name for it: "bhain
 // kwai" tells the painter nothing, "Minotaur (Bhain Kwai)" draws a minotaur.
-export function libraryLook(character: LibraryCharacter): CharacterLook {
+// A hero built at a table on its GM's species finds the species on the GM's
+// shelf: without the table, a player's hero of the GM's people was painted
+// with no people at all.
+export function libraryLook(character: LibraryCharacter, campaignId?: string): CharacterLook {
   const sheet = character.sheet;
+  const authors = () => [...(campaignId ? tableAuthors(campaignId) : []), character.userId];
   return {
     gender: sheet.gender ?? "",
-    race: homebrewLabel(character.userId, sheet.race, "race") ?? serverSpeciesName(sheet.race) ?? idWords(sheet.race),
+    race: homebrewLabel(character.userId, sheet.race, "race", campaignId) ?? serverSpeciesName(sheet.race) ?? idWords(sheet.race),
+    speciesLooks: speciesLooksOf(sheet.race, authors),
     ancestry: dragonOf(sheet.racialChoices?.ancestry),
     className: workshopClassName(sheet.class) ?? idWords(sheet.class),
     background: homebrewLabel(character.userId, sheet.background, "background") ?? idWords(sheet.background),
@@ -68,27 +102,36 @@ export function libraryLook(character: LibraryCharacter): CharacterLook {
 }
 
 // What a companion's face is painted from beyond its campaign sheet, which
-// keeps no appearance and no racial choices: the builder's or the library's
-// sheet when it came through one, else only the personality the GM wrote.
+// keeps no racial choices: the builder's or the library's sheet when it came
+// through one, else only the personality the GM wrote. The appearance given
+// here wins over the one the sheet keeps (issue 1238).
 export type CompanionPortraitSource = {
   personality: string;
   appearance?: string;
   ancestry?: string;
+  // A built companion's own backstory, painted as a hero's is. None for a
+  // companion the GM wrote: its brief is its personality, painted below.
+  backstory?: string;
 };
 
 // A companion as a face: the same fields a player's character is painted
-// from (issue 569: the gender used to be left out). Its appearance stands
-// in the appearance's place, or its personality when it has none.
+// from (issue 569: the gender used to be left out). Its appearance is
+// painted whole, as a hero's is: the builder takes 500 characters and shows
+// no shorter limit, and a cut at 300 lost what was written last, a staff or
+// a scar, with nothing to say so (issue 1233). With neither an appearance
+// nor a backstory, its personality stands in.
 export function companionLook(sheet: CharacterSheet, source: CompanionPortraitSource): CharacterLook {
-  const appearance = source.appearance?.trim() ? source.appearance.trim().slice(0, 300) : source.personality.slice(0, 160);
+  const backstory = source.backstory?.trim() ?? "";
+  const appearance = source.appearance?.trim() || sheet.appearance?.trim() || (backstory ? "" : source.personality.slice(0, 160));
   return {
     gender: sheet.gender ?? "",
     race: sheet.raceLabel ?? idWords(sheet.race),
+    speciesLooks: speciesLooksOf(sheet.race, () => (sheet.campaignId ? tableAuthors(sheet.campaignId) : [])),
     ancestry: dragonOf(source.ancestry, sheet.features),
     className: workshopClassName(sheet.class) ?? idWords(sheet.class),
     background: sheet.backgroundLabel ?? idWords(sheet.background),
     appearance,
-    backstory: "",
+    backstory,
   };
 }
 
@@ -137,7 +180,7 @@ export function mirrorToCampaignSheets(
 export function queueCompanionPortrait(
   // The table: its world pack paints the companion in the world's own style
   // rather than its base genre's, and its language is rewritten to English.
-  campaign: Pick<Campaign, "id" | "settings" | "gameSettings">,
+  campaign: PortraitTable,
   sheet: CharacterSheet,
   source: CompanionPortraitSource,
 ): void {
@@ -148,8 +191,9 @@ export function queueCompanionPortrait(
     return enqueueMediaJob(`portrait ${sheet.id}`, async () => {
     map.set(sheet.id, "generating");
     try {
-      const { appearance } = await toEnglishForImage(campaign, { appearance: look.appearance });
-      const prompt = characterPortraitPrompt({ ...look, appearance }, presetFor(campaign.gameSettings).portraitStyle);
+      const direction = faceDirection(campaign);
+      const words = await toEnglishForImage(campaign, { appearance: look.appearance, speciesLooks: look.speciesLooks ?? "", backstory: look.backstory, look: lookToRewrite(direction) });
+      const prompt = characterPortraitPrompt({ ...look, appearance: words.appearance, speciesLooks: words.speciesLooks, backstory: words.backstory }, lookFrom(direction, words.look), direction);
       const settings = configuredDefaultStorySettings();
       const image = await generateStoryImage(settings, {
         prompt,
@@ -190,7 +234,7 @@ export function queueCompanionPortrait(
 // no creation flow waiting on it, so the panel simply shows the face when
 // the row next reports one.
 export function queueNpcPortrait(
-  campaign: Pick<Campaign, "id" | "settings" | "gameSettings">,
+  campaign: PortraitTable,
   npc: {
     id: string;
     // Who they are at a glance (issue 569: both used to be left out), their
@@ -207,12 +251,12 @@ export function queueNpcPortrait(
     personality: string;
   },
 ): void {
-  const style = presetFor(campaign.gameSettings).portraitStyle;
+  const direction = faceDirection(campaign);
   void whenImagesAvailable(() =>
     enqueueMediaJob(`npc portrait ${npc.id}`, async () => {
       try {
-        const { trait, role } = await toEnglishForImage(campaign, { trait: npc.trait, role: npcRoleLabel(npc.role) });
-        const prompt = npcPortraitPrompt({ gender: npc.gender, race: raceWords(npc.race), role, trait, personality: npc.personality }, style);
+        const { trait, role, look } = await toEnglishForImage(campaign, { trait: npc.trait, role: npcRoleLabel(npc.role), look: lookToRewrite(direction) });
+        const prompt = npcPortraitPrompt({ gender: npc.gender, race: raceWords(npc.race), role, trait, personality: npc.personality }, lookFrom(direction, look), direction);
         const settings = configuredDefaultStorySettings();
         const image = await generateStoryImage(settings, {
           prompt,
@@ -239,18 +283,21 @@ export function queueNpcPortrait(
 
 // Fire-and-forget from the creation routes: renders on the serial media
 // queue (single iGPU shared with the DM model) and applies the finished
-// portrait to the library character plus any campaign clones.
-export function queueLibraryPortrait(character: LibraryCharacter): void {
+// portrait to the library character plus any campaign clones. A hero made or
+// seated at a table is painted in that table's look and from its language
+// (issue 1237); one made in the library alone has no table to follow.
+export function queueLibraryPortrait(character: LibraryCharacter, campaign?: PortraitTable): void {
   if (character.sheet.portrait) {
     return;
   }
   const map = statusMap();
-  const prompt = characterPortraitPrompt(libraryLook(character));
+  const look = libraryLook(character, campaign?.id);
   void whenImagesAvailable(() => {
     map.set(character.id, "queued");
     return enqueueMediaJob(`portrait ${character.id}`, async () => {
       map.set(character.id, "generating");
       try {
+        const prompt = campaign ? await tablePortraitPrompt(look, campaign) : characterPortraitPrompt(look);
         const settings = configuredDefaultStorySettings();
         const image = await generateStoryImage(settings, {
           prompt,
@@ -273,6 +320,89 @@ export function queueLibraryPortrait(character: LibraryCharacter): void {
       } catch (error) {
         map.set(character.id, "failed");
         console.error(`[portrait] generation failed for ${character.id}:`, error);
+      }
+    });
+  });
+}
+
+// A hero's prompt in the look of the table they sit at, from its language.
+async function tablePortraitPrompt(look: CharacterLook, campaign: PortraitTable): Promise<string> {
+  const direction = faceDirection(campaign);
+  const words = await toEnglishForImage(campaign, {
+    appearance: look.appearance,
+    speciesLooks: look.speciesLooks ?? "",
+    backstory: look.backstory.slice(0, 200),
+    look: lookToRewrite(direction),
+  });
+  return characterPortraitPrompt({ ...look, appearance: words.appearance, speciesLooks: words.speciesLooks, backstory: words.backstory }, lookFrom(direction, words.look), direction);
+}
+
+// ---- a workshop species' faces (issue 1375) ----
+
+declare global {
+  var __odmSpeciesPortraitStatus: Map<string, PortraitState> | undefined;
+}
+
+function speciesStatusMap(): Map<string, PortraitState> {
+  globalThis.__odmSpeciesPortraitStatus ??= new Map();
+  return globalThis.__odmSpeciesPortraitStatus;
+}
+
+// Where one look's painting is, or null when none is under way (finished,
+// or dropped by a restart: the picture on the entry is the durable truth).
+export function speciesPortraitStatus(entryId: string, look: SpeciesLook): PortraitState | null {
+  return speciesStatusMap().get(`${entryId}:${look}`) ?? null;
+}
+
+// What a species' face is painted from: its name, the published people it
+// was copied from, its size, and its author's words for its looks, or the
+// start of its description when they wrote none.
+export function speciesSubject(entry: { name: string; data: Record<string, unknown> }, look: SpeciesLook): SpeciesSubject {
+  const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  // The description stands in only when no looks were written, and only its
+  // start: it is lore as often as looks, and a CLIP encoder drops the rest.
+  const described = text(entry.data.desc).slice(0, 300);
+  return {
+    look,
+    name: entry.name,
+    kin: idWords(text(entry.data.parentRace)),
+    size: text(entry.data.size),
+    appearance: text(entry.data.appearance) || described,
+  };
+}
+
+// One look of a workshop species painted on the serial media queue and set
+// on the entry when it lands, beside whatever its author changed meanwhile.
+// Painted from the workshop it was asked from, in that workshop's look and
+// from its language; asked from no workshop, in the plain portrait look a
+// library hero gets.
+export function queueSpeciesPortrait(userId: string, entryId: string, look: SpeciesLook, campaign?: PortraitTable): void {
+  const map = speciesStatusMap();
+  const key = `${entryId}:${look}`;
+  void whenImagesAvailable(() => {
+    map.set(key, "queued");
+    return enqueueMediaJob(`species portrait ${key}`, async () => {
+      map.set(key, "generating");
+      try {
+        const entry = getHomebrew(userId, entryId);
+        if (!entry || entry.kind !== "race") {
+          map.delete(key);
+          return;
+        }
+        const subject = speciesSubject(entry, look);
+        let prompt = speciesPortraitPrompt(subject);
+        if (campaign) {
+          const direction = faceDirection(campaign);
+          const words = await toEnglishForImage(campaign, { appearance: subject.appearance, look: lookToRewrite(direction) });
+          prompt = speciesPortraitPrompt({ ...subject, appearance: words.appearance }, lookFrom(direction, words.look), direction);
+        }
+        const image = await generateStoryImage(configuredDefaultStorySettings(), { prompt, mode: "fast", aspect: "square" });
+        const copied = copyIntoUploads(image.url);
+        setSpeciesPicture(userId, entryId, look, copied.url);
+        map.delete(key);
+      } catch (error) {
+        map.set(key, "failed");
+        console.error(`[portrait] species generation failed for ${key}:`, error);
       }
     });
   });

@@ -11,14 +11,16 @@
 // The counters live in the sheet's resources (src/lib/srd/class-resources.ts:
 // overchannel, signature_spell_1, signature_spell_2).
 
+import { featureParts } from "@/lib/roll-parts";
 import { freeCastResourceId, freeCastRestOf, heldFreeCastId } from "@/lib/srd/feat-spells";
 import type { Campaign } from "@/lib/db/campaigns";
 import type { DmTurn } from "@/lib/db/dm-turns";
 import { getSheetById, patchSheet } from "@/lib/db/sheets";
+import { publishPersisted } from "@/lib/events";
 import { applyPcDamage } from "@/lib/dm/pc-damage";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import type { SpellFacts } from "@/lib/srd/spell-facts";
-import { rollCard, sheetAttacker } from "@/lib/dm/roll-card";
+import { sheetAttacker, wordedCard } from "@/lib/dm/roll-card";
 import type { ToolError } from "@/lib/dm/tool-errors";
 import { textKey } from "@/lib/language/text-logic";
 import { holdsFeature } from "@/lib/srd/feature-names";
@@ -70,13 +72,18 @@ export function payOverchannel(campaign: Campaign, turn: DmTurn, casterId: strin
   }
   const used = sheet.resources?.overchannel?.used ?? 0;
   const resources = { ...sheet.resources, overchannel: { max: sheet.resources?.overchannel?.max ?? 99, used: used + 1 } };
-  patchSheet(sheet.id, { resources });
+  const spent = patchSheet(sheet.id, { resources });
   if (used === 0) {
+    // The later uses publish with the damage they cost; the free one has
+    // nothing after it that does (issue #1430).
+    if (spent) {
+      publishPersisted(campaign.id, "sheet_updated", { sheet: spent });
+    }
     return `Overchannel: ${sheet.name} deals the spell's maximum damage; the next use before a long rest will cost them.`;
   }
   const dice = `${(used + 1) * spellLevel}d12`;
   // A cost to the caster's own hit points: their own roll.
-  const rolled = rollCard(campaign, turn, sheet.id, "damage", "Overchannel", dice, sheetAttacker(sheet)).total;
+  const rolled = wordedCard(campaign, turn, sheet.id, "damage", featureParts("Overchannel"), dice, sheetAttacker(sheet)).total;
   // Typeless on purpose: the SRD says this damage ignores resistance and
   // immunity.
   applyPcDamage(campaign, turn.id, getSheetById(sheet.id) ?? sheet, { amount: rolled, reason: "Overchannel" });

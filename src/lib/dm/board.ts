@@ -1,5 +1,5 @@
 import type { Campaign } from "@/lib/db/campaigns";
-import { getActiveBoard, listEnemies } from "@/lib/db/encounters";
+import { getActiveBoard, getEnemy, listEnemies, patchEnemyConditions } from "@/lib/db/encounters";
 import { listSheets } from "@/lib/db/sheets";
 import {
   deleteToken,
@@ -7,6 +7,7 @@ import {
   getToken,
   insertToken,
   listStandings,
+  getTokenByRef,
   listTokens,
   placeToken,
   setTokenHidden,
@@ -23,6 +24,7 @@ import {
   type MapPing,
 } from "@/lib/dm/board-logic";
 import { tokenFootprint } from "@/lib/dm/board-reach";
+import { holdsHidden } from "@/lib/dm/board-secrets-logic";
 import { footprintTiles } from "@/lib/battlemap/footprint";
 import { publishBattleMapUpdate } from "@/lib/dm/map-tools";
 import { publishEncounter } from "@/lib/dm/enemy-damage";
@@ -33,10 +35,12 @@ import { publishEphemeral, publishPersisted } from "@/lib/events";
 // party has not met, drop a measured template and see who is standing in it,
 // and ping a tile so everyone looks at the same place.
 //
-// None of this is an adjudication, so none of it is in the catalog and the
-// AI is never offered it: a person moving a figurine on the table is not a
-// rules call the engine has to be able to make. It is DM-only for the same
-// reason the map studio is (src/lib/dm/map-studio.ts).
+// None of this is an adjudication, so none of it is in the catalog: a person
+// moving a figurine on the table is not a rules call the engine has to be
+// able to make. It is DM-only for the same reason the map studio is
+// (src/lib/dm/map-studio.ts). Hiding and showing is the one exception: the
+// AI GM does it with hide_or_reveal (board-secrets.ts), through
+// setTokenVisibility below, so a lurker it keeps is kept as a person's is.
 
 export type BoardOutcome = { ok: true; note: string } | { error: string };
 
@@ -193,6 +197,13 @@ export function setTokenVisibility(
     return { error: "A player's own character cannot be hidden from them." };
   }
   setTokenHidden(token.id, hidden);
+  // Shown, a creature is no longer hidden from the party: the condition
+  // that had it hiding (the Hide action, a foe that came in hidden) goes
+  // with the figure's flag, or its next swing still struck from hiding.
+  const enemy = !hidden && token.kind === "enemy" ? getEnemy(token.refId) : null;
+  if (enemy && holdsHidden(enemy.conditions)) {
+    patchEnemyConditions(enemy.id, enemy.conditions.filter((entry) => !holdsHidden([entry])));
+  }
   publishBattleMapUpdate(campaign.id);
   publishEncounter(campaign.id);
   const note = hidden
@@ -200,6 +211,22 @@ export function setTokenVisibility(
     : `${token.name} is revealed.`;
   recordBoardAction(campaign, note);
   return { ok: true, note };
+}
+
+// The same, by the combatant the token stands for: the GM's fight tracker
+// hides a row without knowing its token. Hiding is the token's flag, so a
+// combatant with no figure on the board has nothing to hide.
+export function setCombatantVisibility(
+  campaign: Campaign,
+  refId: string,
+  hidden: boolean,
+): BoardOutcome {
+  const map = boardMap(campaign);
+  const token = map ? getTokenByRef(map.id, refId) : null;
+  if (!map || !token) {
+    return { error: "They have no figure on the board, so there is nothing to hide: hiding keeps a figure off the players' board and order." };
+  }
+  return setTokenVisibility(campaign, token.id, hidden);
 }
 
 export type TemplateReadout = {

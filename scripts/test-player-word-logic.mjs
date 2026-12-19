@@ -9,7 +9,7 @@ import { register } from "node:module";
 
 register("./lib/register-alias.mjs", import.meta.url);
 
-const { englishHold, englishActs, englishDeclines, onlyAsks, onlyAsksOrListens, onlyAsked, askedSwayRefusal, readPlayerWord, unaskedRefusal, heldRefusal } = await import("../src/lib/dm/player-word-logic.ts");
+const { englishHold, englishActs, englishDeclines, heldOff, heldOffRefusal, onlyAsks, onlyAsksOrListens, onlyAsked, onlySpoke, spokenDeedRefusal, askedSwayRefusal, readPlayerWord, unaskedRefusal, heldRefusal } = await import("../src/lib/dm/player-word-logic.ts");
 const { parseWordReading } = await import("../src/lib/dm/player-word-read.ts");
 
 const FIGHT = "2026-11-08T12:00:00.000Z";
@@ -167,8 +167,83 @@ for (const text of [
 ]) {
   assert.equal(onlyAsksOrListens(text), false, text);
 }
-assert.equal(onlyAsksOrListens("Continúa.", false), false, "another language reads only the question mark");
+// Another language reads the question mark and a short list of words that
+// hear someone out (audit 2026-12-06, B9: "Continúa." read as no listening,
+// and the Persuasion roll went through).
+assert.equal(onlyAsksOrListens("Continúa.", false), true, "another language hears someone out by its own short list");
+assert.equal(onlyAsksOrListens("Sigo adelante.", false), false, "another language reads nothing else as listening");
+assert.equal(onlyAsksOrListens("I listen to her story.", false), false, "the English words are read at an English table only");
 assert.match(askedSwayRefusal("Kara"), /^Kara's player only asked a question or listened, .*nothing was rolled\. Answer in character/);
+
+// A greeting, a thank-you, and words that say the asker is not doing it yet
+// or only wants to know leave a question only asking (issue 1320: they read
+// as acts, and Persuasion rolled for an attendant who admits whoever asks).
+for (const text of [
+  '"Good afternoon. May we go in and look at the first painting? We are not going in just yet, we only want to know if we may."',
+  "Hello! Can we come in?",
+  "Thank you, Ilse. Is the hall open today?",
+  "Excuse me, sir. Where is the first painting?",
+  "Hello there. Do you know the road?",
+  "May we enter? Not yet, we're just asking.",
+  "Could we go inside? We won't go in yet.",
+  "Is the gallery open? I'd just like to know.",
+  "Good morning, Ilse! Good morning. Is it far?",
+]) {
+  assert.equal(onlyAsksOrListens(text), true, text);
+  assert.equal(onlyAsked([{ content: text, card: null }], true), true, text);
+}
+for (const text of [
+  "Good afternoon.",
+  "Good afternoon. Let us in now.",
+  "Hello. We go in.",
+  "May we go in? We are not going in yet, but we will force the door if you refuse.",
+  "Thanks, now open the door.",
+  "Please, open the door.",
+  "Not yet. I draw my sword.",
+  "Can we come in? We only want to know if you'll open it, or we break it down.",
+  "Thank you, Ilse. Give me the key.",
+]) {
+  assert.equal(onlyAsksOrListens(text), false, text);
+}
+for (const text of [
+  "„Guten Tag. Dürfen wir hinein und uns das erste Bild ansehen? Wir gehen aber noch nicht hinein.“",
+  "Danke, Frau Varn. Ist die Galerie heute offen?",
+  "Wir wollen nur wissen, ob wir dürfen. Dürfen wir rein?",
+  "Bonjour, madame. Pouvons-nous entrer ? Nous n'entrons pas encore.",
+  "Merci. Où est le premier tableau ? Je demande juste.",
+  "¡Hola! ¿Podemos entrar? Todavía no entramos, solo queremos saber si podemos.",
+  "Gracias, señora. ¿Dónde está el cuadro? No entramos todavía.",
+]) {
+  assert.equal(onlyAsksOrListens(text, false), true, text);
+}
+for (const text of [
+  "Guten Tag. Wir gehen hinein.",
+  "Danke. Und jetzt gib mir den Schlüssel.",
+  "Noch nicht. Ich ziehe mein Schwert.",
+  "Bonjour. Nous entrons.",
+  "Merci, maintenant ouvrez la porte.",
+  "Hola. Entramos.",
+  "Todavía no, pero te vamos a obligar.",
+]) {
+  assert.equal(onlyAsksOrListens(text, false), false, text);
+}
+assert.equal(onlyAsksOrListens("Good afternoon. Is it far?", false), false, "the English courtesies are read at an English table only");
+assert.equal(onlyAsks("Good afternoon. Is it far?"), false, "the fight-turn reader keeps questions only");
+// Lines that only ask or greet, one of which says they are not going yet,
+// hold the party where it stands (heldOff, issue 1320).
+const said = (...texts) => texts.map((content) => ({ content, card: null }));
+assert.equal(heldOff(said('"Good afternoon. May we go in? We are not going in just yet, we only want to know if we may."'), true), true);
+assert.equal(heldOff(said("May we go in?", "Not yet."), true), true, "one line asks, another holds off");
+assert.equal(heldOff(said("We are not going in yet."), true), true);
+assert.equal(heldOff(said("„Dürfen wir hinein? Wir gehen aber noch nicht hinein.“"), false), true);
+assert.equal(heldOff(said("¿Podemos entrar? Todavía no entramos."), false), true);
+assert.equal(heldOff(said("May we go in?"), true), false, "a plain question for leave says nothing of waiting");
+assert.equal(heldOff(said("Good afternoon. May we go in?"), true), false);
+assert.equal(heldOff(said("Not yet.", "We go in."), true), false, "a line that goes is a choice made");
+assert.equal(heldOff(said("We are not going in yet, but Bram picks the lock."), true), false);
+assert.equal(heldOff([{ content: "Not yet.", card: "help" }], true), false, "a Hand card is a choice made");
+assert.equal(heldOff([], true), false);
+assert.equal(heldOffRefusal(["Kara", "Brom"]), "Kara and Brom's players said they are not going yet, so the party did not move. Answer where the party stands, and do not narrate them arriving: they go when a player says so.");
 
 // ---- the reading ----
 
@@ -194,10 +269,37 @@ assert.deepEqual([asked.declares, asked.why], [false, "asked"]);
 assert.match(unaskedRefusal("Kara", asked), /only asked a question/);
 // Unless it names the action it wants.
 assert.equal(word([line("Can I attack the goblin?")]).declares, true);
-// A pure hold in the fight declares nothing but may end the turn.
+for (const text of ["Can I attack it?", "Could I shove him off the ledge?", "May I use my bonus action for Second Wind?", "Can I move to the door and attack the goblin?", "So can I attack it?", "Let me attack it, yes?", "I'd like to attack the goblin, can I?", "I want to shove him, is that allowed?"]) {
+  assert.equal(word([line(text)]).declares, true, text);
+}
+// A question that weighs, or asks how the rules work, declares nothing though
+// it names an action (audit 2026-12-06, B10: "Should I attack the goblin or
+// go for the wolf?" walked the token, "Does Second Wind use my bonus action?"
+// spent it, and "Do I still have my move this turn?" let end_turn end the
+// turn).
+for (const text of [
+  "Should I attack the goblin or go for the wolf?",
+  "What happens if I attack the goblin, does the wolf get a free hit on me?",
+  "Does Second Wind use my bonus action?",
+  "How much would Second Wind heal?",
+  "Do I still have my move this turn?",
+  "Would I hit him more easily if I shove him first?",
+  "Would Fire Bolt reach him?",
+  "Should I use Fire Bolt or save it?",
+  "What would it cost to cast that?",
+  "Is anyone hurt? Should I heal?",
+  "Can I attack the goblin or the wolf?",
+  "What happens if I attack, can I still move?",
+  "How far can I move this turn?",
+]) {
+  const read = word([line(text)]);
+  assert.deepEqual([read.declares, read.why], [false, "asked"], text);
+}
+// A pure hold in the fight declares nothing, and ends nothing either: the
+// player still owns the turn (PR 1292), so the AI asks rather than ends it.
 const still = word([line("I hold still.")]);
 assert.deepEqual([still.declares, still.holds, still.why], [false, true, "held"]);
-assert.match(unaskedRefusal("Kara", still), /end_turn ends the turn/);
+assert.match(unaskedRefusal("Kara", still), /Ask what Kara does next or whether they want to end their turn\. Keep it open until the player ends it\./);
 // A hold with an action declares the action and still holds.
 const ground = word([line("I hold my ground and swing at anything that comes close.")]);
 assert.deepEqual([ground.declares, ground.holds], [true, true]);
@@ -316,10 +418,96 @@ assert.equal(spanish([line("Me quedo quieta, no ataco más.")], { acts: false, h
 // called it an act.
 assert.equal(spanish([line("No vuelvo a atacar, termino mi turno.")], { acts: false, holds: false, declines: true, ends: true }).declares, true);
 
+// PR 1264: the lines the word reader is asked about before a deed's check.
+// A line that is all speech, in any language's marks, is one; a deed typed
+// beside the words, a Hand card, or English's own first person is not, and
+// neither is a question that asks for the check by name.
+const spoke = (content, english = false, card = null) => onlySpoke([{ content, card }], english, "athletics");
+assert.equal(spoke('"habt ihr ne idee wie wir da hoch kommen ich hab nen seil aber ..."'), true);
+assert.equal(spoke("„Wie kommen wir da hoch?“"), true);
+assert.equal(spoke("«On monte comment ?»"), true);
+assert.equal(spoke("Ich klettere am Seil hinauf."), false, "a typed deed");
+assert.equal(spoke('Liriel verlässt den Stein. "Dann sag es uns."'), false, "a deed beside the line");
+assert.equal(spoke('"Wir klettern."', false, "action"), false, "a Hand card");
+assert.equal(spoke('"I climb up the rope."', true), false, "English's first person is the deed");
+assert.equal(spoke('"anyone got an idea how we get up there"', true), true);
+assert.equal(spoke('"Can I roll Athletics to climb it?"', true), false, "a check asked for by name");
+assert.equal(onlySpoke([], false), false);
+assert.equal(onlySpoke([{ content: '"Und jetzt?"', card: null }, { content: "Ich klettere hinauf.", card: null }], false), false, "one player's deed is the table's choice");
+assert.match(spokenDeedRefusal(["Arin"]), /^Arin's player only spoke in character/);
+assert.match(spokenDeedRefusal(["Arin", "Borin"]), /^Arin and Borin's players only spoke in character/);
+
 assert.deepEqual(parseWordReading('{"acts":false,"holds":true}'), { acts: false, holds: true, declines: false, ends: false });
 assert.deepEqual(parseWordReading('Sure: {"acts": true, "holds": false} done'), { acts: true, holds: false, declines: false, ends: false });
 assert.deepEqual(parseWordReading('{"acts":false,"holds":false,"declines":true,"ends":true}'), { acts: false, holds: false, declines: true, ends: true });
 assert.equal(parseWordReading('{"acts":"yes"}'), null);
 assert.equal(parseWordReading("no json"), null);
+
+// A player's own words that end the turn, the only thing besides End turn
+// that ends a turn a player plays (PR 1292): German, French and Spanish
+// read by their plain phrasings, a question, a negation in the phrase's own
+// clause, or a condition before it keeping the turn open. Words with no word
+// of a turn's end at all only declare what the character does, and end
+// nothing (false): Qwen as the reader read "Kara greift Kaelen mit dem
+// Holzschwert an." as the end of Kara's turn and the foes went (play-test
+// 2026-12-18), as English's issue 966. Anything else is left to the reader
+// (null).
+const { turnEndInWords } = await import("../src/lib/dm/turn-end-words-logic.ts");
+const { englishEndsTurn } = await import("../src/lib/dm/claims-logic.ts");
+for (const [language, text, ends] of [
+  ["german", "Ich beende meinen Zug.", true],
+  ["german", "Mein Zug ist vorbei.", true],
+  ["german", "Ich schlage mit dem Langschwert zu. Dann beende ich meinen Zug.", true],
+  ["german", "Ich greife nicht mehr an, ich beende meinen Zug.", true],
+  ["german", "Ich möchte meinen Zug beenden.", true],
+  ["german", "Das war's.", true],
+  ["german", "Ich beende meinen Zug noch nicht.", false],
+  ["german", "Beende ich meinen Zug?", false],
+  ["german", "Wenn ich treffe, beende ich meinen Zug.", false],
+  ["german", "Bevor ich meinen Zug beende, trinke ich einen Trank.", false],
+  ["german", "Ich greife den Goblin an.", false],
+  ["german", "Kara greift Kaelen mit dem Holzschwert an.", false],
+  ["german", "Ich wirke Heilende Hände auf Bram und gehe zur Tür.", false],
+  ["german", "Weiter zum Goblin.", null],
+  ["german", "Ich bin durch mit meinem Zug.", null],
+  // Other plain ways to be done are left to the reader, never kept open.
+  ["german", "Das ist alles.", null],
+  ["german", "Das wär's.", null],
+  ["french", "Je termine mon tour.", true],
+  ["french", "J'attaque le gobelin, puis je termine mon tour.", true],
+  ["french", "Je n'attaque plus, je termine mon tour.", true],
+  ["french", "J'ai fini.", true],
+  ["french", "C'est tout pour moi.", true],
+  ["french", "Je ne termine pas encore mon tour.", false],
+  ["french", "Si je touche, je termine mon tour.", false],
+  ["french", "Je termine mon tour ?", false],
+  ["french", "J'attaque le gobelin.", false],
+  ["french", "Au suivant.", null],
+  ["french", "C'est bon pour moi.", null],
+  ["spanish", "Termino mi turno.", true],
+  ["spanish", "Ataco al goblin y termino mi turno.", true],
+  ["spanish", "No ataco más, termino mi turno.", true],
+  ["spanish", "Eso es todo.", true],
+  ["spanish", "No termino mi turno todavía.", false],
+  ["spanish", "¿Termino mi turno?", false],
+  ["spanish", "Si acierto, termino mi turno.", false],
+  ["spanish", "Ataco al goblin.", false],
+  ["spanish", "Listo, siguiente.", null],
+  ["spanish", "Ya está.", null],
+  ["spanish", "Hecho.", null],
+  ["english", "I end my turn.", null],
+]) {
+  assert.equal(turnEndInWords(text, language), ends, `${language}: ${text}`);
+}
+// In English, a player who speaks of their character by name ends it too,
+// and "that is all" as "that's all" does.
+for (const [text, ends] of [
+  ["Vyrrath is done.", true],
+  ["Tamsin stabs the goblin, and that is all.", true],
+  ["Vyrrath is done for.", false],
+  ["Vyrrath isn't done.", false],
+]) {
+  assert.equal(englishEndsTurn(text, ["Vyrrath Stormclaw", "Vyrrath", "Tamsin"]), ends, text);
+}
 
 console.log("test-player-word-logic: ok");

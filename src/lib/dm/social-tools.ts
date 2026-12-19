@@ -1,4 +1,5 @@
 import { recordRoll } from "@/lib/dm/roll-record";
+import { checkParts, checkSaid, dieParts, dieSaid, npcTarget, saidCheckParts, sheetTarget } from "@/lib/roll-parts";
 import { z } from "zod";
 import { reactionBias } from "@/lib/dm/safety-logic";
 import { reputationDcOffset } from "@/lib/dm/faction-logic";
@@ -44,9 +45,10 @@ import {
   resolveSocialCheck,
   socialCheckDc,
 } from "@/lib/dm/social";
-import { resolveRollExpression, resolveSheetRef, unknownSheetRef } from "@/lib/dm/rolls";
+import { resolvedAdvantage, resolveRollExpression, resolveSheetRef, unknownSheetRef } from "@/lib/dm/rolls";
 import { heldDieWaits, rollExtrasFor, spendRollCarriers } from "@/lib/dm/forced-save";
 import { rollCharacterD20 } from "@/lib/dm/character-roll";
+import { npcCreature } from "@/lib/dm/npc-creature";
 import type { RollArgs } from "@/lib/dm/rolls";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { waypointProperty } from "@/lib/dm/waypoint-logic";
@@ -362,7 +364,7 @@ export function handleNpcReaction(
     characterId: null,
     requestedBy: "dm",
     kind: "custom",
-    detail: `Reaction roll for ${args.name}`,
+    parts: dieParts(dieSaid("reaction_roll", { of: npcTarget({ name: args.name }) })),
     result: outcome,
     turn,
     // Thrown here, on the server's dice.
@@ -424,7 +426,7 @@ export function handleSocialCheck(
   // Swaying answers an attempt; a player who only asked a question or
   // listened made none, and is answered in character
   // (src/lib/dm/player-word.ts).
-  const unasked = swayUnasked(campaign.id, turn, sheet);
+  const unasked = swayUnasked(campaign.id, turn, sheet, approachSkill(args.approach) ?? undefined);
   if (unasked) {
     return unasked;
   }
@@ -452,8 +454,10 @@ export function handleSocialCheck(
   const edge = socialEdge(campaign.id, sheet, npc.name, args.approach);
   const dc = Math.max(5, socialCheckDc(npc.attitude) + factionOffset + edge.dcShift);
   const waits = heldDieWaits(sheet, dc);
+  // The check is made with them, so what rides a check with their kind
+  // rides it (a Belt of Dwarvenkind with a dwarf, issue #1416).
   const resolved = resolveRollExpression(
-    { kind: "skill_check", skill, ...(edge.advantage ? { advantage: "advantage", advantageReason: edge.notes[0] } : {}) } as unknown as RollArgs,
+    { kind: "skill_check", skill, creature: npcCreature(campaign, npc), ...(edge.advantage ? { advantage: "advantage", advantageReason: edge.notes[0] } : {}) } as unknown as RollArgs,
     sheet,
     { ...rollExtrasFor(campaign, sheet, "skill_check"), keepHeldDie: waits },
   );
@@ -475,14 +479,16 @@ export function handleSocialCheck(
   // An NPC keeping up an act is swayed as the warmth they show would be
   // (src/lib/dm/scheme-logic.ts): the roll's modifier is on the table.
   const standingModifier = approvalRollModifier(outwardApproval(relationship));
+  // "Aria: persuasion on Mira", said in fields.
+  const parts = saidCheckParts(resolved.parts ?? checkParts({ skill }), checkSaid("sway", { of: npcTarget(npc) }), sheetTarget(sheet));
   // The player's own d20 (src/lib/dm/character-roll.ts): on physical dice
   // they roll it (issue #896), and a roll that falls short waits on what
   // they hold.
   const rolled = rollCharacterD20(campaign, sheet, {
     kind: "skill_check",
     expression: standingModifier === 0 ? resolved.expression : `${resolved.expression}${standingModifier > 0 ? "+" : ""}${standingModifier}`,
-    detail: `${sheet.name}: ${skill} on ${npc.name}`,
-    parts: resolved.parts,
+    advantage: resolvedAdvantage(resolved),
+    parts,
     dc,
     ...(args.reason ? { reason: args.reason } : {}),
     settleHeldDie: waits,
@@ -492,8 +498,8 @@ export function handleSocialCheck(
     characterId: sheet.id,
     requestedBy: "dm",
     kind: "skill_check",
-    detail: `${sheet.name}: ${skill} on ${npc.name}`,
-    parts: resolved.parts,
+    advantage: resolvedAdvantage(resolved),
+    parts,
     dc,
     result: rolled,
     turn,

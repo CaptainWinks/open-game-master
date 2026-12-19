@@ -14,7 +14,7 @@ import { READER_PROMPT_START } from "./lib/claims-reader.mjs";
 const { test, finish } = suite("test-claims");
 const world = await openWorld({ gameSettings: { ttsEnabled: false } });
 
-const { checkClaims, claimKindsFor, englishEndsTurn, englishKeepsTurn, namedSpeakers, parseReaderReply, quoteAsks, readerSystem, renderReaderInput, withoutAsides, withoutSentences } = await import(
+const { checkClaims, claimKindsFor, englishEndsTurn, englishKeepsTurn, englishOwnTurn, namedSpeakers, parseReaderReply, quoteAsks, readerSystem, renderReaderInput, withoutAsides, withoutSentences } = await import(
   "../src/lib/dm/claims-logic.ts"
 );
 const { askedThisTurn, leveledSpellNames, readClaims, ruledFor } = await import("../src/lib/dm/claims.ts");
@@ -55,6 +55,37 @@ await test("Only the kinds engine state can rule on are asked, and nothing is as
   assert.deepEqual(claimKindsFor({ ...GATE, guard: false, speech: true }), ["speaker"]);
   // So is a turn handed on: it moves the fight, it rules on nothing.
   assert.deepEqual(claimKindsFor({ ...GATE, guard: false, turnOver: true }), ["turn_over"]);
+  // And a fight the prose ends while it runs (issue 1316), guard or no guard.
+  assert.deepEqual(claimKindsFor({ ...GATE, guard: false, fightEnd: true }), ["fight_end"]);
+  assert.deepEqual(claimKindsFor({ ...GATE, guard: false, fightEnd: true, foesFlee: true }), ["fight_end", "flees"]);
+  assert.deepEqual(claimKindsFor({ ...GATE, fightStart: true, fightEnd: true, rollAsk: true, party: true }), ["cast", "fight_start", "fight_end", "roll_ask"]);
+});
+
+await test("A fight the prose ends is a claim of its own, and a question or an offer to stop is none (issue 1316).", () => {
+  const text = 'Nell twists the key. "The exercise is stopped," she says. "Shall I start it again?"';
+  const base = { text, attackRefs: new Set(), creatureRefs: new Set(), party: new Map(), leveledSpells: new Set(), normalizeSpell: (name) => name, skills: new Set(), spent: new Map(), speakers: new Map() };
+  const ended = [{ kind: "fight_end", quote: "The exercise is stopped" }];
+  assert.deepEqual(checkClaims(ended, { ...base, kinds: ["fight_end"] }), ended);
+  assert.deepEqual(checkClaims(ended, { ...base, kinds: ["fight_start"] }), []);
+  assert.deepEqual(checkClaims([{ kind: "fight_end", quote: "Shall I start it again?" }], { ...base, kinds: ["fight_end"] }), []);
+  const system = readerSystem([], false);
+  assert.match(system, /"kind":"fight_end".*it is called off or stopped \(a drill, a spar or a test ended, a foe switched off or called back\), both sides stand down/);
+  assert.match(system, /"kind":"fight_end".*Never for: a question, an offer or a talk about stopping/);
+  assert.match(system, /"kind":"fight_end".*the last foe killed or knocked out \(the server ends that fight itself\)/);
+});
+
+await test("A foe leaving the fight is a claim on a creature of the fight only, and never one that backs off, falls or is asked about.", () => {
+  const text = "The goblin bolts into the trees. Will the wolf run too?";
+  const base = { text, attackRefs: new Set(), creatureRefs: new Set(["goblin", "wolf"]), partyKeys: new Map([["mira", "mira"]]), party: new Map(), leveledSpells: new Set(), normalizeSpell: (name) => name, skills: new Set(), spent: new Map(), speakers: new Map(), kinds: ["flees"] };
+  const bolts = { kind: "flees", target: "goblin", quote: "The goblin bolts into the trees." };
+  assert.deepEqual(checkClaims([bolts], base), [bolts]);
+  assert.deepEqual(checkClaims([{ ...bolts, target: "ogre" }], base), []);
+  assert.deepEqual(checkClaims([{ ...bolts, target: "mira" }], { ...base, creatureRefs: new Set(["goblin", "mira"]) }), []);
+  assert.deepEqual(checkClaims([{ kind: "flees", target: "wolf", quote: "Will the wolf run too?" }], base), []);
+  assert.deepEqual(checkClaims([bolts], { ...base, kinds: ["fight_end"] }), []);
+  const system = readerSystem([], false);
+  assert.match(system, /"kind":"flees","target":REF.*leaves the fight now, alive/);
+  assert.match(system, /"kind":"flees".*Never for: one that only backs off, falls back a few steps or takes cover and is still in the fight; one that falls, dies or is knocked out/);
 });
 
 await test("A turn handed on is a claim of its own, kept only when it was asked and quotes the narration.", () => {
@@ -118,6 +149,23 @@ await test("English words that name the end only to keep the turn or ask about i
   for (const said of ["I Dash.", "I attack the goblin.", "Then I end my turn.", "Don't end it yet.\n\nOkay, I end my turn."]) {
     assert.equal(englishKeepsTurn(said), false, said);
   }
+});
+
+// Audit 2026-12-06, C11: the name stood between two \b, which is no edge
+// beside a letter outside ASCII, so "It's Émile's turn" handed Émile's turn
+// on; and "goes first" was not "go first".
+await test("Words that tell the acting character the turn is theirs hand nothing on whatever letters the name opens or ends on, and \"goes first\" is read as \"go first\" is (issues 1099 and 1101).", () => {
+  for (const name of ["Jason", "Zoë", "Émile", "Åsa", "Örjan", "Íñigo", "Björn", "Ibáñez", "O'Brien", "Ægir"]) {
+    for (const quote of [`It's ${name}'s turn now.`, `${name} is up.`, `${name}, you're up.`, `${name} goes first.`, `${name} acts first.`, `${name}’s turn. What do you do?`]) {
+      assert.equal(englishOwnTurn(quote, name), true, quote);
+    }
+    for (const quote of [`That ends ${name}'s turn.`, `${name}'s turn is done.`, "It is now Bram's turn.", "The goblins act next.", `${name}son goes first.`, `Mc${name} is up.`]) {
+      assert.equal(englishOwnTurn(quote, name), false, quote);
+    }
+  }
+  assert.equal(englishOwnTurn("You go first.", "Émile"), true);
+  assert.equal(englishOwnTurn("It’s O’Brien’s turn now.", "O'Brien"), true, "the name set with the other apostrophe");
+  assert.equal(englishOwnTurn("It is your turn.", ""), true, "with no name to read");
 });
 
 await test("A turn handed on in a question ends nothing, at a table in any language; a statement beside a question still hands it on (issue 761).", () => {
@@ -232,8 +280,36 @@ await test("In a fight a hit on one of the party is kept under their creature ke
   const fight = { ...context(text, ALL), partyKeys: new Map([[mira.id, "mira"], ["mira", "mira"]]) };
   assert.deepEqual(checkClaims([{ kind: "hit", target: mira.id, quote: "The guard's blade bites into you" }], fight), [{ kind: "hit", target: "mira", quote: "The guard's blade bites into you" }]);
   assert.deepEqual(checkClaims([{ kind: "miss", target: "mira", quote: "The guard's blade bites into you" }], fight), [{ kind: "miss", target: "mira", quote: "The guard's blade bites into you" }]);
-  assert.deepEqual(checkClaims([{ kind: "downed", target: mira.id, quote: "Mira staggers" }], fight), [], "a drop is still a creature's alone");
+  // A drop or a death told of one of the party is kept the same way (audit of
+  // 2026-12-06, A12; this line held it to be a creature's alone, and the claim
+  // on a hero was thrown away unruled).
+  for (const kind of ["downed", "dies"]) {
+    assert.deepEqual(checkClaims([{ kind, target: mira.id, quote: "Mira staggers" }], fight), [{ kind, target: "mira", quote: "Mira staggers" }]);
+    assert.deepEqual(checkClaims([{ kind, target: "mira", quote: "Mira staggers" }], fight), [{ kind, target: "mira", quote: "Mira staggers" }]);
+    assert.deepEqual(checkClaims([{ kind, target: mira.id, quote: "Mira staggers" }], context(text, ALL)), [], "no fight, no party targets");
+  }
   assert.deepEqual(checkClaims([{ kind: "hit", target: mira.id, quote: "The guard's blade bites into you" }], context(text, ALL)), [], "no fight, no party targets");
+});
+
+await test("A party character told as down or dead in a fight is ruled against the sheet's hit points: up at 30 of 30 is a contradiction, at 0 or unconscious is not.", async () => {
+  const { ruleClaims } = await import("../src/lib/dm/engine-boundary.ts");
+  const quote = "she crumples to the moss, unconscious";
+  const ruled = (member, kind = "downed") =>
+    ruleClaims([{ kind, target: "mira", quote }], guardOutcomes([], { enemies: [{ id: "g1", name: "Goblin", hp: 7, maxHp: 7, status: "active" }], party: [{ id: mira.id, name: "Mira", ...member }] }, "english"));
+  assert.deepEqual(ruled({ hp: 30 }), [{ kind: "death", detail: "Mira is still up at 30 HP, but the narration drops them", clause: quote }]);
+  assert.deepEqual(ruled({ hp: 30 }, "dies"), [{ kind: "death", detail: "Mira is alive at 30 HP, but the narration kills them", clause: quote }]);
+  assert.deepEqual(ruled({ hp: 0 }), [], "down means 0 hit points");
+  assert.deepEqual(ruled({ hp: 12, out: true }), [], "put to sleep, she is out with hit points left");
+  assert.deepEqual(ruled({}), [], "no hit points known, nothing to rule against");
+  // The live state carries them: the sheet as it stands, in a running fight.
+  const { liveStateFor } = await import("../src/lib/dm/claims.ts");
+  const table = await openWorld({ gameSettings: { ttsEnabled: false } });
+  const hero = table.addHero({ name: "Mira", class: "wizard", level: 5, maxHp: 30 });
+  await table.beginFight([{ monster: "goblin", count: 1 }]);
+  assert.deepEqual(liveStateFor(table.campaignId).party, [{ id: hero.id, name: "Mira", hp: 30, out: false }]);
+  table.patch(hero.id, { currentHp: 0 });
+  assert.equal(liveStateFor(table.campaignId).party[0].hp, 0);
+  table.close();
 });
 
 await test("Every narration read is told who \"you\" is, with bonds asked or not.", () => {
@@ -600,6 +676,139 @@ await test("A cut sentence of speech takes its closing mark, and one left of a l
   assert.equal(withoutSentences(`«${nb}J'ai soif. Donne-moi à boire.${nb}» Elle attend.`, ["J'ai soif."]), `«${nb}Donne-moi à boire.${nb}» Elle attend.`);
   assert.equal(withoutSentences("“A. B. C.” Done.", ["A.", "B."]), "“C.” Done.");
   assert.equal(withoutSentences("“A. B. C.” Done.", ["A.", "B.", "C."]), "Done.");
+});
+
+// Issue 1226: a deed the narration settles with no check, read so the turn
+// can send the narrator back to the dice (turn.ts, engine-boundary.ts
+// uncheckedAttempt).
+await test("A settled deed is asked only with the outcome check on, out of a fight with room to roll, and of a party; the reader is told of it only when it is asked.", () => {
+  assert.deepEqual(claimKindsFor({ ...GATE, party: true, attempts: true }), ["cast", "settled"]);
+  assert.ok(!claimKindsFor({ ...GATE, party: true, attempts: false }).includes("settled"));
+  assert.ok(!claimKindsFor({ ...GATE, guard: false, party: true, attempts: true }).includes("settled"), "nothing read with the check off");
+  assert.ok(!claimKindsFor({ ...GATE, party: false, attempts: true }).includes("settled"));
+  assert.match(readerSystem(["stealth"], false, true, null, true), /"kind":"settled"/);
+  assert.match(readerSystem(["stealth"], false, true, null, true), /except a settled claim/);
+  assert.doesNotMatch(readerSystem(["stealth"], false, true, null, false), /settled/);
+});
+
+await test("A settled deed is kept for a party character only, \"you\" being the hero of a party of one, and never on words that only ask.", () => {
+  const text = "The fog swallows your footsteps, and none of them turn to see you move. Do you slip past the last guard?";
+  const kinds = [...ALL, "settled"];
+  const quote = "none of them turn to see you move";
+  const kept = { kind: "settled", character: mira.id, name: "Mira", skill: "stealth", quote };
+  assert.deepEqual(checkClaims([{ kind: "settled", actor: mira.id, skill: "stealth", quote }], context(text, kinds)), [kept]);
+  assert.deepEqual(checkClaims([{ kind: "settled", actor: "you", skill: "stealth", quote }], context(text, kinds)), [kept], "\"you\" is the only hero");
+  assert.deepEqual(checkClaims([{ kind: "settled", actor: "du", skill: "stealth", quote }], context(text, kinds)), [kept]);
+  const two = { ...context(text, kinds), party: new Map([[mira.id, "Mira"], ["b2", "Brom"]]) };
+  assert.deepEqual(checkClaims([{ kind: "settled", actor: "you", skill: "stealth", quote }], two), [], "with two heroes \"you\" is no one in particular");
+  assert.deepEqual(checkClaims([{ kind: "settled", actor: "the guard", skill: "stealth", quote }], context(text, kinds)), []);
+  assert.deepEqual(checkClaims([{ kind: "settled", actor: mira.id, skill: "stealth", quote: "Do you slip past the last guard?" }], context(text, kinds)), [], "a question settles nothing");
+  assert.deepEqual(checkClaims([{ kind: "settled", actor: mira.id, skill: "persuasion", quote }], context(text, kinds)), [], "only the body's own checks");
+  assert.deepEqual(checkClaims([{ kind: "settled", actor: mira.id, skill: "stealth", quote }], context(text, ALL)), [], "not asked, not kept");
+});
+
+await test("Only a deed no check of its character decided this turn is sent back; any check of theirs decides it, initiative does not.", async () => {
+  const { uncheckedAttempt } = await import("../src/lib/dm/engine-boundary.ts");
+  const deed = { kind: "settled", character: mira.id, name: "Mira", skill: "stealth", quote: "none of them see you" };
+  assert.deepEqual(uncheckedAttempt([deed], []), deed);
+  assert.equal(uncheckedAttempt([deed], [{ characterId: mira.id, kind: "skill_check" }]), null);
+  assert.equal(uncheckedAttempt([deed], [{ characterId: mira.id, kind: "ability_check" }]), null);
+  assert.deepEqual(uncheckedAttempt([deed], [{ characterId: "b2", kind: "skill_check" }]), deed, "someone else's roll decides nothing for her");
+  assert.deepEqual(uncheckedAttempt([deed], [{ characterId: mira.id, kind: "initiative" }]), deed);
+});
+
+// Issue 1315: the party told arriving somewhere with nothing moving them,
+// read so the turn can send the narrator back to move_party (turn.ts,
+// engine-boundary.ts unmovedArrival).
+await test("An arrival is asked only when the turn can still move the party; the reader is told of it, and of the map's location, only then.", () => {
+  assert.deepEqual(claimKindsFor({ ...GATE, arrival: true }), ["arrived"]);
+  assert.ok(claimKindsFor({ ...GATE, guard: false, arrival: true }).includes("arrived"), "a fact the map needs, read with the outcome check off too");
+  assert.ok(!claimKindsFor({ ...GATE, arrival: false }).includes("arrived"));
+  assert.match(readerSystem(["stealth"], false, true, null, false, true), /"kind":"arrived"/);
+  assert.doesNotMatch(readerSystem(["stealth"], false, true, null, false, false), /arrived/);
+  const refs = { creatures: [], party: [], speakers: [], spent: [], location: "Der Wegweiser" };
+  assert.match(renderReaderInput(["arrived"], refs, "Ihr erreicht die andere Seite."), /Map location: "Der Wegweiser"/);
+  assert.doesNotMatch(renderReaderInput(["aside"], refs, "Ihr erreicht die andere Seite."), /Map location/);
+});
+
+await test("An arrival is kept unless it names the place the map already has or only asks; a place the narration leaves unnamed still counts.", () => {
+  const text = "Ihr überquert die Holzbrücke und erreicht die andere Seite. Geht ihr weiter zur Weide?";
+  const at = { ...context(text, [...ALL, "arrived"]), location: "Der Wegweiser" };
+  const quote = "erreicht die andere Seite";
+  assert.deepEqual(checkClaims([{ kind: "arrived", place: null, quote }], at), [{ kind: "arrived", place: "", quote }]);
+  assert.deepEqual(checkClaims([{ kind: "arrived", place: "Weide", quote }], at), [{ kind: "arrived", place: "Weide", quote }]);
+  assert.deepEqual(checkClaims([{ kind: "arrived", place: "der wegweiser", quote }], at), [], "the place the map has is no arrival");
+  assert.deepEqual(checkClaims([{ kind: "arrived", place: "Weide", quote: "Geht ihr weiter zur Weide?" }], at), [], "a question moves nobody");
+  assert.deepEqual(checkClaims([{ kind: "arrived", place: "Weide", quote: "ihr steht auf der Weide" }], at), [], "a quote the narration does not hold");
+  assert.deepEqual(checkClaims([{ kind: "arrived", place: "Weide", quote }], { ...at, kinds: ALL }), [], "not asked, not kept");
+});
+
+await test("Only an arrival is sent back, and its correction names the place when the reader gave one.", async () => {
+  const { unmovedArrival, unmovedArrivalPrompt, movedParty } = await import("../src/lib/dm/engine-boundary.ts");
+  const arrival = { kind: "arrived", place: "Weide", quote: "erreicht die andere Seite" };
+  assert.deepEqual(unmovedArrival([{ kind: "aside", quote: "x" }, arrival]), arrival);
+  assert.equal(unmovedArrival([{ kind: "aside", quote: "x" }]), null);
+  assert.match(unmovedArrivalPrompt(arrival, "Der Wegweiser"), /map still has them at Der Wegweiser/);
+  assert.match(unmovedArrivalPrompt(arrival, "Der Wegweiser"), /move_party with the place's name \(Weide\)/);
+  assert.doesNotMatch(unmovedArrivalPrompt({ ...arrival, place: "" }, "Der Wegweiser"), /\(\)/);
+  const ran = (result) => [
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "move_party", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: JSON.stringify(result) },
+  ];
+  assert.ok(movedParty(ran({ ok: true })));
+  assert.ok(!movedParty(ran({ error: "move_party needs a location name.", retry: true })), "a refused move moved nobody");
+  assert.ok(movedParty([], [{ name: "move_party" }]), "a move the reply sends is the map's");
+  assert.ok(!movedParty([], [{ name: "record_event" }]));
+});
+
+// The same gap for the clock: a rest or hours told with nothing passing the
+// time, read so the turn can send the narrator back to take_rest or
+// pass_time (turn.ts, engine-boundary.ts untoldTime).
+await test("A rest and hours are asked only when the turn can still pass the time, and the reader is told of them only then.", () => {
+  assert.deepEqual(claimKindsFor({ ...GATE, clock: true }), ["rested", "elapsed"]);
+  assert.ok(claimKindsFor({ ...GATE, guard: false, clock: true }).includes("rested"), "a fact the sheets need, read with the outcome check off too");
+  assert.ok(!claimKindsFor({ ...GATE, clock: false }).includes("rested"));
+  const told = readerSystem(["stealth"], false, true, null, false, false, true);
+  assert.match(told, /"kind":"rested"/);
+  assert.match(told, /"kind":"elapsed"/);
+  assert.doesNotMatch(readerSystem(["stealth"], false, true, null, false, false, false), /rested|elapsed/);
+});
+
+await test("A rest is kept unless it only asks; hours are kept from one hour up, rounded.", () => {
+  const text = "You sleep until dawn. Three hours later the ledger turns up. Half an hour passes. Do you rest here for the night?";
+  const at = context(text, [...ALL, "rested", "elapsed"]);
+  assert.deepEqual(checkClaims([{ kind: "rested", rest: "long", quote: "You sleep until dawn" }], at), [{ kind: "rested", rest: "long", quote: "You sleep until dawn" }]);
+  assert.deepEqual(checkClaims([{ kind: "rested", rest: "long", quote: "Do you rest here for the night?" }], at), [], "a question rests nobody");
+  assert.deepEqual(checkClaims([{ kind: "rested", rest: "nap", quote: "You sleep until dawn" }], at), [], "not a rest the engine knows");
+  assert.deepEqual(checkClaims([{ kind: "elapsed", hours: "3", quote: "Three hours later" }], at), [{ kind: "elapsed", hours: 3, quote: "Three hours later" }]);
+  assert.deepEqual(checkClaims([{ kind: "elapsed", hours: 0.5, quote: "Half an hour passes" }], at), [], "less than an hour is no correction");
+  assert.deepEqual(checkClaims([{ kind: "elapsed", hours: 2.6, quote: "Three hours later" }], at), [{ kind: "elapsed", hours: 3, quote: "Three hours later" }]);
+  assert.deepEqual(checkClaims([{ kind: "rested", rest: "long", quote: "You sleep until dawn" }], { ...at, kinds: ALL }), [], "not asked, not kept");
+});
+
+await test("The first rest or hours told is sent back, each names its tool, and a take that tells them loses only those sentences.", async () => {
+  const { untoldTime, untoldTimePrompt, passedTime } = await import("../src/lib/dm/engine-boundary.ts");
+  const { withoutUntoldTime } = await import("../src/lib/dm/claims-logic.ts");
+  const rest = { kind: "rested", rest: "short", quote: "You rest an hour" };
+  const hours = { kind: "elapsed", hours: 1, quote: "An hour later" };
+  assert.deepEqual(untoldTime([{ kind: "aside", quote: "x" }, rest, hours]), rest);
+  assert.deepEqual(untoldTime([hours]), hours);
+  assert.equal(untoldTime([{ kind: "aside", quote: "x" }]), null);
+  assert.match(untoldTimePrompt(rest), /call take_rest with kind short/);
+  assert.match(untoldTimePrompt(hours), /lets an hour pass/);
+  assert.match(untoldTimePrompt({ ...hours, hours: 6 }), /about 6 hours.*pass_time \(amount 6, unit hours\)/);
+  const ran = (name, result) => [
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name, arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "c1", content: JSON.stringify(result) },
+  ];
+  assert.ok(passedTime(ran("take_rest", { ok: true })));
+  assert.ok(passedTime(ran("travel", { ok: true })));
+  assert.ok(!passedTime(ran("pass_time", { error: "Time only moves forward.", retry: true })), "a refused call passed no time");
+  assert.ok(passedTime([], [{ name: "pass_time" }]), "time the reply passes is the clock's");
+  assert.ok(!passedTime([], [{ name: "move_party" }]));
+  assert.equal(withoutUntoldTime("The fire burns low. The night passes quietly. A heron calls.", [{ kind: "elapsed", hours: 8, quote: "The night passes quietly" }]), "The fire burns low. A heron calls.");
+  assert.equal(withoutUntoldTime("The night passes quietly.", [{ kind: "elapsed", hours: 8, quote: "The night passes quietly" }]), "");
+  assert.equal(withoutUntoldTime("Unchanged.", [{ kind: "aside", quote: "Unchanged." }]), "Unchanged.");
 });
 
 world.close();

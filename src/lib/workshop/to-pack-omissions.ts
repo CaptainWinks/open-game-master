@@ -159,6 +159,7 @@ export function packOmissions(bundle: WorkshopBundle, world: BundleWorld, carrie
       ...Object.keys(bundle.world?.entryImages ?? {}).map((ref) => `${nameOf(ref)}: its picture`),
       ...bundle.npcs.filter((npc) => npc.portrait).map((npc) => `${npc.name}: their portrait`),
       ...bundle.lore.filter((lore) => lore.image).map((lore) => `${lore.title}: its picture`),
+      ...bundle.homebrew.filter((entry) => entry.kind === "race" && entry.data.pictures).map((entry) => `${entry.name}: its faces`),
     ],
   });
   add({
@@ -212,6 +213,13 @@ export function packOmissions(bundle: WorkshopBundle, world: BundleWorld, carrie
     label: "Roll tables",
     reason: "A pack has no roll tables. They stay in the workshop bundle.",
     assets: bundle.tables.map((table) => table.name),
+  });
+  add({
+    key: "themes",
+    group: "scenario",
+    label: "Visual themes",
+    reason: "A pack carries no colours or pictures for the app. Themes stay in the workshop bundle.",
+    assets: bundle.themes.map((theme) => theme.name),
   });
   add({
     key: "shops",

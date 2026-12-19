@@ -15,9 +15,11 @@ import {
   Users,
   Flag,
   Orbit,
+  Palette,
 } from "lucide-react";
 import type { WorkshopSummary } from "@/app/workshop/types";
 import type { IconRef } from "@/lib/icons";
+import { pluralOf } from "@/lib/messages-logic";
 
 // The systems a workshop is made of, and how each one counts itself.
 //
@@ -41,7 +43,7 @@ export type WorldCount = { entries: number; links: number; events: number; secre
 
 // Each system's painted glyph (scripts/icon-set.mjs paints them).
 export function systemGlyph(id: SystemId): IconRef {
-  return { kind: "glyph", key: `system-${id}` };
+  return { kind: "glyph", key: id === "themes" ? "ui-paint" : `system-${id}` };
 }
 
 export const WORKSHOP_SYSTEMS = [
@@ -57,6 +59,7 @@ export const WORKSHOP_SYSTEMS = [
   { id: "homebrew", icon: FlaskConical },
   { id: "lore", icon: BookOpen },
   { id: "tables", icon: Dices },
+  { id: "themes", icon: Palette },
   { id: "rules", icon: Scale },
   { id: "plugin", icon: Puzzle },
   { id: "share", icon: Share2 },
@@ -75,11 +78,11 @@ export function isSystemId(value: string | null): value is SystemId {
 type Translator = (key: string, vars?: Record<string, string | number>) => string;
 
 export function systemLabel(t: Translator, id: SystemId): string {
-  return ({ "world": t("WorldForge"), "storyboard": t("Storyboard"), "party": t("Party"), "maps": t("Battle maps"), "region": t("Region"), "encounters": t("Encounters"), "cast": t("Cast", { context: "workshop.system.cast.label" }), "factions": t("Factions"), "bestiary": t("Bestiary"), "homebrew": t("Homebrew"), "lore": t("Lore", { context: "workshop.system.lore.label" }), "tables": t("Tables"), "rules": t("Rules"), "plugin": t("Plugin"), "share": t("Share", { context: "workshop.system.share.label" }) } as Record<string, string>)[id] ?? String(id);
+  return ({ "world": t("WorldForge"), "storyboard": t("Storyboard"), "party": t("Party"), "maps": t("Battle maps"), "region": t("Region"), "encounters": t("Encounters"), "cast": t("Cast", { context: "workshop.system.cast.label" }), "factions": t("Factions"), "bestiary": t("Bestiary"), "homebrew": t("Homebrew"), "lore": t("Lore", { context: "workshop.system.lore.label" }), "tables": t("Tables"), "themes": t("Themes"), "rules": t("Rules"), "plugin": t("Plugin"), "share": t("Share", { context: "workshop.system.share.label" }) } as Record<string, string>)[id] ?? String(id);
 }
 
 export function systemBlurb(t: Translator, id: SystemId): string {
-  return ({ "world": t("Build the world"), "storyboard": t("Plan the arc"), "party": t("Who it is built for"), "maps": t("Rooms to fight in"), "region": t("The overworld & its places"), "encounters": t("Fights, budgeted"), "cast": t("NPCs & agendas"), "factions": t("Powers & standing"), "bestiary": t("Homebrew monsters"), "homebrew": t("Items, spells & options"), "lore": t("Facts, handouts & shops"), "tables": t("Roll tables"), "rules": t("House & variant"), "plugin": t("Build a world pack"), "share": t("Export a bundle") } as Record<string, string>)[id] ?? String(id);
+  return ({ "world": t("Build the world"), "storyboard": t("Plan the arc"), "party": t("Who it is built for"), "maps": t("Rooms to fight in"), "region": t("The overworld & its places"), "encounters": t("Fights, budgeted"), "cast": t("NPCs & agendas"), "factions": t("Powers & standing"), "bestiary": t("Homebrew monsters"), "homebrew": t("Items, spells & options"), "lore": t("Facts, handouts & shops"), "tables": t("Roll tables"), "themes": t("Colours & pictures"), "rules": t("House & variant"), "plugin": t("Build a world pack"), "share": t("Export a bundle") } as Record<string, string>)[id] ?? String(id);
 }
 
 // What a card shows big and what the system title says after its name.
@@ -88,8 +91,11 @@ export function systemBlurb(t: Translator, id: SystemId): string {
 export type SystemCount = { figure: string | null; phrase: string; total: number };
 
 // A counted word with its plural: "3 fights", "1 fight".
-function countWord(t: Translator, key: string, count: number): string {
-  return t(key, { count });
+// The catalog-key form these took ("workshop.system.encounters.count") had
+// no entry in any language, so every tile printed its key; the plural pair
+// is the English itself, which a catalog translates as a pair.
+function countWord(t: Translator, one: string, other: string, count: number): string {
+  return pluralOf(t)(one, other, { count });
 }
 
 export function systemCount(
@@ -111,9 +117,9 @@ export function systemCount(
         figure: String(world.entries),
         phrase: world.entries
           ? [
-              countWord(t, "workshop.system.world.entries", world.entries),
-              countWord(t, "workshop.system.world.links", world.links),
-              countWord(t, "workshop.system.world.events", world.events),
+              countWord(t, "{count} entry", "{count} entries", world.entries),
+              countWord(t, "{count} link", "{count} links", world.links),
+              countWord(t, "{count} event", "{count} events", world.events),
             ].join(", ")
           : t("an empty world"),
         total: pieces,
@@ -126,7 +132,7 @@ export function systemCount(
           plugin === null
             ? t("counting")
             : plugin
-              ? countWord(t, "workshop.system.plugin.pack", plugin)
+              ? countWord(t, "{count} entry in the pack", "{count} entries in the pack", plugin)
               : t("no pack yet"),
         total: plugin ?? 0,
       };
@@ -137,14 +143,14 @@ export function systemCount(
         phrase:
           pregens === null
             ? t("at level {level}", { level: party.level })
-            : `${t("at level {level}", { level: party.level })}, ${countWord(t, "workshop.system.party.pregens", pregens)}`,
+            : `${t("at level {level}", { level: party.level })}, ${countWord(t, "{count} pregen ready", "{count} pregens ready", pregens)}`,
         total: pregens ?? 0,
       };
     }
     case "homebrew":
       return {
         figure: homebrew === null ? null : String(homebrew),
-        phrase: homebrew === null ? t("counting") : countWord(t, "workshop.system.homebrew.count", homebrew),
+        phrase: homebrew === null ? t("counting") : countWord(t, "{count} piece of homebrew", "{count} pieces of homebrew", homebrew),
         total: homebrew ?? 0,
       };
     case "storyboard": {
@@ -156,7 +162,7 @@ export function systemCount(
       };
     }
     case "maps":
-      return { figure: String(contents.maps), phrase: countWord(t, "{count} in the drawer", contents.maps), total: contents.maps };
+      return { figure: String(contents.maps), phrase: countWord(t, "{count} in the drawer", "{count} in the drawer", contents.maps), total: contents.maps };
     case "region": {
       // Places live here: the overworld pins every location the workshop
       // knows, so they are counted on this card rather than on Lore, whose
@@ -166,20 +172,20 @@ export function systemCount(
       const drawn = count ? t("the overworld is drawn") : t("no overworld yet");
       return {
         figure: String(count + places),
-        phrase: places ? `${drawn}, ${countWord(t, "workshop.system.region.places", places)}` : drawn,
+        phrase: places ? `${drawn}, ${countWord(t, "{count} place on it", "{count} places on it", places)}` : drawn,
         total: count + places,
       };
     }
     case "encounters":
       return {
         figure: String(contents.encounters),
-        phrase: countWord(t, "workshop.system.encounters.count", contents.encounters),
+        phrase: countWord(t, "{count} fight", "{count} fights", contents.encounters),
         total: contents.encounters,
       };
     case "cast":
       return {
         figure: String(contents.npcs),
-        phrase: countWord(t, "workshop.system.cast.count", contents.npcs),
+        phrase: countWord(t, "{count} person", "{count} people", contents.npcs),
         total: contents.npcs,
       };
     case "factions":
@@ -188,7 +194,7 @@ export function systemCount(
     case "bestiary":
       return {
         figure: bestiary === null ? null : String(bestiary),
-        phrase: bestiary === null ? t("counting") : countWord(t, "workshop.system.bestiary.count", bestiary),
+        phrase: bestiary === null ? t("counting") : countWord(t, "{count} monster", "{count} monsters", bestiary),
         total: bestiary ?? 0,
       };
     case "lore": {
@@ -196,19 +202,24 @@ export function systemCount(
       // names them too (audit WA-10).
       const count = contents.lore;
       const shops = contents.shops ?? 0;
-      const entries = countWord(t, "workshop.system.lore.entries", count);
+      const entries = countWord(t, "{count} entry", "{count} entries", count);
       return {
         figure: String(count + shops),
-        phrase: shops ? `${entries}, ${countWord(t, "workshop.system.lore.shops", shops)}` : entries,
+        phrase: shops ? `${entries}, ${countWord(t, "{count} shop", "{count} shops", shops)}` : entries,
         total: count + shops,
       };
     }
     case "tables":
       return {
         figure: String(contents.tables),
-        phrase: countWord(t, "workshop.system.tables.count", contents.tables),
+        phrase: countWord(t, "{count} table", "{count} tables", contents.tables),
         total: contents.tables,
       };
+    case "themes": {
+      // Absent from an older server's counts.
+      const count = contents.themes ?? 0;
+      return { figure: String(count), phrase: countWord(t, "{count} theme", "{count} themes", count), total: count };
+    }
     case "rules":
       return {
         figure: contents.houseRules ? t("set") : t("none", { context: "workshop.system.rules.figureNone" }),

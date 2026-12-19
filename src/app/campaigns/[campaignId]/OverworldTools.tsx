@@ -26,7 +26,7 @@ import { PanelError, kitButtonClass, panelField } from "./PanelKit";
 import type { OverworldTile, TileSkin } from "@/lib/overworld/logic";
 import { DEFAULT_SKIN } from "@/lib/overworld/logic";
 import {
-  brushLabelKey,
+  brushLabel,
   MAX_BRUSH_RADIUS,
   OVERWORLD_BRUSHES,
   OVERWORLD_BRUSH_TILES,
@@ -36,7 +36,7 @@ import {
   FEATURE_LIMITS,
   OVERWORLD_SIZES,
   PATH_KINDS,
-  sizeLabelKey,
+  sizeName,
   type LabelSize,
   type OverworldSize,
   type PathKind,
@@ -49,7 +49,9 @@ import { useT, useTp } from "@/lib/locale";
 
 // What the panel's own dialog asks for, by what a tap meant.
 export type OverworldAsk =
-  | { kind: "pin"; at: { x: number; y: number } }
+  // `pinId`: a pin already there, tapped again to relabel it or to show or
+  // hide it (overworld.ts OverworldPin hidden).
+  | { kind: "pin"; at: { x: number; y: number }; pinId?: string; label?: string }
   | { kind: "rename"; locationId: string }
   | { kind: "label"; at: { x: number; y: number } };
 
@@ -79,6 +81,16 @@ export function askCopy(
       submitLabel: t("Write it"),
     };
   }
+  if (ask?.kind === "pin" && ask.pinId) {
+    return {
+      title: t("Change the pin"),
+      label: t("Leave it empty for a plain marker."),
+      defaultValue: ask.label ?? "",
+      maxLength: 60,
+      allowEmpty: true,
+      submitLabel: t("Save the pin"),
+    };
+  }
   return {
     title: t("Label the pin"),
     label: t("Leave it empty for a plain marker."),
@@ -97,11 +109,15 @@ export async function importAzgaarFiles<Data extends { map: { width: number; hei
   campaignId: string,
   files: string[],
   size: OverworldSize,
+  // The realm whose map the import replaces (issue 1352): the one on screen.
+  // Left out when the map named none (a host from before realms), so the
+  // import lands where it always did.
+  realmId?: string,
 ): Promise<{ data: Data; note: string } | { error: string }> {
   const response = await fetch(`/api/campaigns/${campaignId}/overworld/import`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ files, ...size }),
+    body: JSON.stringify({ files, ...size, ...(realmId === undefined ? {} : { realmId }) }),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -257,7 +273,7 @@ export function PaintTools({
               className="size-2.5 rounded-sm"
               style={{ backgroundColor: skin[OVERWORLD_BRUSH_TILES[value]].fill }}
             />
-            {t(brushLabelKey(value))}
+            {brushLabel(t, value)}
           </button>
         ))}
       </div>
@@ -519,7 +535,7 @@ export function FileTools({
             { value: "current", label: t("At this size ({width} by {height})", { width: mapSize.width, height: mapSize.height }) },
             ...OVERWORLD_SIZES.map((entry) => ({
               value: entry.id as string,
-              label: t("{label} ({width} by {height})", { label: t(sizeLabelKey(entry.id)), width: entry.width, height: entry.height }),
+              label: t("{label} ({width} by {height})", { label: sizeName(t, entry.id), width: entry.width, height: entry.height }),
             })),
           ]}
           className="min-w-0 max-w-full"

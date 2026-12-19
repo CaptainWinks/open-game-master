@@ -1,7 +1,11 @@
 // The sound library: the cue catalog's shape, and the rules for changing
 // what the table is hearing.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { register } from "node:module";
+import { withSearchTerms } from "./lib/ambience-search.mjs";
+import { AMBIENCE_PROMPTS } from "./lib/ambience-prompts.mjs";
 
 register("./lib/register-alias.mjs", import.meta.url);
 
@@ -9,12 +13,16 @@ const { AMBIENCE_CUES, BED_CUES, MUSIC_CUES, STING_CUES, bedUnderMusic, cueById,
   await import("../src/lib/ambience/catalog.ts");
 const {
   EMPTY_AMBIENCE,
+  SKY_BEDS,
   applyAuto,
+  arrivalBed,
   combatGuess,
   describeAmbience,
   normalizeAmbience,
   sameAmbience,
   setCue,
+  skyGuess,
+  underSky,
 } = await import("../src/lib/ambience/logic.ts");
 
 let passed = 0;
@@ -33,14 +41,42 @@ test("every cue is complete and uniquely named", () => {
     assert.match(cue.id, /^[a-z][a-z_]*$/, `${cue.id} is not a usable tool enum value`);
     assert.ok(cue.label, `${cue.id} has no label`);
     assert.ok(cue.blurb, `${cue.id} has no blurb`);
-    assert.ok(cue.search.length > 0, `${cue.id} tells the fetch script nothing to look for`);
     assert.ok(cue.gain > 0 && cue.gain <= 1, `${cue.id} has a nonsense gain`);
-    // A bed or a music cue with no keywords can never be inferred, which is
-    // half the point of the layer. Stings are only ever asked for by name.
-    if (cue.layer !== "sting") {
-      assert.ok(cue.keywords.length > 0, `${cue.id} can never be inferred`);
-    }
   }
+});
+
+test("the fetcher has archive queries and keywords for every cue", () => {
+  for (const cue of AMBIENCE_CUES.map(withSearchTerms)) {
+    assert.ok(cue.search.length > 0 && cue.search.every((term) => term.trim()), cue.id);
+    assert.ok(cue.keywords.length > 0 && cue.keywords.every((term) => term.trim()), cue.id);
+  }
+});
+
+test("archive searches keep the eldritch moan distinct from beast and dragon calls", () => {
+  for (const [id, subject] of [
+    ["roar", /eldritch|otherworldly|alien/i],
+    ["beast_roar", /beast|animal/i],
+    ["dragon_roar", /dragon/i],
+  ]) {
+    const { search, keywords } = withSearchTerms(cueById(id));
+    assert.match(search[0], subject, id);
+    assert.match(keywords.join(" "), subject, id);
+  }
+});
+
+test("the old roar stays eldritch and the natural calls have distinct ids", () => {
+  assert.match(cueById("roar").label, /eldritch/i);
+  for (const id of ["beast_roar", "dragon_roar", "group_battle_cry", "evil_laugh"]) {
+    assert.equal(cueById(id)?.layer, "sting");
+  }
+  assert.equal(underSky("harbour", "storm"), "storm");
+  assert.equal(underSky("tavern_quiet", "storm"), "tavern_quiet");
+});
+
+test("the offline generator has a prompt for each room and mood, and no stings", () => {
+  const loops = [...BED_CUES, ...MUSIC_CUES].map((cue) => cue.id);
+  assert.deepEqual(Object.keys(AMBIENCE_PROMPTS).sort(), loops.sort());
+  for (const id of loops) assert.ok(AMBIENCE_PROMPTS[id].trim(), id);
 });
 
 test("lookup respects the layer", () => {
@@ -134,8 +170,16 @@ console.log(`ambience: ${passed} tests passed`);
 const { nextTrackFile, parseManifest, parseTrackFile } = await import("../src/lib/ambience/library.ts");
 const { buildPack, installPack, readPack } = await import("../src/lib/ambience/pack.ts");
 const { AmbiencePlayer, CROSSFADE_MS, DUCK } = await import("../src/lib/ambience/player.ts");
-const { acceptLicense, admit, durationOk, redistributable, relevant, spokenWord } = await import("./lib/ambience-gate.mjs");
+const { acceptLicense, admit, durationOk, redistributable, relevant, spokenWord, verifiedRecording } = await import("./lib/ambience-gate.mjs");
 const { packable } = await import("../src/lib/ambience/pack.ts");
+
+test("a short edited clip must match its pin before it can bypass the download size check", () => {
+  const url = "https://example.org/clip.opus";
+  const pin = url + "#sha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  assert.equal(verifiedRecording(url, Buffer.from("abc")), false);
+  assert.equal(verifiedRecording(pin, Buffer.from("abc")), true);
+  assert.throws(() => verifiedRecording(pin, Buffer.from("xyz")), /differs/);
+});
 
 test("a track file names its cue and its take", () => {
   assert.deepEqual(parseTrackFile("tavern.mp3"), { cueId: "tavern", variant: 1, extension: ".mp3" });
@@ -144,6 +188,43 @@ test("a track file names its cue and its take", () => {
   assert.equal(parseTrackFile("polka.mp3"), null, "a file for no cue belongs to nothing");
   assert.equal(parseTrackFile("../tavern.mp3"), null, "a path is not a track name");
   assert.equal(parseTrackFile("deep_forest-2.m4a").cueId, "deep_forest");
+  assert.equal(parseTrackFile("scream_close.opus").cueId, "scream_close", "not a take of the scream");
+});
+
+// readLock tells a shipped file from an older one by its hash, so a pin's
+// hash has to be its file's: a replaced recording needs its pin redone.
+test("every shipped pin carries its file's hash", () => {
+  const shipped = JSON.parse(readFileSync(new URL("../src/lib/ambience/sources.json", import.meta.url), "utf8"));
+  for (const [file, pin] of Object.entries(shipped)) {
+    const bytes = readFileSync(new URL(`../public/ambience/${file}`, import.meta.url));
+    assert.equal(pin.sha256, createHash("sha256").update(bytes).digest("hex"), `${file}: pin hash`);
+  }
+});
+
+// One recording can serve two cues that want different moments of it.
+test("a pin can take a piece of its recording", async () => {
+  const { cutArgs, cutOf, pieceKey } = await import("./lib/ambience-gate.mjs");
+  const { default: shipped } = await import("../src/lib/ambience/sources.json", { with: { type: "json" } });
+  const whole = shipped["scream.opus"];
+  const piece = shipped["scream_close.opus"];
+  assert.equal(piece.url, whole.url, "the close scream is cut from the scream's own recording");
+  assert.equal(cutOf(whole), null);
+  assert.deepEqual(cutOf(piece), { from: 0.8, seconds: 3.5 });
+  assert.equal(pieceKey(whole), whole.url);
+  assert.notEqual(pieceKey(piece), pieceKey(whole), "so the whole being here does not stop the piece being fetched");
+  assert.match(piece.title, /\(excerpt\)$/, "and it is credited as part of the work");
+  // A cut nobody could make is no cut, and the file is taken whole.
+  assert.equal(cutOf({ url: "x", cut: { from: -1, seconds: 3 } }), null);
+  assert.equal(cutOf({ url: "x", cut: { from: 0, seconds: 0 } }), null);
+  const args = cutArgs({ from: 0.8, seconds: 3.5 });
+  assert.deepEqual(args.seek, ["-ss", "0.8"]);
+  assert.deepEqual(args.keep.slice(0, 2), ["-t", "3.5"]);
+  assert.match(args.keep[3], /afade=t=out:st=2\.625:d=0\.875$/, "it fades out over its last quarter");
+  assert.match(cutArgs({ from: 0, seconds: 60 }).keep[3], /afade=t=out:st=59:d=1$/, "a second at most");
+  // The sting it was cut for is one the catalog has, and one that makes a
+  // picture played with it a pop scare.
+  assert.equal(cueById("scream_close")?.layer, "sting");
+  assert.equal(cueById("scream_close")?.startle, true);
 });
 
 test("the next take takes the lowest free number", () => {
@@ -359,6 +440,41 @@ function makePlayer(options = {}) {
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test("a gale in snow falls back to wind on an older pack", () => {
+  const { player, fake } = makePlayer();
+  player.setTracks({ wind: ["wind.opus"] });
+  player.setLevels({ master: 1, bed: 1, music: 1, muted: false, ducked: false });
+  player.setUnlocked(true);
+  player.setScene("snowstorm", null);
+  assert.equal(fake.made[0]?.src, "wind.opus");
+});
+
+test("older packs retain their spell sounds until a specific take is available", () => {
+  const { player, fake } = makePlayer();
+  player.setUnlocked(true);
+  player.setLevels({ master: 1, bed: 1, music: 1, muted: false, ducked: false });
+  const tracks = { magic_cast: ["cast.opus"], spell_dark: ["dark.opus"] };
+  player.setTracks(tracks);
+  player.sting("spell_acid");
+  player.sting("teleport");
+  assert.deepEqual(fake.made.map((audio) => audio.src), ["dark.opus", "cast.opus"]);
+  player.setTracks({ ...tracks, spell_acid: ["acid.opus"] });
+  player.sting("spell_acid");
+  assert.equal(fake.made.at(-1).src, "acid.opus");
+});
+
+test("a library installed before the creature calls still answers a scare", () => {
+  const { player, fake } = makePlayer();
+  player.setUnlocked(true);
+  player.setLevels({ master: 1, bed: 1, music: 1, muted: false, ducked: false });
+  player.setTracks({ roar: ["roar.opus"], scream_close: ["close.opus"], scream: ["scream.opus"] });
+  for (const cue of ["beast_roar", "dragon_roar", "monster_snarl", "monster_screech", "horror_sting", "banshee_wail"]) {
+    assert.equal(cueById(cue)?.startle, true, `${cue} is offered to the scare reader`);
+    player.sting(cue);
+  }
+  assert.deepEqual(fake.made.map((audio) => audio.src).sort(), ["close.opus", "roar.opus", "scream.opus"]);
+});
+
 await (async () => {
   const { player, fake, advance } = makePlayer();
   player.setTracks({ tavern: ["/ambience/tavern.mp3"], battle: ["/ambience/battle.mp3", "/ambience/battle-2.mp3"] });
@@ -524,6 +640,50 @@ await (async () => {
   passed += 1;
 })();
 
+// A sting primed ahead of its moment is fetched once and played from the
+// element that fetched it.
+await (async () => {
+  const { player, fake } = makePlayer();
+  player.setTracks({ scream_close: ["/ambience/scream_close.opus"], thunder: ["/ambience/thunder.ogg"] });
+  player.setLevels({ master: 1, bed: 1, music: 1, muted: false, ducked: false });
+  player.prime("roar");
+  assert.equal(fake.made.length, 0, "no file, nothing to prime");
+  player.prime("scream_close");
+  player.prime("scream_close");
+  assert.equal(fake.made.length, 1, "primed once, before any gesture");
+  const primed = fake.made[0];
+  assert.equal(primed.src, "/ambience/scream_close.opus");
+  assert.equal(primed.preload, "auto");
+  assert.equal(primed.playCalls, 0, "priming plays nothing");
+  let handed = 0;
+  let src = primed.src;
+  Object.defineProperty(primed, "src", { get: () => src, set: (value) => { handed += 1; src = value; } });
+  player.setUnlocked(true);
+  player.sting("scream_close");
+  await flush();
+  assert.equal(fake.made.length, 1, "the sting plays from the primed element");
+  assert.equal(primed.playCalls, 1);
+  assert.equal(handed, 0, "and is not handed its file again, which would fetch it again");
+  // Another sound takes a primed element that is idle; the scare's sting
+  // then loads as it plays.
+  primed.paused = true;
+  player.prime("scream_close");
+  player.sting("thunder");
+  await flush();
+  assert.equal(fake.made.length, 2, "another sound is made its own element while the pool has room");
+  assert.equal(fake.made[1].src, "/ambience/thunder.ogg");
+  assert.equal(primed.playCalls, 1, "and leaves the primed one waiting");
+  player.sting("scream_close");
+  await flush();
+  assert.equal(fake.made.length, 2);
+  assert.equal(primed.playCalls, 2, "which then plays its own sting");
+  player.setLevels({ muted: true });
+  player.prime("thunder");
+  assert.equal(fake.made.length, 2, "a muted listener fetches nothing ahead");
+  player.dispose();
+  passed += 1;
+})();
+
 await (async () => {
   const { player, fake } = makePlayer();
   player.setTracks({ thunder: ["/ambience/thunder.ogg"] });
@@ -571,6 +731,40 @@ test("a fight takes its own ground as the bed, and its end takes off only the fi
   assert.deepEqual(combatGuess(fighting, { fighting: false }), { music: null });
   assert.deepEqual(combatGuess(fighting, { fighting: false, placeMusic: "calm" }), { music: "calm" }, "back to the place's own music");
   assert.deepEqual(combatGuess({ ...tavern, music: "dread" }, { fighting: false }), {}, "the GM's own music stays after the fight");
+});
+
+// #1192: the rain played on after the story said it had stopped. The sky
+// put its bed on and a clear sky had no opinion, so nothing took it off.
+test("a sky that stops making its sound hands the bed back to the place", () => {
+  assert.deepEqual(skyGuess("forest", "rain", "forest"), { bed: "rain" }, "rain takes an outdoor bed");
+  assert.deepEqual(skyGuess(null, "storm", null), { bed: "storm" }, "and silence");
+  assert.deepEqual(skyGuess("cave", "storm", "cave"), {}, "a cave keeps its drip");
+  assert.deepEqual(skyGuess("rain", null, "forest"), { bed: "forest" }, "the rain stops: the place's own bed");
+  assert.deepEqual(skyGuess("storm", "rain", "forest"), { bed: "rain" }, "a storm easing to rain");
+  assert.deepEqual(skyGuess("wind", null, null), { bed: null }, "no place bed: silence");
+  assert.deepEqual(skyGuess("rain", null, "rain"), { bed: null }, "a place stored with the rain never replays it");
+  assert.deepEqual(skyGuess("forest", null, "forest"), {}, "a clear sky over the wood changes nothing");
+  const held = { ...EMPTY_AMBIENCE, bed: "rain", held: ["bed"] };
+  assert.equal(applyAuto(held, skyGuess("rain", null, "forest")).state.bed, "rain", "held rain stays");
+  for (const bed of SKY_BEDS) assert.equal(cueById(bed)?.layer, "bed", `${bed} is a bed`);
+});
+
+test("arriving takes the place's bed under the sky, and lets a stale sky go", () => {
+  const none = { placeBed: null, leftBed: null, skyBed: null, toneBed: null };
+  assert.equal(arrivalBed("tavern", { ...none, placeBed: "plains", skyBed: "rain" }), "rain", "rain on the plains");
+  assert.equal(arrivalBed("rain", { ...none, placeBed: "tavern", skyBed: "rain" }), "tavern", "indoors from the rain");
+  assert.equal(arrivalBed("forest", { ...none, placeBed: "plains" }), "plains");
+  assert.equal(arrivalBed("tavern", { ...none, leftBed: "tavern", skyBed: "rain" }), "rain", "out of the tavern into the rain");
+  assert.equal(arrivalBed("tavern", { ...none, leftBed: "tavern", toneBed: "crypt" }), "crypt", "#929: the table's tone");
+  assert.equal(arrivalBed("tavern", { ...none, leftBed: "tavern" }), null, "#929: silence");
+  assert.equal(arrivalBed("rain", { ...none }), null, "rain under a clear sky is let go");
+  assert.equal(arrivalBed("rain", { ...none, skyBed: "rain" }), undefined, "still raining: it plays on");
+  assert.equal(arrivalBed("forest", { ...none, skyBed: "rain" }), undefined, "a bed the GM chose stays");
+  assert.equal(arrivalBed(null, { ...none }), undefined, "nothing playing stays so");
+  assert.equal(arrivalBed("forest", { ...none, placeBed: "rain" }), undefined, "a place stored with the rain is no kind");
+  assert.equal(underSky("forest", "storm"), "storm");
+  assert.equal(underSky("crypt", "storm"), "crypt");
+  assert.equal(underSky("forest", null), "forest");
 });
 
 await (async () => {

@@ -52,6 +52,7 @@ import type { ToolError, ToolResult } from "@/lib/dm/tool-errors";
 import { containsPhrase } from "@/lib/language/text-logic";
 import { isConditionNamed } from "@/lib/srd/feature-names";
 import { conditionEffectsFor } from "@/lib/srd/condition-effects";
+import { conditionByTableWord } from "@/lib/dm/condition-words-logic";
 import { afflictionStress } from "@/lib/dm/afflictions";
 // The marks that end when their holder is incapacitated (Hexblade's Curse).
 import { endIncapacitationHeld } from "@/lib/dm/ar-wbf-warlock-marks";
@@ -68,10 +69,12 @@ function knownConditions(): string[] {
 // whole, or one with a bracket note ("Frightened (dragon)"), by
 // src/lib/srd/feature-names.ts; any other name stays as written, because
 // custom story conditions are legal (conditionNameRefusal turns away the
-// one that only holds a condition among other words).
+// one that only holds a condition among other words). An SRD condition by
+// the word a French, German or Spanish table's sheets print is that
+// condition (condition-words-logic.ts).
 export function canonicalCondition(raw: string): string {
   const cleaned = raw.trim().toLowerCase().slice(0, 40);
-  return knownConditions().find((name) => isConditionNamed(cleaned, name)) ?? cleaned;
+  return knownConditions().find((name) => isConditionNamed(cleaned, name)) ?? conditionByTableWord(cleaned) ?? cleaned;
 }
 
 // A condition no rule knows is the table's own story condition: legal, and
@@ -508,6 +511,11 @@ export function handleSetCondition(
     const spell = breakConcentration(campaign, turnId, sheet.id, `became ${normalized}`);
     const released = releaseGrapplesHeldBy(campaign, sheet.id);
     const ended = endIncapacitationHeld(sheet.id);
+    // Published above before these ended: told again, or the sheet still
+    // showed the curse (issue #1430).
+    if (ended.length) {
+      publishSheet(campaign, sheet.id);
+    }
     lost = {
       ...(spell ? { concentrationBroken: `${sheet.name} loses concentration on ${spell}.` } : {}),
       ...(ended.length ? { featureEnded: `${sheet.name}'s ${ended.join(" and ")} ends.` } : {}),

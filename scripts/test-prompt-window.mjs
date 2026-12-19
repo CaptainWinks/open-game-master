@@ -177,6 +177,60 @@ function table(title, lines) {
   console.log("ok: an empty reply at the output cap is logged with the prompt size");
 }
 
+// A saved completion must reach the narrator on the same request as stale
+// dialogue. A scripted backend checks the request, not the model's judgment.
+{
+  mode = "narrate";
+  const { insertQuest } = await import("../src/lib/db/quests.ts");
+  const campaign = table("Quest status", 0);
+  insertQuest({ campaignId: campaign.id, title: "Die vermisste Botenrolle", status: "done" });
+  insertQuest({ campaignId: campaign.id, title: "Secret completed errand", status: "done", visibility: "dm" });
+  insertCampaignMessage({ campaignId: campaign.id, seq: allocateSeq(campaign.id), authorType: "dm", userId: null, characterId: null, content: "Die Wache behauptet: Die vermisste Botenrolle ist noch offen." });
+  insertCampaignMessage({ campaignId: campaign.id, seq: allocateSeq(campaign.id), authorType: "player", userId: lead.id, characterId: null, content: "Ist die vermisste Botenrolle erledigt?" });
+  const first = requests.length;
+  await startDmTurn(campaign.id);
+  assert.equal(getDmTurn(getLatestDmTurnId(campaign.id)).status, "done");
+  const turnRequest = requests.slice(first).find((request) =>
+    request.messages.some((message) => message.role === "assistant" && String(message.content).includes("noch offen")),
+  );
+  assert.ok(turnRequest, "the narrator saw the earlier contradictory dialogue");
+  const context = turnRequest.messages.map(({ content }) => String(content)).join("\n");
+  assert.match(context, /Quest book status \(authoritative over earlier narration and NPC dialogue/);
+  assert.match(context, /Die vermisste Botenrolle: completed/);
+  assert.doesNotMatch(context, /Secret completed errand/);
+  console.log("ok: authoritative visible quest status accompanies contradictory dialogue");
+}
+
+// ---- a table of several realms pays one short line, a table of one nothing ----
+// Issue 1352: the GM reads the realm the party is in and its ways onward
+// only when the campaign has more than its home realm. The same table with
+// and without an island across the sea differs by that line alone.
+{
+  mode = "narrate";
+  const { upsertCurrentLocation } = await import("../src/lib/db/locations.ts");
+  const { createRealm, createCrossing } = await import("../src/lib/db/realms.ts");
+  const stateOf = async (several) => {
+    const campaign = table("Realm cost", 0);
+    const isle = several ? createRealm(campaign.id, { name: "Isle of Vey", kind: "island" }) : null;
+    upsertCurrentLocation({ campaignId: campaign.id, name: "Port Vey", ...(isle ? { realmId: isle.id } : {}) });
+    if (isle) {
+      createCrossing(campaign.id, { kind: "sea", fromRealm: "", toRealm: isle.id, fromPlace: "Gullhaven", toPlace: "Port Vey", miles: 120 });
+    }
+    insertCampaignMessage({ campaignId: campaign.id, seq: allocateSeq(campaign.id), authorType: "player", userId: lead.id, characterId: null, content: "We look along the quay." });
+    const first = requests.length;
+    await startDmTurn(campaign.id);
+    return requests.slice(first)[0].messages.map(({ content }) => String(content ?? "")).join("\n");
+  };
+  const one = await stateOf(false);
+  const several = await stateOf(true);
+  assert.doesNotMatch(one, /Realm:/, "a table of one realm was told of realms");
+  const line = /Realm: Isle of Vey \(island\)\. Ways onward: ship to home from Port Vey\./.exec(several)?.[0];
+  assert.ok(line, "a table of several realms was not told where the party is");
+  const extra = estimateTokens(several) - estimateTokens(one);
+  assert.ok(extra > 0 && extra <= 40, `the realm state costs ${extra} tokens on a table of several realms (keep it under 40)`);
+  console.log(`ok: the realm state costs ${extra} tokens on a table of several realms and none on a table of one`);
+}
+
 server.close();
 // ---- 3. an agent program is charged for the catalogue it is handed -------------
 {
@@ -266,6 +320,21 @@ server.close();
   process.env.OPENAI_COMPAT_CONTEXT = String(FULL_WINDOW);
   try {
     assert.equal(dmTurnTuning(chat).toolProfile, "full", "a 64K window plays on the full set");
+    // A list per side there: the one list for both (issue 1401) would push
+    // it to the trimmed set.
+    assert.equal(dmTurnTuning(chat).steadyTools, false, "a 64K window was given the one list for both sides of a fight");
+    // A window that holds it is offered the one list, and charged for it.
+    process.env.OPENAI_COMPAT_CONTEXT = "131072";
+    for (const campaign of [chat, everyFamily]) {
+      const imageEnabled = campaign.settings.imageGenerationEnabled && campaign.settings.autoImages;
+      assert.equal(dmTurnTuning(campaign).steadyTools, true, "a 128K window keeps a list per side");
+      const steady = dmTurnTools(campaign, false, imageEnabled, false, true);
+      assert.deepEqual(dmTurnTools(campaign, true, imageEnabled, false, true), steady, "the one list differs in a fight");
+      assert.equal(dmTurnToolTokens(campaign), cost(steady), "the one list is not what the turn is charged");
+      const perSide = Math.max(cost(dmTurnTools(campaign, false, imageEnabled, false)), cost(dmTurnTools(campaign, true, imageEnabled, false)));
+      assert.ok(cost(steady) > perSide, "the one list holds less than either side");
+      assert.ok(131_072 - cost(steady) >= MIN_STORY_ROOM_TOKENS, "the one list leaves a 128K window less than the full profile's room");
+    }
   } finally {
     process.env.OPENAI_COMPAT_CONTEXT = String(WINDOW);
   }

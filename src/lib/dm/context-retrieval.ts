@@ -1,11 +1,14 @@
 import type { TableLanguage } from "@/lib/schemas/game-settings";
+import { realmScope } from "@/lib/realms/realm-here";
+import { inRealm } from "@/lib/realms/realm-scope-logic";
 import type { Campaign } from "@/lib/db/campaigns";
 import type { CampaignMessage } from "@/lib/db/messages";
 import { listLoreWithEmbeddings } from "@/lib/db/lore";
 import { canonAdmits } from "@/lib/worldforge/canon";
 import { listRuleChunksWithEmbeddings } from "@/lib/db/rules";
 import { embed, similarityOf } from "@/lib/embeddings";
-import { probeCustomContextWindow, probeCustomModelParams, storyContextTokens } from "@/lib/model-client";
+import { probeCustomContextWindow, probeCustomModelParams, resolveCustomModel, storyContextTokens } from "@/lib/model-client";
+import { endpointKind } from "@/lib/dm/sampling-logic";
 import { ollamaModelInfo } from "@/lib/model-registry/discovery";
 import { loreExcerpt, renderLoreBlock, type LoreTrace, type WorldLoreEntry } from "@/lib/dm/world-lore-logic";
 import { loreBudgetChars, selectLore, type LoreMoment } from "@/lib/dm/lore-selection";
@@ -153,6 +156,12 @@ export async function probeStoryWindow(settings: Campaign["settings"]): Promise<
   await Promise.all([
     probeCustomContextWindow(settings.customBaseUrl, settings.customApiKey, settings.customModel),
     settings.textProvider === "harness" ? null : probeCustomModelParams(settings.customBaseUrl, settings.customApiKey, settings.customModel),
+    // A table that names no model: the one its server lists is named now,
+    // before the turn works out its first message's key and slot, which
+    // are kept under that name (src/lib/dm/turn-warmup.ts).
+    settings.textProvider === "custom" && endpointKind(settings.customBaseUrl) === "local"
+      ? resolveCustomModel(settings.customBaseUrl, settings.customModel, settings.customApiKey)
+      : null,
   ]);
 }
 
@@ -179,7 +188,13 @@ export async function buildTurnRetrieval(
     );
     // A retired WorldForge entry is left out of the narrator's lore, by the
     // canon policy every model path shares (src/lib/worldforge/canon.ts).
-    const lore = listLoreWithEmbeddings(campaign.id).filter(({ entry }) => !entry.canon || canonAdmits(entry.canon, "play"));
+    // On a table of several realms, lore of another realm than the party's
+    // waits until they are there (issue 1352): pinned or picked, it would
+    // spend the budget on an island an ocean away.
+    const scope = realmScope(campaign.id);
+    const lore = listLoreWithEmbeddings(campaign.id).filter(
+      ({ entry }) => (!entry.canon || canonAdmits(entry.canon, "play")) && inRealm(entry.realmId, scope),
+    );
     if (rules.length || lore.length) {
       const moment = buildMoment(campaign, history);
       const { query } = moment;

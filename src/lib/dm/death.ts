@@ -15,6 +15,7 @@ import { insertCharacterEvent } from "@/lib/db/character-events";
 import { noteDeathMoment } from "@/lib/dm/revival";
 import { insertCampaignMessage } from "@/lib/db/messages";
 import { recordRoll } from "@/lib/dm/roll-record";
+import { deathSaveParts, dieParts, dieSaid, sheetTarget } from "@/lib/roll-parts";
 import { rollExpression } from "@/lib/dice";
 import { publishPersisted, publishWithSeq } from "@/lib/events";
 import type { CharacterSheet, DeathSaves, FullPatchSheetInput } from "@/lib/schemas/sheet";
@@ -53,7 +54,7 @@ import { heldDeath, ragesBeyondDeath, ragingOnConditions } from "@/lib/dm/mt-fb-
 // drops is unconscious and prone, one who is healed wakes and stays prone,
 // and a stable one regains a hit point once 1d4 hours have passed.
 
-type DeathExtra = Pick<FullPatchSheetInput, "currentHp" | "conditions" | "conditionMeta">;
+type DeathExtra = Pick<FullPatchSheetInput, "currentHp" | "conditions" | "conditionMeta" | "resources">;
 
 function writeDeathState(
   campaign: Campaign,
@@ -233,11 +234,14 @@ export function applyDamageDeathHook(
     // minute, the use spent, stable while it lasts (vitals-logic.ts WITNESSED).
     const witnessed = !ragesBeyondDeath(fresh) ? witnessedUse(fresh) : null;
     if (witnessed) {
-      writeDeathState(campaign, turnId, { ...fresh, resources: witnessed }, { ...freshDeathTrack(), stable: true }, "death_state", "dropped to 0 HP, Witnessed", {
+      // The use is spent in the same write: patched after it, it was never
+      // published, and the audit's "before" held it already spent, so an undo
+      // never gave it back (issue #1430).
+      writeDeathState(campaign, turnId, fresh, { ...freshDeathTrack(), stable: true }, "death_state", "dropped to 0 HP, Witnessed", {
         conditions: [...fresh.conditions.filter((entry) => entry !== WITNESSED), WITNESSED],
         conditionMeta: { ...((fresh.conditionMeta as ConditionMetaMap | undefined) ?? {}), [WITNESSED]: { rounds: 10, source: "Witnessed" } },
+        resources: witnessed,
       });
-      patchSheet(fresh.id, { resources: witnessed });
       return {
         note: `${fresh.name} is at 0 HP and Witnessed keeps them fighting: conscious and on their feet for 1 minute (10 rounds), making no death saves; when the minute ends, still at 0, they fall unconscious and dying. Healing any amount ends it.`,
       };
@@ -323,7 +327,7 @@ export function rollStableTimer(campaign: Campaign, sheet: CharacterSheet, where
     characterId: sheet.id,
     requestedBy: "dm",
     kind: "custom",
-    detail: `hours until ${sheet.name} regains 1 hit point (1d4)`,
+    parts: dieParts(dieSaid("regains_hp", { of: sheetTarget(sheet) })),
     result: outcome,
     ...(where.onLine ? { home: "line" as const } : { turnId: where.turnId ?? null }),
     // Thrown here, on the server's dice.
@@ -438,7 +442,7 @@ export function rollDeathSave(campaign: Campaign, characterId: string, turnId: s
     kind: "saving_throw",
     tag: { roller: "hero", kind: "death_save", who: sheet.name },
     expression: resolved.expression,
-    detail: "death save",
+    parts: deathSaveParts([]),
     dc: 10,
     // A held die is added only to a death save it turns into a success.
     settle: (thrown) => (waits ? settleHeldDie(campaign.id, sheet.id, thrown, 10, true) : thrown),
@@ -457,7 +461,7 @@ export function rollDeathSave(campaign: Campaign, characterId: string, turnId: s
     characterId: sheet.id,
     requestedBy: "dm",
     kind: "saving_throw",
-    detail: `death save${notes.length ? ` (${notes.join("; ")})` : ""}`.slice(0, 200),
+    parts: deathSaveParts(notes),
     dc: 10,
     ...(advantage === "none" ? {} : { advantage }),
     result: outcome,

@@ -9,6 +9,7 @@
 //
 // This module must not import mutations.ts (which imports it).
 import { recordRoll } from "@/lib/dm/roll-record";
+import { checkParts, checkSaid, dieParts, dieSaid, saidCheckParts, sheetTarget } from "@/lib/roll-parts";
 import { recordSteadied } from "@/lib/dm/last-save";
 import { fieldSurgeonWait } from "@/lib/dm/genre-a-cyberpunk-defenses";
 import { catalogName } from "@/lib/srd/adventuring-gear";
@@ -233,6 +234,10 @@ export function handleStabilize(
       {
         kind: "skill_check",
         skill: "medicine",
+        // Tending a dying creature's wounds: what rides a check about wounds
+        // rides it (Surgical Combatant's expertise die), as it did not when
+        // the check named nothing.
+        about: "wounds",
         dc: STABILIZE_DC,
         characterId: healer.id,
         // Survivor: Medicine checks to stabilize them have advantage.
@@ -253,13 +258,15 @@ export function handleStabilize(
       storeBudget(encounter, spent.budget);
     }
     readied?.release();
+    // "medicine, to stabilize Borin", said in fields: the card names the
+    // healer in front of itself.
+    const parts = saidCheckParts(resolved.parts ?? checkParts({ skill: "medicine" }), checkSaid("stabilize", { of: sheetTarget(sheet) }), null);
     // The healer's own d20 (src/lib/dm/character-roll.ts): on physical dice
     // their player rolls it, and a roll that falls short waits on what they hold.
     const outcome = rollCharacterD20(campaign, healer, {
       kind: "skill_check",
       expression: resolved.expression,
-      detail: `medicine, to stabilize ${sheet.name}`,
-      parts: resolved.parts,
+      parts,
       dc: STABILIZE_DC,
       settleHeldDie: heldDieWaits(healer, STABILIZE_DC),
     });
@@ -268,8 +275,7 @@ export function handleStabilize(
       characterId: healer.id,
       requestedBy: "dm",
       kind: "skill_check",
-      detail: `medicine, to stabilize ${sheet.name}`,
-      parts: resolved.parts,
+      parts,
       dc: STABILIZE_DC,
       result: outcome,
       turn,
@@ -424,7 +430,7 @@ export function healerKitUse(
   const dice = Math.max(0, target.hitDice?.total ?? target.level);
   // The healer's own die (src/lib/dm/character-roll.ts): on physical dice
   // their player rolls it, as with every healing die (issue 902).
-  const outcome = rollOwnDice(campaign, healer, `Healer: a healer's kit use on ${target.name} (1d6 + 4 + ${dice} Hit Dice)`, `1d6+4+${dice}`);
+  const outcome = rollOwnDice(campaign, healer, dieParts(dieSaid("healers_kit", { at: dice }), null, [sheetTarget(target)]), `1d6+4+${dice}`);
   const tended = patchSheet(target.id, { conditions: [...target.conditions, TENDED] });
   if (tended) {
     publishPersisted(campaign.id, "sheet_updated", { sheet: tended });

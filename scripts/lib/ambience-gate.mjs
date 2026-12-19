@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 // The gates scripts/fetch-ambience.mjs puts every archive candidate through,
 // kept apart from the script so scripts/test-ambience.mjs can try them.
 //
@@ -178,4 +180,48 @@ export function admit(candidate, { layer, query }) {
     return { ok: false, why: `${Math.round(candidate.seconds)}s is the wrong length for a ${layer}` };
   }
   return { ok: true, why: "" };
+}
+
+// A pin may take only a piece of its recording: `cut: { from, seconds }`,
+// both in seconds. One recording can then serve two cues that want different
+// moments of it (a scream heard far off, swell and all, and the same scream
+// from where it is already loud). The piece fades in over a few
+// milliseconds, so a cut made mid-wave does not click, and out over its
+// last quarter, a second at most.
+export function cutOf(pin) {
+  const from = Number(pin?.cut?.from);
+  const seconds = Number(pin?.cut?.seconds);
+  return Number.isFinite(from) && from >= 0 && Number.isFinite(seconds) && seconds > 0 ? { from, seconds } : null;
+}
+
+// ffmpeg's arguments for a cut: where to seek the input, and how long to
+// keep and how to fade what comes out.
+export function cutArgs(cut) {
+  const fade = Math.min(1, cut.seconds / 4);
+  return {
+    seek: ["-ss", String(cut.from)],
+    keep: ["-t", String(cut.seconds), "-af", `afade=t=in:d=0.03,afade=t=out:st=${cut.seconds - fade}:d=${fade}`],
+  };
+}
+
+// What "this file is already used" is counted by. A whole recording is its
+// URL; a piece of one is the URL and the piece, so the whole and a piece of
+// it, or two pieces, are not taken for the same track.
+export function pieceKey(entry) {
+  const cut = cutOf(entry);
+  return cut ? `${entry.url}#${cut.from}+${cut.seconds}` : entry.url;
+}
+
+// A rendered mix cannot be recreated by downloading one of its ingredients.
+// A pin can name the exact bytes in the URL fragment (never sent over HTTP).
+// This also lets a short, verified effect pass the archive's size heuristic.
+export function verifiedRecording(url, buffer) {
+  const fragment = new URL(url).hash;
+  if (!fragment.startsWith("#sha256=")) {
+    return false;
+  }
+  if (createHash("sha256").update(buffer).digest("hex") !== fragment.slice(8)) {
+    throw new Error("the recording differs from the credited version");
+  }
+  return true;
 }

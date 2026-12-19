@@ -29,6 +29,24 @@ export function roomCodeRefused(status: ShellShareStatus | null, code: string): 
   return status.refusedCodes.includes(code.trim().toUpperCase());
 }
 
+// How far an invite to this table reaches right now. On the app's own world
+// the room code, the link and the QR lead somewhere only while the world is
+// shared: "anywhere" with the tunnel up; "wifi" when the world answers on
+// the local network alone (the link and the QR work in the same room, a
+// typed code does not: the table registry hears only of a world that is
+// online); "nowhere" while it is on this device alone. "server" is the
+// rest: a server someone runs, whose address is its own, a remote table's
+// pages and a plain browser. The lobby showed a code at "nowhere" and the
+// Microsoft Store's reviewers read it to a second player, who was told no
+// table answers to it.
+export type InviteReach = "server" | "anywhere" | "wifi" | "nowhere";
+
+export function inviteReach(status: ShellShareStatus | null): InviteReach {
+  if (!status?.supported) return "server";
+  if (status.state === "running") return "anywhere";
+  return status.lanUrl ? "wifi" : "nowhere";
+}
+
 export interface ShellShare {
   status(): Promise<ShellShareStatus>;
   // Resolves with a snapshot: the desktop app answers once the tunnel is
@@ -80,6 +98,11 @@ export interface ShellHost {
   // The phone's share sheet for a link (the app's webview has no Web
   // Share API). Absent on desktop and in apps older than 0.5.1.
   shareLink?(input: { title: string; text: string; url: string }): Promise<boolean>;
+  // The phone's share sheet for a file and the words to post with it (a
+  // share card, a character PDF: src/lib/share/deliver.ts). base64 is the
+  // file's bytes. False when the person backed out. Absent on desktop and in
+  // apps that predate it; the share dialog then offers Save and Copy.
+  shareFile?(input: { name: string; mime: string; base64: string; text: string; title: string }): Promise<boolean>;
   // Present when the app draws these pages itself (its native screens over
   // the host's API, apps 0.8.0 and up): the address of the page being
   // shown and the navigations, which the app owns because window.location
@@ -106,11 +129,16 @@ export interface ShellHost {
   // does, which both apps already take.
   reportFacts?(): Promise<ShellReportFacts>;
   saveReport?(input: { name: string; text: string }): Promise<ShellReportSaved>;
+  // The table's TV view in a second window, on the display the app is not
+  // on (the desktop app's table screen). False when it could not open one.
+  // Absent on Android and in apps that do not offer it; the page then shows
+  // the view in place (GmTableBar.tsx).
+  openTableScreen?(campaignId: string): Promise<boolean>;
 }
 
 export type NativeBoardRect = { x: number; y: number; width: number; height: number };
 export interface ShellNativeBoard {
-  open(key: { addonId: string; viewId: string }): Promise<{ id: string } | null>;
+  open(key: { addonId: string; viewId: string; addonVersion?: string }): Promise<{ id: string } | null>;
   send(id: string, packet: unknown): void;
   layout(id: string, layout: { bounds: NativeBoardRect; occlusions: NativeBoardRect[]; visible: boolean; scale: number }): void;
   close(id: string): Promise<void>;

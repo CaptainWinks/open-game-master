@@ -334,7 +334,7 @@ test("the picks show the class and ancestry write-ups their cards' details show"
   assert.match(panel, /Character details/);
   assert.match(panel, /aria-label=\{open \? t\("Hide character details"\) : t\("Show character details"\)\}/, "the details switch reads through the dictionary (i18n pass)");
   assert.match(panel, /\{open \? t\("Hide", \{ context: "builder\.math\.panel\.hideWord" \}\) : t\("Show", \{ context: "builder\.math\.panel\.showWord" \}\)\}/);
-  assert.match(read("../src/app/characters/builder/OptionCardGrid.tsx"), /aria-label=\{`About \$\{option\.name\}`\}/);
+  assert.match(read("../src/app/characters/builder/OptionCardGrid.tsx"), /aria-label=\{t\("About \{name\}", \{ name: option\.name \}\)\}/);
   // Shown only until the full table can be worked out.
   assert.match(panel, /sections\.length \? \([\s\S]*<table[\s\S]*\) : \(\s*<PicksSoFar/);
 });
@@ -459,6 +459,75 @@ test("the panel is a real table with row and column headers and a polite status"
 test("CharacterBuilder places the panel in one slot beside the steps", () => {
   const source = read("../src/app/characters/builder/CharacterBuilder.tsx");
   assert.equal(source.match(/<BuildMathPanel\b/g)?.length, 1);
+});
+
+// #1347 taught the builder Chinese names. French, Spanish and German keep
+// the words they showed: their catalogs carry a few of the same English keys
+// for other screens ("Strength", "Stealth", "Elvish"), and reading those here
+// gave rows like "Athletics, Discrétion, Arcana".
+await import("../src/lib/i18n/fr-catalog.ts");
+await import("../src/lib/i18n/es-catalog.ts");
+await import("../src/lib/i18n/de-catalog.ts");
+await import("../src/lib/i18n/zh-catalog.ts");
+const { trainingLanguageLabel, speciesTraitName } = await import("../src/lib/content/names.ts");
+const { skillLabel } = await import("../src/lib/srd/skill-labels.ts");
+const { genderLabel } = await import("../src/lib/gender.ts");
+
+test("only Chinese reads the builder's new names; the other languages keep theirs", () => {
+  const built = builder.build({ race: "high_elf", class: "bard", background: "entertainer", scores: UNSCORED });
+  const known = (locale) =>
+    rowsOf([
+      {
+        id: "known",
+        title: "",
+        rows: knownSoFarRows({
+          level: built.derived.effectiveLevel,
+          klass: builder.classes.find((entry) => entry.id === "bard"),
+          race: builder.races.find((entry) => entry.id === "high_elf"),
+          racialBonus: built.derived.racialBonus,
+          proficientSkills: built.derived.proficientSkills,
+          t: (key, vars) => translate(locale, key, vars),
+          locale,
+        }),
+      },
+    ]);
+  const english = knownOf(built, "bard", "high_elf");
+  for (const locale of ["en", "fr", "es", "de"]) {
+    const rows = known(locale);
+    for (const id of ["save-proficiencies", "ancestry-bonuses", "skill-proficiencies"]) {
+      if (english.has(id)) assert.equal(rows.get(id).value, english.get(id).value, `${locale} ${id}`);
+    }
+    assert.equal(rows.get("hit-die").working, "Bard", locale);
+    assert.equal(trainingLanguageLabel("Elvish", locale), "Elvish", locale);
+    assert.equal(trainingLanguageLabel("deep speech", locale), "deep speech", locale);
+    assert.equal(genderLabel("Female", locale), locale === "fr" ? "Féminin" : "Female", locale);
+    if (locale !== "fr") assert.equal(speciesTraitName("dragonborn", "Natural Armor", locale), "Natural Armor", locale);
+  }
+  assert.equal(skillLabel("stealth", "es"), "Stealth", "Spanish has no skills table and keeps the English name");
+  // Chinese does read them.
+  assert.notEqual(known("zh").get("save-proficiencies").value, english.get("save-proficiencies").value);
+  assert.notEqual(trainingLanguageLabel("Elvish", "zh"), "Elvish");
+  assert.notEqual(skillLabel("stealth", "zh"), "Stealth");
+});
+
+const { playLine, lineageCard } = await import("../src/app/characters/builder/cardFaces.ts");
+const { builderSpeaks } = await import("../src/lib/i18n/translate.ts");
+const { classRoles } = await import("../src/lib/srd/class-roles.ts");
+const { SRD_CLASSES, SRD_RACES } = await import("../src/lib/srd/index.ts");
+
+test("the class and lineage cards speak French and Chinese, and keep English in Spanish and German", () => {
+  const dwarf = SRD_RACES.find((race) => race.id === "hill_dwarf");
+  const suits = (locale) => lineageCard({ slide: { ...dwarf, art: "/a.webp" }, locale }).tagline;
+  for (const locale of ["es", "de"]) {
+    assert.equal(builderSpeaks(locale), false, locale);
+    // Spanish has no class names, so its "Plays like" read "Se juega como Wizard / Fighter".
+    for (const klass of SRD_CLASSES) assert.equal(playLine(classRoles(klass), klass.id, locale), playLine(classRoles(klass), klass.id, "en"), `${locale} ${klass.id}`);
+    assert.equal(suits(locale), suits("en"), locale);
+  }
+  for (const locale of ["fr", "zh"]) {
+    assert.equal(builderSpeaks(locale), true, locale);
+    assert.notEqual(suits(locale), suits("en"), locale);
+  }
 });
 
 console.log(`\n${passed} build math checks passed`);

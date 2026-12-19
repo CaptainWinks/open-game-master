@@ -1,4 +1,5 @@
 import { studiedRecords } from "@/lib/srd/studied-books";
+import { componentWorthFor } from "@/lib/dm/component-worth";
 import { ABILITIES } from "@/lib/schemas/abilities";
 import { markPaidOption } from "@/lib/dm/mt-srd-metamagic";
 import { healerKitStabilize, healerKitUse } from "@/lib/dm/stabilize";
@@ -65,7 +66,7 @@ import { projectionAfterSpend } from "@/lib/dm/spirit-projection";
 import { planCounterReaction } from "@/lib/dm/reaction-counters";
 import { channelOptions, channelOptionsHeld, optionCost } from "@/lib/dm/option-costs";
 import { BONUS_ATTACK_COUNTERS } from "@/lib/dm/feature-bonus-attacks";
-import { matchResource, sheetCatalog } from "@/lib/srd/class-resources";
+import { sheetCounter } from "@/lib/srd/class-resources";
 import { prepareUseItem } from "@/lib/dm/object-actions";
 import { chargedItemUse, paidItemCast } from "@/lib/dm/item-use";
 import { releaseStoredSpell, storeSpell } from "@/lib/dm/spell-storing";
@@ -89,12 +90,15 @@ import { copyCost, learnProblem, scrollCopyDc, scrollHolding, withoutOneScroll }
 import { rollScrollCopy } from "@/lib/dm/scroll-copy";
 import { getAuditPreImage, listAuditForTurn, listAuditSince } from "@/lib/db/sheet-audit";
 import { autoLevelCompanion } from "@/lib/dm/companion-tools";
+import { afterLevelUp } from "@/lib/dm/level-up-followers";
 import {
   describeExhaustion,
   effectiveMaxHp,
   pruneMeta,
+  type ConditionMetaMap,
 } from "@/lib/dm/condition-logic";
-import { normalizeAbility } from "@/lib/dm/arg-coerce";
+import { withoutGrapples } from "@/lib/dm/grapple-logic";
+import { normalizeAbility, unsetWhenNothing } from "@/lib/dm/arg-coerce";
 import { breakConcentration } from "@/lib/dm/concentration";
 import { CASTING, castingHeldBy } from "@/lib/dm/long-casting-logic";
 import {
@@ -107,10 +111,13 @@ import {
   payForUse,
   rollHealing,
 } from "@/lib/dm/resource-tools";
+import { dicedParts, featureUsed } from "@/lib/roll-parts";
 import { resourceTools } from "@/lib/dm/resource-tool-defs";
 import { applyDamageTool, clearConditionTool, setConditionTool } from "@/lib/dm/merged-tool-defs";
 import { searchSpells, spellFactsFor, spellNameMatches, spellSchoolFor } from "@/lib/content";
 import { spellAuthorsFor } from "@/lib/dm/spell-authors";
+import { featFactsFor } from "@/lib/characters/catalog";
+import { heldFeatSpellNames } from "@/lib/srd/feat-spells";
 import { suggestedSpellCount } from "@/lib/content/mechanics";
 import { abilityMod } from "@/lib/srd";
 import { spellRulesClassFor } from "@/lib/classes";
@@ -523,8 +530,11 @@ const argsSchema = z.object({
   srdName: z.string().max(80).optional(),
   // grant_item, reveal_item: what the item is (src/lib/srd/item-tags.ts).
   tags: z.array(z.enum(ITEM_TAGS)).max(12).optional(),
-  // grant_item, reveal_item: what one is worth, in gold pieces.
-  worth: z.coerce.number().positive().max(100000).optional(),
+  // grant_item, reveal_item: what one is worth, in gold pieces. A worth of
+  // nothing is no worth sent: a small model writes "worth":0 for a thing of
+  // no value (a rusted key, live table of 2026-12-12), and refused for it the
+  // item never reached the sheet.
+  worth: z.preprocess(unsetWhenNothing, z.coerce.number().positive().max(100000).optional()),
   qty: z.coerce.number().int().optional(),
   // use_item / purchase / use_resource.
   item: z.string().optional(),
@@ -630,12 +640,45 @@ function publishSheet(campaign: Campaign, sheetId: string) {
 export function castBarred(
   campaign: Campaign,
   turnId: string,
-  cast: { characterId: string; spell: string; level?: number; via: string; units?: number },
+  // `ritual` as the cast itself will be asked: a ritual needs no slot and a
+  // wizard reads it from the book, so a preflight without it refused a legal
+  // Find Familiar for a spent slot or an unprepared spell.
+  cast: { characterId: string; spell: string; level?: number; via: string; units?: number; ritual?: boolean },
   sheets: CharacterSheet[],
   sheetsById: Map<string, CharacterSheet>,
 ): ToolError | null {
   const check = applyDmMutation(campaign, turnId, "use_spell_slot", JSON.stringify({ ...cast, dryRun: true }), sheets, sheetsById).result;
   return typeof check.error === "string" ? toolError(check) : null;
+}
+
+// What applyDmMutation would refuse in a call stored to run later, before any
+// sheet is read: an offer under inventoryApprovals is replayed through it on
+// approval, and one made from arguments it refuses could never be accepted.
+// A live table's scroll bought with grant_item was offered with worth 0, and
+// then with srdName "Scroll of Shield", which no list holds (issue 1317). The
+// arguments, then the item a grant or a buy names, as their cases below read
+// it; what the sheet decides is left to approval.
+export function offerArgsRefusal(campaign: Campaign, toolName: string, input: unknown): ToolError | null {
+  const parsed = argsSchema.safeParse(input);
+  if (!parsed.success) {
+    return invalidArguments("Invalid arguments. No offer was made.", parsed.error, input);
+  }
+  const args = parsed.data;
+  const name = (args.item ?? "").trim().slice(0, 80);
+  if (!name || !(toolName === "grant_item" || (toolName === "purchase" && args.action === "buy"))) {
+    return null;
+  }
+  const listed = srdNameFor(args.srdName, toolName, name);
+  if ("error" in listed) {
+    return listed;
+  }
+  const priced = toolName === "grant_item" ? worthProblem({ name, ...listed }, args.worth, toolName) : null;
+  if (priced) {
+    return priced;
+  }
+  const tags = sentItemTags({ name, ...listed }, args.tags, args.spell);
+  const scroll = scrollSpellFor(campaign, { name, ...listed, tags }, args.spell, toolName);
+  return "error" in scroll ? scroll : null;
 }
 
 // Applies one mutation tool call. Returns the compact tool result the model
@@ -880,7 +923,7 @@ function dmMutation(
         if (sheet.isCompanion) {
           const leveled = autoLevelCompanion(campaign, sheet.id);
           if (leveled) {
-            companionLevelUps.push(leveled);
+            companionLevelUps.push(leveled, ...afterLevelUp(campaign, sheet.id));
           }
           continue;
         }
@@ -980,7 +1023,8 @@ function dmMutation(
         // Everything a healing spell asks is asked before the slot is spent
         // (src/lib/dm/heal-spell.ts): its healing can be derived, the target
         // is in reach, the dead are reached only by a revival spell inside
-        // its window. A name nobody published heals by the amount sent.
+        // its window. A name nobody published, written on the caster's own
+        // list by hand, heals by the amount sent; any other is refused.
         const outcome = castHealingSpell(
           campaign,
           turnId,
@@ -1184,7 +1228,17 @@ function dmMutation(
           ok: true,
           gold: change.purse.gold,
           purse: formatPurse(change.purse),
-          ...(change.short ? { short: formatPrice(change.short) } : {}),
+          // A loss the purse could not cover is floored, and said in words:
+          // "ok" beside a purse of 0 was told as the toll paid in full (audit
+          // of 2026-12-06, A7). This is what a person at the console gets;
+          // the AI's spend past the purse is refused before it reaches here
+          // (ai-gate.ts coinShort).
+          ...(change.short
+            ? {
+                short: formatPrice(change.short),
+                note: `${sheet.name}'s purse held only ${formatPrice(purseCopper({ gold: sheet.gold, copper: sheet.copper }))}: ${formatPrice(change.short)} of it was not paid. Tell it as coming up short, never as paid in full.`,
+              }
+            : {}),
         },
       };
     }
@@ -1198,7 +1252,7 @@ function dmMutation(
       if (badQty) {
         return { result: badQty };
       }
-      const listed = srdNameFor(args.srdName, "grant_item");
+      const listed = srdNameFor(args.srdName, "grant_item", name);
       if ("error" in listed) {
         return { result: listed };
       }
@@ -1211,13 +1265,20 @@ function dmMutation(
       if ("error" in scroll) {
         return { result: scroll };
       }
-      const math = grantItemMath(sheet.equipment, name, args.qty ?? 1, { identified: known, ...listed, tags, worth: args.worth, ...scroll });
+      // A spell component granted with no worth takes the SRD price printed
+      // for it (src/lib/srd/component-worth-logic.ts), and the audit line says
+      // whose: a live table's GM gave "Forked Brass Rod" for Plane Shift with
+      // no worth, and the spell the story set up was refused at cast time.
+      const component = args.worth === undefined && !listed.srdName ? componentWorthFor(name) : null;
+      const worth = args.worth ?? component?.gp;
+      const componentNote = component ? `worth ${component.gp} gp: the SRD price of the component of ${component.spells.join(", ")}` : "";
+      const math = grantItemMath(sheet.equipment, name, args.qty ?? 1, { identified: known, ...listed, tags, worth, ...scroll });
       const noRoom = grantProblem(sheet.name, sheet.equipment, math.equipment, name) ?? capacityProblem(sheet, math.equipment, name);
       if (noRoom) {
         return { result: noRoom };
       }
       patchSheet(sheet.id, { equipment: math.equipment });
-      audit(campaign, turnId, sheet, "grant_item", { name, qty: args.qty ?? 1 }, reason, {
+      audit(campaign, turnId, sheet, "grant_item", { name, qty: args.qty ?? 1, ...(component ? { worth: component.gp } : {}) }, componentNote ? `${reason ? `${reason} ` : ""}(${componentNote})` : reason, {
         equipment: math.equipment,
       });
       publishSheet(campaign, sheet.id);
@@ -1229,7 +1290,7 @@ function dmMutation(
         kind: "item",
         summary: `Acquired ${name}${(args.qty ?? 1) > 1 ? ` x${args.qty}` : ""}.`,
       });
-      return { result: { ok: true, granted: name } };
+      return { result: { ok: true, granted: name, ...(component ? { worth: component.gp, note: `${name} is ${componentNote}.` } : {}) } };
     }
     case "reveal_item": {
       const name = (args.item ?? "").trim();
@@ -1237,7 +1298,7 @@ function dmMutation(
         return { result: { error: "reveal_item needs the description the sheet carries now.", retry: true } };
       }
       const revealed = args.revealedName?.trim() || name;
-      const listed = srdNameFor(args.srdName, "reveal_item");
+      const listed = srdNameFor(args.srdName, "reveal_item", revealed);
       if ("error" in listed) {
         return { result: listed };
       }
@@ -1414,9 +1475,16 @@ function dmMutation(
       }
       // The row a bought item is, as grant_item takes it; a sold one is the
       // carried line.
-      const listed = action === "buy" ? srdNameFor(args.srdName, "purchase") : {};
+      const listed = action === "buy" ? srdNameFor(args.srdName, "purchase", (args.item ?? "").trim()) : {};
       if ("error" in listed) {
         return { result: listed };
+      }
+      // What bought goods no list has are, and a scroll's spell, as
+      // grant_item reads them: the coin and the goods in one step (#1317).
+      const tags = action === "buy" ? sentItemTags({ name: itemName, ...listed }, args.tags, args.spell) : undefined;
+      const scroll = action === "buy" ? scrollSpellFor(campaign, { name: itemName, ...listed, tags }, args.spell, "purchase") : {};
+      if ("error" in scroll) {
+        return { result: scroll };
       }
       const outcome = computePurchase(sheet, {
         item: itemName,
@@ -1424,6 +1492,8 @@ function dmMutation(
         qty: args.qty ?? 1,
         action,
         srdName: listed.srdName,
+        tags,
+        ...scroll,
       });
       if ("error" in outcome) {
         return { result: outcome };
@@ -1537,7 +1607,7 @@ function dmMutation(
       // A reaction counter that acts on the hit that triggered it, or on
       // dropping to 0 (src/lib/dm/reaction-counters.ts): its trigger is
       // checked before anything is spent, its effect applied after.
-      const counter = matchResource(resourceName, sheetCatalog(sheet));
+      const counter = sheetCounter(resourceName, sheet);
       const reacting = counter
         ? planCounterReaction({ campaign, turnId, sheet: getSheetById(sheet.id) ?? sheet, defId: counter.id, targetCharacterId: args.targetCharacterId, targetEnemyId: args.targetEnemyId, variant: args.variant, sheets, sheetsById })
         : null;
@@ -1778,8 +1848,15 @@ function dmMutation(
           return { result: refusal };
         }
       }
-      const withoutCondition = sheet.conditions.filter((entry) => !matches(entry));
-      const prunedMeta = pruneMeta(withoutCondition, sheet.conditionMeta);
+      // A grapple lifted by hand takes the restraint it brought (a
+      // crocodile's bite) with it, as an escape does: lifted alone, the
+      // restraint stayed with nothing left to end it.
+      const loosed = isConditionNamed(wanted, "grappled") ? withoutGrapples(sheet.conditions, sheet.conditionMeta as ConditionMetaMap, () => true) : null;
+      if (loosed) {
+        removed.splice(0, removed.length, ...loosed.ended);
+      }
+      const withoutCondition = loosed ? loosed.conditions.filter((entry) => !matches(entry)) : sheet.conditions.filter((entry) => !matches(entry));
+      const prunedMeta = pruneMeta(withoutCondition, loosed ? loosed.meta : sheet.conditionMeta);
       patchSheet(sheet.id, { conditions: withoutCondition, conditionMeta: prunedMeta });
       audit(campaign, turnId, sheet, "clear_condition", { condition: removed.join(", ") }, reason, {
         conditions: withoutCondition,
@@ -1845,7 +1922,7 @@ function dmMutation(
         if (!math) {
           return { result: spentSlotRefusal(sheet.name, sheet.spellcasting, { level, lowest: 1, what: "Combat Wild Shape", withPact: false }) };
         }
-        const healed = rollHealing(campaign, sheet, "Combat Wild Shape", `${level}d8`);
+        const healed = rollHealing(campaign, sheet, dicedParts(featureUsed("Combat Wild Shape"), `${level}d8`), `${level}d8`);
         const beastHp = Math.min(
           sheet.wildShape.beastMaxHp,
           sheet.wildShape.beastHp + Math.max(1, healed),
@@ -1924,6 +2001,7 @@ function dmMutation(
             ...(args.units ? { units: args.units } : {}),
             ...(args.swapType ? { swapType: args.swapType } : {}),
             ...(args.revives ? { revives: args.revives } : {}),
+            ...(reason ? { reason } : {}),
             ...zonePlacement(args),
           },
           {
@@ -1974,10 +2052,13 @@ function dmMutation(
         // Multiclass: the spell joins a caster entry with allowance headroom
         // at ITS class level (the first that has room); the legacy fields
         // stay the union mirror.
-        const packRow = searchSpells({ q: spell, userId: sheet.userId, limit: 10 }).find((entry) =>
+        // The table's spells, as the facts above read them: a cantrip the DM
+        // wrote was looked up among the player's own homebrew, found
+        // nothing, and was filed as a levelled spell against the allowance.
+        const packRow = searchSpells({ q: spell, userIds: spellAuthorsFor(campaign), limit: 10 }).find((entry) =>
           spellNameMatches(entry, spell),
         );
-        const spellLevel = packRow?.level;
+        const spellLevel = facts?.level ?? packRow?.level;
         const casters = sheet.spellcasting.casters ?? [];
         // Cantrips have their own list and never touch the spell allowance.
         if (spellLevel === 0 || (spellLevel === undefined && isCantripName(spell))) {
@@ -2133,6 +2214,14 @@ function dmMutation(
         // no second, and the arcana held are left out of the count
         // (src/lib/srd/spell-prep.ts arcanumSplit).
         const learnLevelOf = (name: string) => spellFactsFor(name, spellAuthorsFor(campaign))?.level ?? null;
+        // The spells the feats teach (Fey Touched's misty step and its pick)
+        // are known on top of the class's own and are left out of the count,
+        // as the creation check and a level-up count them.
+        const featTaught = heldFeatSpellNames(
+          sheet,
+          (feat) => featFactsFor(feat, spellAuthorsFor(campaign))?.desc ?? "",
+          (name) => spellFactsFor(name, spellAuthorsFor(campaign)),
+        );
         const arcanumFor = (classId: string, level: number, list: string[]) => {
           const split = arcanumSplit({ classId, level }, list, learnLevelOf);
           const levels = mysticArcanumLevels({ classId, level });
@@ -2166,7 +2255,7 @@ function dmMutation(
             }
             const held = spellsAgainstLimit(
               caster.known.length ? caster.known : caster.prepared,
-              [...subclassSpellsFor(caster.classId, classEntry?.subclass ?? "", level, subclassExtrasForTable(campaign.id, sheet.userId), sheet.features), ...arcana.held],
+              [...subclassSpellsFor(caster.classId, classEntry?.subclass ?? "", level, subclassExtrasForTable(campaign.id, sheet.userId), sheet.features), ...arcana.held, ...featTaught],
             );
             if (!cap || arcana.asArcanum || held < cap.count) {
               targetCaster = caster;
@@ -2191,7 +2280,7 @@ function dmMutation(
           }
           const current = spellsAgainstLimit(
             intoKnown ? known : prepared,
-            [...subclassSpellsFor(sheet.class, sheet.subclass, sheet.level, subclassExtrasForTable(campaign.id, sheet.userId), sheet.features), ...arcana.held],
+            [...subclassSpellsFor(sheet.class, sheet.subclass, sheet.level, subclassExtrasForTable(campaign.id, sheet.userId), sheet.features), ...arcana.held, ...featTaught],
           );
           if (ceiling && !arcana.asArcanum && current >= ceiling.count) {
             return {

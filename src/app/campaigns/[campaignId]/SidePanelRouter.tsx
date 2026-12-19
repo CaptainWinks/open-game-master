@@ -1,9 +1,11 @@
 "use client";
 
+import type { TableTimer } from "@/lib/dm/table-timer-logic";
 import { playingSheet, turnCharacterId, turnFromEncounter, turnHudBudget } from "@/lib/battlemap/hand-table";
 import { initiativeCharacter } from "@/lib/player-characters";
 import { BookMarked, BookOpen, Flag, Heart, History, ListChecks, ScrollText, ShoppingBag, Users } from "lucide-react";
 import { Suspense, useMemo, useState, type ReactNode } from "react";
+import { hostOffers, useCapabilities } from "@/lib/use-capabilities";
 import type { CampaignMessage } from "@/lib/db/messages";
 import type { DmBeat } from "@/lib/db/dm-beats";
 import { ConsoleOutcomeBanner } from "@/app/campaigns/[campaignId]/ConsoleOutcomeBanner";
@@ -51,6 +53,7 @@ import type { LeadPanel as LeadPanelComponent } from "@/app/campaigns/[campaignI
 import type { SessionSettings as SessionSettingsComponent } from "@/app/campaigns/[campaignId]/SessionSettings";
 import { PanelLoading, panels } from "@/app/campaigns/[campaignId]/side-panel-loaders";
 import { mayWritePartyBackstory } from "@/lib/dm/party-story";
+import { scaresOn } from "@/lib/dm/scare-logic";
 
 // Every panel but the party roster (the tab a table opens on) is its own
 // download, fetched when its tab is first opened or, sooner, when the
@@ -97,6 +100,8 @@ export type SidePanelRouterProps = {
   // The party is coordinating a plan (issue 254).
   coordinating?: boolean;
   leadUserId: string;
+  // The player who started the table, for who may leave it (issue 997).
+  ownerUserId?: string;
   canTransferLead: boolean;
   spotlightUserIds: string[];
   // Who has the campaign open in a live tab (presence ephemeral), for the
@@ -162,6 +167,9 @@ export type SidePanelRouterProps = {
   // The board is on the table (the fight stage), so the Battle tab shows
   // the party and the turn order instead of a second board.
   stageBoard?: boolean;
+  // The GM's table timer and standby screen, for the board in the panel.
+  tableTimer?: TableTimer | null;
+  curtain?: boolean;
   tab: PanelTab;
   // Bumped by the relationships_updated ephemeral; the Bonds panel refetches
   // its own scoped view when it changes.
@@ -177,6 +185,10 @@ export type SidePanelRouterProps = {
   worldVersion?: number;
   // Bumped on lore_updated, so the lore list reads itself again.
   loreVersion?: number;
+  // Bumped on realms_updated, and per realm on region_updated (issue 1352):
+  // the region map and the area list read their realms and maps again.
+  realmsVersion?: number;
+  regionVersions?: Record<string, number>;
   shopsVersion?: number;
   // A Browse wares pressed in the chat: open the Market on that shop.
   marketRequest?: MarketRequest | null;
@@ -214,6 +226,7 @@ export function SidePanelRouter({
   steersStory,
   isLead,
   leadUserId,
+  ownerUserId = "",
   canTransferLead,
   spotlightUserIds,
   onlineUserIds,
@@ -256,6 +269,8 @@ export function SidePanelRouter({
   refreshBattleMap,
   tabletopChronicle,
   stageBoard = false,
+  tableTimer = null,
+  curtain = false,
   tab: rawTab,
   relationshipsVersion,
   castVersion = 0,
@@ -263,6 +278,8 @@ export function SidePanelRouter({
   factionsVersion = 0,
   worldVersion = 0,
   loreVersion = 0,
+  realmsVersion = 0,
+  regionVersions,
   shopsVersion = 0,
   marketRequest = null,
   questsRequest = 0,
@@ -327,6 +344,27 @@ export function SidePanelRouter({
     assistantDmUserId: campaign?.assistantDmUserId ?? null,
   };
   const humanDmTable = hasHumanDm(dmSeats);
+  // Who may hand a player's character to another player for a while (issue
+  // 997), on a host that takes it: an older one has no such route.
+  const lendsCharacters = hostOffers(useCapabilities(), "lentCharacters");
+  const seatMode = campaign?.gameSettings?.dmMode ?? "ai";
+  const seatGm = campaign?.dmUserId ?? null;
+  const seatCoGm = campaign?.assistantDmUserId ?? null;
+  const lendSeats = useMemo(
+    () => (lendsCharacters ? { dmMode: seatMode, humanDmUserId: seatGm, assistantDmUserId: seatCoGm, leadUserId } : undefined),
+    [lendsCharacters, seatMode, seatGm, seatCoGm, leadUserId],
+  );
+  // Who may leave this table and who removes a player from it (issue 997),
+  // on a host that takes it. The player who started the table is among the
+  // seats: they are the one who cannot go yet.
+  const leavesTable = hostOffers(useCapabilities(), "leaveTable");
+  const leaveSeats = useMemo(
+    () =>
+      leavesTable && ownerUserId
+        ? { ownerUserId, dmMode: seatMode, humanDmUserId: seatGm, assistantDmUserId: seatCoGm, leadUserId }
+        : undefined,
+    [leavesTable, ownerUserId, seatMode, seatGm, seatCoGm, leadUserId],
+  );
 
   // Theatre inserts (docs/vtt-parity-implementation-plan.md 8.3): the
   // speakers of the latest DM passage, when the table asked for faces.
@@ -371,6 +409,9 @@ export function SidePanelRouter({
           powerfulCritical: campaign?.gameSettings?.variantRules?.powerfulCritical ?? false,
           criticalDamageMods: campaign?.gameSettings?.variantRules?.criticalDamageMods ?? false,
           supplies: campaign?.gameSettings?.variantRules?.supplies ?? false,
+          // Not a variant rule, but read like one by the console's forms: the
+          // Illustrate form's scare fields only where a scare can land.
+          popScares: campaign?.settings ? scaresOn(campaign.settings, campaign.gameSettings?.safety?.boundaries) : false,
         }}
       />
 </Suspense>
@@ -471,6 +512,8 @@ export function SidePanelRouter({
                 spotlightUserIds={spotlightUserIds}
                 onlineUserIds={onlineUserIds}
                 steersStory={steersStory}
+                lendSeats={lendSeats}
+                leaveSeats={leaveSeats}
                 leadUserId={leadUserId}
                 canTransferLead={canTransferLead}
                 notes={notes}
@@ -575,6 +618,8 @@ export function SidePanelRouter({
         }
 
         canDirect={adjudicates}
+        tableTimer={tableTimer}
+        curtain={curtain}
         canFocusPing={steersStory}
         ping={mapPing ?? null}
         fx={fx}
@@ -605,8 +650,10 @@ export function SidePanelRouter({
           steersStory={steersStory}
           visible={visible}
           placesKey={locations
-            .map((location) => `${location.id}:${location.name}:${location.parentName ?? "-"}:${Number(location.isCurrent)}${Number(location.visited)}:${location.connections.length}`)
+            .map((location) => `${location.id}:${location.name}:${location.parentName ?? "-"}:${location.realmId ?? ""}:${Number(location.isCurrent)}${Number(location.visited)}:${location.connections.length}`)
             .join("|")}
+          realmsKey={realmsVersion}
+          regionVersions={regionVersions}
         />
         <MapPanel
           campaignId={campaignId}
@@ -616,6 +663,7 @@ export function SidePanelRouter({
           genre={campaign?.gameSettings?.genre}
           scene={scene ?? null}
           inserts={theatreInserts}
+          realmsKey={realmsVersion}
         />
         {/* The Atlas maps the DM has shown to the party (WorldForge). */}
         <PartyAtlasPanel campaignId={campaignId} refreshKey={worldVersion} />

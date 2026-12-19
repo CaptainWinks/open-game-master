@@ -7,7 +7,9 @@
 // takes the translator from the component that draws it (the agoLabel
 // pattern in home/types.ts), so a language switch rewords the review with
 // the rest of the builder. Pure otherwise: no React, no database.
+import { isWorkshopClassId } from "@/lib/homebrew/class-data";
 import { contentName } from "@/lib/content/names";
+import { carriedItemLabel } from "@/lib/content/item-labels";
 import type { Locale } from "@/lib/messages-logic";
 import { fixedDieValue, type HpMethod } from "@/lib/srd/hit-points";
 import { formatPrice } from "@/lib/srd/currency";
@@ -77,21 +79,23 @@ export function hitPointsLine(t: Translator, input: {
   };
 }
 
-const ABILITY_ABBR_FR: Record<string, string> = { STR: "FOR", WIS: "SAG" };
+const ABILITY_CODES: ReadonlySet<string> = new Set(["STR", "DEX", "CON", "INT", "WIS", "CHA"]);
 
+// One part of the armor class line ("Chain Mail 16", "DEX +2") in the
+// reader's language. Every catalog carries the six ability codes ("FOR",
+// "ST", "FUE"), and the worn item reads as its sheet row does
+// (carriedItemLabel), so a German or Spanish sheet no longer says "Chain
+// Mail" beside "Kettenpanzer" in its gear list.
 export function localizeAcPart(part: string, t: Translator, locale: Locale): string {
-  if (locale !== "fr") return part;
-  const match = /^(.+?)\s+(\+?\d+)$/.exec(part);
+  if (locale === "en") return part;
+  const match = /^(.+?)\s+([+-]?\d+)$/.exec(part);
   if (!match) return part;
   const [, rawName, num] = match;
-  if (rawName === "STR" || rawName === "WIS") {
-    return `${ABILITY_ABBR_FR[rawName] ?? rawName} ${num}`;
-  }
-  if (rawName === "DEX" || rawName === "CON" || rawName === "INT" || rawName === "CHA") {
-    return part;
+  if (ABILITY_CODES.has(rawName)) {
+    return `${t(rawName)} ${num}`;
   }
   const translated = t(rawName);
-  const name = translated !== rawName ? translated : contentName("items", rawName, locale);
+  const name = translated !== rawName ? translated : carriedItemLabel({ name: rawName }, locale);
   return `${name} ${num}`;
 }
 
@@ -120,22 +124,24 @@ export function purseViewFor(t: Translator, input: {
   };
   keepsStoredGear: boolean;
   backgroundName: string;
+  backgroundId?: string;
   backgroundPurse: number;
   classId: string;
   className: string;
   table: TableRulesState;
 }): PurseView {
   const { purse, table } = input;
-  const spent = purse.spentCopper ? ` ${t("Bought: {price}.", { price: formatPrice(purse.spentCopper) })}` : "";
+  const locale = (t as { locale?: Locale }).locale ?? "en";
+  const spent = purse.spentCopper ? ` ${t("Bought: {price}.", { price: formatPrice(purse.spentCopper, " ", locale) })}` : "";
   const rolledTable = !input.keepsStoredGear && purse.method === "rolled";
   const dice = describeWealthDice(startingWealthDice(input.classId));
   const source = input.keepsStoredGear
     ? t("The coin this character already carries; gear added now is paid from it.{spent}", { spent })
     : rolledTable
       ? table.wealth
-        ? t("This table rolls a {className}'s starting wealth in place of the class kit, and every item is bought from it.{spent}", { className: input.className, spent })
-        : t("This table rolls a {className}'s starting wealth ({dice}) in place of the class kit. Roll it, then buy your gear.", { className: input.className, dice })
-      : t("The {background} background's purse of {amount} gp. The class and background kit is free; anything more is bought from the purse.{spent}", { background: input.backgroundName, amount: input.backgroundPurse, spent });
+        ? t("This table rolls a {className}'s starting wealth in place of the class kit, and every item is bought from it.{spent}", { className: contentName("classes", { name: input.className, slug: input.classId, source: isWorkshopClassId(input.classId) ? "homebrew" : "open5e" }, locale), spent })
+        : t("This table rolls a {className}'s starting wealth ({dice}) in place of the class kit. Roll it, then buy your gear.", { className: contentName("classes", { name: input.className, slug: input.classId, source: isWorkshopClassId(input.classId) ? "homebrew" : "open5e" }, locale), dice })
+      : t("The {background} background's purse of {amount} gp. The class and background kit is free; anything more is bought from the purse.{spent}", { background: input.backgroundId ? contentName("backgrounds", { name: input.backgroundName, slug: input.backgroundId, source: input.backgroundId.startsWith("homebrew:") ? "homebrew" : "open5e" }, locale) : input.backgroundName, amount: input.backgroundPurse, spent });
   return {
     gold: purse.gold,
     copper: purse.copper,

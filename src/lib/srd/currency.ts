@@ -1,3 +1,4 @@
+import { translateContext, type Locale } from "../i18n/translate.ts";
 // Money, in more than one denomination.
 //
 // ODM stored a single integer `gold` per sheet, which cannot say "340
@@ -86,12 +87,17 @@ export function breakdown(total: number): Array<{ denomination: Denomination; co
 
 // "3 gp 4 sp 2 cp". An empty purse reads "0 gp" rather than empty, because a
 // blank where a number belongs reads as a bug.
-export function formatCopper(total: number): string {
+export function coinLabel(coin: Denomination, locale: Locale = "en"): string {
+  if (locale === "fr") return ({ cp: "pc", sp: "pa", ep: "pe", gp: "po", pp: "pp" })[coin];
+  return translateContext(locale, coin, "currency.code");
+}
+
+export function formatCopper(total: number, locale: Locale = "en"): string {
   const rows = breakdown(total);
   if (!rows.length) {
-    return "0 gp";
+    return `0 ${translateContext(locale, "gp", "currency.code")}`;
   }
-  return rows.map((row) => `${row.count} ${row.denomination}`).join(" ");
+  return rows.map((row) => `${row.count} ${translateContext(locale, row.denomination, "currency.code")}`).join(" ");
 }
 
 // A price as a price list writes it, in gold, with silver and copper only
@@ -100,15 +106,18 @@ export function formatCopper(total: number): string {
 // "5 pp 5 gp" for a 55 gp item made every Market tile a sum.
 // `space` goes between a coin's number and its code: a narrow cell passes a
 // no-break space, so it breaks between coins and never inside one.
-export function formatPrice(total: number, space = " "): string {
+export function formatPrice(total: number, space = " ", locale: Locale = "en"): string {
   const value = Math.max(0, Math.round(total));
+  const gp = coinLabel("gp", locale);
+  const sp = coinLabel("sp", locale);
+  const cp = coinLabel("cp", locale);
   const parts = [
-    [Math.floor(value / COPPER_PER_GOLD), "gp"],
-    [Math.floor((value % COPPER_PER_GOLD) / DENOMINATION_COPPER.sp), "sp"],
-    [value % DENOMINATION_COPPER.sp, "cp"],
+    [Math.floor(value / COPPER_PER_GOLD), gp],
+    [Math.floor((value % COPPER_PER_GOLD) / DENOMINATION_COPPER.sp), sp],
+    [value % DENOMINATION_COPPER.sp, cp],
   ] as const;
   const written = parts.filter(([count]) => count > 0).map(([count, code]) => `${count}${space}${code}`);
-  return written.length ? written.join(" ") : `0${space}gp`;
+  return written.length ? written.join(" ") : `0${space}${gp}`;
 }
 
 // A price as the content pack or an author wrote it, put in the notation
@@ -124,8 +133,8 @@ export function priceText(text: string): string {
   return copper !== null && /\.|^[\d,]+$/.test(written) ? formatPrice(copper) : written;
 }
 
-export function formatPurse(purse: Purse): string {
-  return formatCopper(purseCopper(purse));
+export function formatPurse(purse: Purse, locale: Locale = "en"): string {
+  return formatCopper(purseCopper(purse), locale);
 }
 
 // Amounts in the coins' codes, the SRD's notation, which formatCopper

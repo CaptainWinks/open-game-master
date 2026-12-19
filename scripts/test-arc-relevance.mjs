@@ -148,8 +148,23 @@ test("a scene-relevant event twelfth in the list is shown ahead of unrelated ear
   const held = trace.events.filter((pick) => !pick.included);
   assert.ok(held.length >= 8, `held ${held.length}`);
   assert.match(held[0].reason, /^held back: /);
-  assert.ok(text.includes("held back for room: " + held.map((pick) => pick.id).join(", ")));
+  // Listed in the arc's order (winks fork), whatever order relevance picked them in.
+  const arcOrder = (pick) => Number(pick.id.slice(2));
+  assert.ok(text.includes("held back for room: " + [...held].sort((a, b) => arcOrder(a) - arcOrder(b)).map((pick) => pick.id).join(", ")));
   assert.ok(text.includes("read_card"));
+});
+
+test("the same events render in the same order whatever the scene (winks fork: prompt cache)", () => {
+  const arc = bigArc({ beats: 4, events: 3 });
+  arc.events[0].trigger = "When the party reaches the lighthouse.";
+  arc.events[2].trigger = "When the party meets Marla at the mill.";
+  const eventLines = (text) => text.split("\n").filter((line) => /^- \[ev\d+\]/.test(line));
+  const atMill = renderArcPrompt(arc, { stopWords: stopWordsFor("english"), location: "The mill", npcs: ["Marla"] });
+  const atLighthouse = renderArcPrompt(arc, { stopWords: stopWordsFor("english"), location: "The lighthouse" });
+  assert.equal(atMill.trace.events[0].id, "ev3", "relevance still ranks the mill event first in the trace");
+  assert.equal(atLighthouse.trace.events[0].id, "ev1");
+  assert.deepEqual(eventLines(atMill.text), eventLines(atLighthouse.text));
+  assert.deepEqual(eventLines(atMill.text).map((line) => line.match(/\[(ev\d+)\]/)[1]), ["ev1", "ev2", "ev3"]);
 });
 
 test("without cues the events order by act hint, as before", () => {
@@ -184,6 +199,25 @@ test("a match never fires an event: the render still calls them opportunities", 
   const arc = bigArc({ beats: 4, events: 3 });
   const text = renderArcForPrompt(arc, { stopWords: stopWordsFor("english"), location: "Scene 2" });
   assert.ok(text.includes("opportunities, NOT a schedule"));
+});
+
+// Live table of 2026-12-12: four planned events, all shown every turn, changed
+// places as the newest line matched one or another of them. The lines were the
+// same and their order was not, so a narrator that keeps the prompt it has read
+// read the rest of GAME STATE and the transcript again on each of those turns.
+test("the events shown are listed in the arc's own order, so the same events read the same whatever the scene matched", () => {
+  const arc = bigArc({ beats: 4, events: 4 });
+  const render = (cues) => renderArcForPrompt(arc, { stopWords: stopWordsFor("english"), ...cues });
+  const lines = (text) => text.split("\n").filter((line) => /^- \[ev\d+\] /.test(line));
+  const quiet = lines(render({}));
+  assert.equal(quiet.length, 4);
+  for (const scene of ["Scene 1", "Scene 2", "Scene 3", "Scene 4"]) {
+    assert.deepEqual(lines(render({ location: scene, recent: `We head for ${scene}.` })), quiet, `the list moved when the scene was ${scene}`);
+  }
+  // Which events are shown still follows the scene when not all fit.
+  const crowded = bigArc({ beats: 4, events: 20 });
+  const { trace } = renderArcPrompt(crowded, { stopWords: stopWordsFor("english"), location: "Scene 12" });
+  assert.ok(trace.events.find((pick) => pick.id === "ev12")?.included, "a scene's own event is shown first, however far down the plan");
 });
 
 // ---- the beat window ----

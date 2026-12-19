@@ -1,12 +1,14 @@
 import { z } from "zod";
 import { type Campaign } from "@/lib/db/campaigns";
 import { getSceneTracker, setSceneTracker } from "@/lib/db/scene-tracker";
+import { getActiveEncounter } from "@/lib/db/encounters";
 import { insertCampaignMessage } from "@/lib/db/messages";
 import { publishPersisted, publishWithSeq } from "@/lib/events";
 import { computeSheetDerived, SRD_SKILLS } from "@/lib/srd";
 import { strictnessShift } from "@/lib/dm/safety-logic";
 import { dcForDifficulty, DIFFICULTY_TIERS, type DifficultyTier } from "@/lib/srd/dc";
 import { rollCharacterCheck } from "@/lib/dm/contest-roll";
+import { checkSaid, namedUsed } from "@/lib/roll-parts";
 import { resolveSheetRef, unknownSheetRef } from "@/lib/dm/rolls";
 import {
   abandonTracker,
@@ -148,6 +150,16 @@ export function handleStartScene(
   } catch (error) {
     return badArguments("Invalid arguments: start_scene needs a kind and a title.", error, rawArguments);
   }
+  // A chase or a challenge's clock and a fight's initiative are two answers
+  // to the same question, so a fight's own list leaves this tool out; a
+  // model that called it there by name, or a table offered one list for both
+  // sides of a fight (issue 1401), ran the two side by side.
+  if (getActiveEncounter(campaign.id)) {
+    return {
+      error: "A scene's clock does not run beside a fight's initiative: resolve this inside the fight (take_action, request_roll), or start the scene once end_encounter has closed the fight.",
+      refused: "rules",
+    };
+  }
   const running = getSceneTracker(campaign.id);
   if (running && running.status === "running") {
     return {
@@ -225,12 +237,9 @@ export function handleSceneCheck(
   // A scene check is a check like any other (src/lib/dm/contest-roll.ts):
   // lasting effects, Guidance, Reliable Talent, exhaustion, a held die and
   // Lucky ride it. A skill the sheet does not know falls back to the ability.
-  const outcome = rollCharacterCheck(
-    campaign,
-    sheet,
-    { ...(typeof skillMod === "number" ? { skill } : { ability }), dc },
-    `${tracker.title}${args.approach ? ` (${args.approach})` : ""}`.slice(0, 80),
-  );
+  // The scene's title and the approach taken are the GM's own words.
+  const words = `${tracker.title}${args.approach ? ` (${args.approach})` : ""}`.slice(0, 80);
+  const outcome = rollCharacterCheck(campaign, sheet, { ...(typeof skillMod === "number" ? { skill } : { ability }), dc }, checkSaid("named", { from: namedUsed(words) }));
   const success = !outcome.autoFailed && outcome.total >= dc;
 
   const advanced = recordCheck(tracker, {

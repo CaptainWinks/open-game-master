@@ -1,4 +1,4 @@
-import { TERRAIN, inBounds, tileIndex, type AmbientLight, type XY } from "@/lib/battlemap/types";
+import { ENGINE_GROUND, TERRAIN, inBounds, tileIndex, type AmbientLight, type XY } from "@/lib/battlemap/types";
 
 // The scene layer: what a map carries beyond its ground and its lights.
 //
@@ -63,7 +63,11 @@ export type PropKind = (typeof PROP_KINDS)[number];
 // public/assets/props/manifest.json); absent, it is the plain marker. The id
 // is only ever a lookup key, never a path, and one the catalogue does not
 // have simply draws the marker.
-export type MapProp = { x: number; y: number; name: string; kind: PropKind; stamp?: string };
+//
+// `hidden`: it goes down kept from the players when the map is deployed (a
+// chest under the floor, an ambusher behind the curtain), until the GM shows
+// it from its token or the AI GM with hide_or_reveal (board-secrets.ts).
+export type MapProp = { x: number; y: number; name: string; kind: PropKind; stamp?: string; hidden?: true };
 
 const STAMP_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export function isStampId(value: unknown): value is string {
@@ -301,6 +305,7 @@ export function normalizeProps(raw: unknown, terrain: string, width: number, hei
       name,
       kind: source.kind === "npc" ? "npc" : "prop",
       ...(isStampId(source.stamp) ? { stamp: source.stamp } : {}),
+      ...(source.hidden === true ? { hidden: true as const } : {}),
     });
     if (out.length >= SCENE_LIMITS.props) {
       break;
@@ -384,12 +389,18 @@ export function normalizeAmbience(raw: unknown): SceneAmbience {
 // secret door is a wall to everyone until the DM reveals it. The DM's own
 // drawing keeps the door glyphs and a badge (see the projection), because
 // the DM has to be able to find the door to open it.
+//
+// The unseen platforms and walls and the mirrors are turned into the ground
+// they are the same way (types.ts ENGINE_GROUND): a platform is floor, an
+// unseen wall and a mirror wall are rock, a mirror pool is water. What the
+// party has found of them is the projection's business, never the engine's.
 export function effectiveTerrain(terrain: string, width: number, doors: DoorStates): string {
   const keys = Object.keys(doors);
-  if (!keys.length) {
+  const painted = /[=*%:]/.test(terrain);
+  if (!keys.length && !painted) {
     return terrain;
   }
-  const tiles = terrain.split("");
+  const tiles = painted ? terrain.split("").map((ch) => ENGINE_GROUND[ch] ?? ch) : terrain.split("");
   for (const key of keys) {
     const at = parseDoorKey(key);
     if (!at) {

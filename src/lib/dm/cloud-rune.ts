@@ -30,6 +30,7 @@ import { watchChoiceOf, type DmTurn, type WatchChoice, type WatchStop } from "@/
 import { getActiveEncounter, type Encounter, type EncounterEnemy } from "@/lib/db/encounters";
 import { recordRoll } from "@/lib/dm/roll-record";
 import { getSheetById, listSheets, patchSheet } from "@/lib/db/sheets";
+import { publishPersisted } from "@/lib/events";
 import { rollExpression } from "@/lib/dice";
 import type { EnemyAttack } from "@/lib/bestiary/statblock";
 import { unseenBecause, withinFeet } from "@/lib/dm/authored-saves";
@@ -42,7 +43,7 @@ import { canStopAfterThrow, stopAfterThrow } from "@/lib/dm/held-call";
 import { applyPcDamage, type BlowFlags } from "@/lib/dm/pc-damage";
 import { reactionPatch } from "@/lib/dm/reaction-refund";
 import { markReactionUsed } from "@/lib/dm/turn-budget";
-import { rollAgainst } from "@/lib/roll-labels";
+import { actionParts, sheetTarget } from "@/lib/roll-parts";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 
 const NAME = "Cloud Rune";
@@ -74,10 +75,15 @@ export function layCloudTurn(knightId: string, stop: WatchStop): void {
   const picked = stop.shift ? watchChoiceOf(stop) : null;
   const answer: CloudTurn = { ...stop.hit, onto: picked?.ref ?? null };
   const turns = [...turnsOf(now).filter((entry) => !sameHit(entry, answer)), answer].slice(-8);
-  patchSheet(now.id, {
+  const laid = patchSheet(now.id, {
     conditions: [...now.conditions.filter((entry) => entry !== CLOUD_TURN), CLOUD_TURN],
     conditionMeta: { ...now.conditionMeta, [CLOUD_TURN]: { rounds: 1, cloudTurns: turns } },
   });
+  // Told here: a knight who lets the hit land spends nothing that publishes
+  // (issue #1430).
+  if (laid) {
+    publishPersisted(laid.campaignId, "sheet_updated", { sheet: laid });
+  }
 }
 
 // The answer laid for this hit, taken off the knight's sheet.
@@ -95,6 +101,9 @@ function takeCloudTurn(campaignId: string, hit: Omit<CloudTurn, "onto">): { knig
           const cleared = removeConditions(sheet.conditions, sheet.conditionMeta, [CLOUD_TURN]);
           return patchSheet(sheet.id, { conditions: cleared.conditions, conditionMeta: cleared.meta });
         })();
+    if (knight) {
+      publishPersisted(campaignId, "sheet_updated", { sheet: knight });
+    }
     return { knight: knight ?? sheet, onto: found.onto };
   }
   return null;
@@ -198,7 +207,7 @@ export function landTurnedBlow(input: {
     characterId: taker.kind === "sheet" ? taker.id : null,
     requestedBy: "dm",
     kind: "damage",
-    detail: rollAgainst(attack.name, taker.name),
+    parts: actionParts(attack, taker.kind === "sheet" ? sheetTarget(taker) : { kind: "enemy", id: taker.id, name: taker.name }),
     result: outcome,
     attacker: { kind: "enemy", id: attacker.id, name: attacker.displayName },
     turn,

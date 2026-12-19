@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isErrorResponse, requireAdmin } from "@/lib/admin-api";
+import { requestT } from "@/lib/request-locale";
 import { PREVIEW_LINE } from "@/lib/tts";
 import { describeSpeechFailure, serverVoices, synthesizeSpeech, ttsBackend, withNarrationModel } from "@/lib/tts-backend";
 
@@ -7,7 +8,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const bodySchema = z.object({
-  provider: z.enum(["", "kokoro", "openai", "off"]).default(""),
+  provider: z.enum(["", "kokoro", "builtin", "openai", "off"]).default(""),
   kokoroUrl: z.string().trim().max(500).default(""),
   baseUrl: z.string().trim().max(500).default(""),
   model: z.string().trim().max(200).default(""),
@@ -26,9 +27,10 @@ export async function POST(request: Request) {
   if (isErrorResponse(admin)) {
     return admin;
   }
+  const t = requestT(request);
   const parsed = bodySchema.safeParse(await request.json().catch(() => ({})));
   if (!parsed.success) {
-    return Response.json({ ok: false, error: "Invalid test request." }, { status: 400 });
+    return Response.json({ ok: false, error: t("Invalid test request.") }, { status: 400 });
   }
   const form = parsed.data;
   // With the model settled, so a blank field that runs the server's only
@@ -45,22 +47,22 @@ export async function POST(request: Request) {
       voice: form.voice,
     }),
   );
-  const endpoint = `${backend.v1}/audio/speech`;
+  const endpoint = backend.builtin ? "" : `${backend.v1}/audio/speech`;
   if (backend.provider === "off") {
-    return Response.json({ ok: false, endpoint: "", error: "Narration is switched off, so there is nothing to test." });
+    return Response.json({ ok: false, endpoint: "", error: t("Narration is switched off, so there is nothing to test.") });
   }
   const { ids, listed } = await serverVoices(backend, true);
-  const voice = form.voice || backend.defaultVoice || ids[0] || "";
+  const voice = backend.builtin ? backend.defaultVoice : form.voice || backend.defaultVoice || ids[0] || "";
   if (!voice) {
     return Response.json({
       ok: false,
       endpoint,
       voices: 0,
-      error: "This server did not list any voices. Type a default voice it knows, then test again.",
+      error: t("This server did not list any voices. Type a default voice it knows, then test again."),
     });
   }
   try {
-    const audio = await synthesizeSpeech(PREVIEW_LINE, voice, 1, backend);
+    const audio = await synthesizeSpeech(t(PREVIEW_LINE), voice, 1, backend);
     return Response.json({
       ok: true,
       endpoint,

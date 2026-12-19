@@ -256,6 +256,18 @@ button:hover > .rail-glyph { filter: none; opacity: 1; }
   color: var(--color-stone-200);
 }
 
+/* The story so far in a newcomer's gate (StorySoFar.tsx). The gate sits
+   where the composer does, so the story scrolls inside it and the ways to a
+   hero stay on screen under it. */
+.story-so-far-scroll {
+  max-height: min(34vh, 20rem);
+  border-radius: 0.5rem;
+}
+/* A phone has no room for both: the story keeps a few lines and scrolls. */
+@media (max-width: 639px) {
+  .story-so-far-scroll { max-height: min(18vh, 10rem); }
+}
+
 /* ---- Banners above the composer and in the transcript ---- */
 .session-banner {
   --banner-rim: rgba(212, 171, 58, 0.4);
@@ -400,6 +412,40 @@ button:hover > .rail-glyph { filter: none; opacity: 1; }
   text-transform: uppercase;
   color: var(--color-amber-300);
 }
+
+/* ---- Suggest out of a fight (issue 1410, SceneSuggest.tsx) ---- */
+
+/* The button wears a mode pill's shape, so it belongs to the row, with gold
+   ink that says it is not one of the modes. The drafts file in one after
+   another, as the Hand's picks do. */
+.session-suggest { padding-left: 0.3rem; color: var(--color-amber-200); border-color: rgba(212, 171, 58, 0.35); }
+.session-suggest:focus-visible,
+.session-idea:focus-visible { outline: 2px solid var(--color-amber-400, #fbbf24); outline-offset: 2px; }
+.session-ideas { animation: fade-up var(--dur-move) var(--ease-settle) both; }
+.session-idea-row {
+  animation: session-idea-in var(--dur-move) var(--ease-settle) backwards;
+  animation-delay: calc(var(--i, 0) * 70ms + 60ms);
+}
+@keyframes session-idea-in {
+  from { opacity: 0; transform: translateX(-10px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.session-idea {
+  transition: border-color var(--dur-quick) var(--ease-snap), background-color var(--dur-quick) var(--ease-snap), scale var(--dur-quick) var(--ease-snap);
+}
+.session-idea:is(:hover, :focus-visible) { border-color: rgba(212, 171, 58, 0.75); background-color: rgba(41, 34, 71, 0.7); }
+.session-idea:active { scale: 0.98; }
+@media (prefers-reduced-motion: reduce) {
+  .session-ideas, .session-idea-row { animation: none; }
+  .session-idea { transition: none; scale: none; }
+}
+html[data-theme="light"] .session-suggest { color: #6f500f; }
+html[data-theme="light"] .session-ideas { background: rgba(255, 250, 235, 0.94); border-color: #a6842a; }
+html[data-theme="light"] :is(.session-ideas-title, .session-idea-label) { color: #6b4f12; }
+html[data-theme="light"] .session-idea-text { color: #44403c; }
+html[data-theme="light"] .session-ideas-hint { color: #57534e; }
+html[data-theme="light"] .session-idea { background: rgba(255, 252, 240, 0.9); border-color: rgba(120, 100, 60, 0.5); }
+html[data-theme="light"] .session-idea:is(:hover, :focus-visible) { background: #fff6da; border-color: #8a6514; }
 
 /* ---- Day theme: parchment plates instead of night glass ---- */
 html[data-theme="light"] .session-cluster,
@@ -610,12 +656,15 @@ html[data-effects="low"] .dice-tray-result-fresh[data-crit="nat1"] { animation: 
   .dice-tray-die:hover img { translate: none; rotate: none; scale: none; }
 }
 
-/* ---- Sound panel (SoundPanel.tsx) ---- */
+/* ---- Sound panel (SoundPanel.tsx) ----
+   The rows and tiles sit on the theme's darkest stone, not a fixed night
+   colour: a fixed one turned them grey under the day theme, with the take
+   line and the level captions too faint to read. */
 .sound-layer {
   border: 1px solid rgba(120, 113, 108, 0.35);
   border-radius: 0.75rem;
   padding: 0.65rem 0.8rem;
-  background: rgba(12, 10, 24, 0.55);
+  background: color-mix(in srgb, var(--color-stone-950) 55%, transparent);
   transition: border-color var(--dur-quick) var(--ease-snap), box-shadow var(--dur-quick) var(--ease-snap);
 }
 .sound-layer[data-playing] {
@@ -630,7 +679,7 @@ html[data-effects="low"] .dice-tray-result-fresh[data-crit="nat1"] { animation: 
   width: 3rem;
   height: 3rem;
   border-radius: 0.6rem;
-  background: rgba(4, 2, 12, 0.5);
+  background: color-mix(in srgb, var(--color-stone-950) 50%, transparent);
 }
 .sound-layer[data-playing] .sound-layer-art { animation: sound-breathe 3.2s ease-in-out infinite; }
 @keyframes sound-breathe {
@@ -666,7 +715,7 @@ html[data-effects="low"] .dice-tray-result-fresh[data-crit="nat1"] { animation: 
   border: 1px solid rgba(120, 113, 108, 0.35);
   border-radius: 0.6rem;
   padding: 0.5rem 0.25rem 0.4rem;
-  background: rgba(12, 10, 24, 0.55);
+  background: color-mix(in srgb, var(--color-stone-950) 55%, transparent);
   color: var(--color-stone-300);
   transition: border-color var(--dur-quick) var(--ease-snap), background-color var(--dur-quick) var(--ease-snap), box-shadow var(--dur-quick) var(--ease-snap);
 }

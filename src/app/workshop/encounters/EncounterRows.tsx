@@ -53,7 +53,9 @@ const TONES: Array<{ match: RegExp; pill: string; bar: string }> = [
   },
 ];
 
-function toneFor(verdict: string) {
+// Also the fight simulator's played-out band (FightSimReadout.tsx), so the
+// two readouts wear the same colours.
+export function toneFor(verdict: string) {
   return (
     TONES.find((tone) => tone.match.test(verdict)) ?? {
       pill: "border-stone-600/60 bg-stone-800/60 text-stone-400",
@@ -84,6 +86,29 @@ export function DifficultyPill({ readout }: { readout: TemplateReadout }) {
     >
       {shortVerdict(readout.verdict)}
     </span>
+  );
+}
+
+// A reinforcement wave the fight would refuse, said where the fight's cost
+// is: refused at the table, it became a GM note in the middle of the fight.
+export function ArrivalWarnings({ readout }: { readout: TemplateReadout }) {
+  const t = useT();
+  const problems = readout.arrivals ?? [];
+  if (!problems.length) {
+    return null;
+  }
+  return (
+    <ul className="space-y-0.5 text-[11px] text-amber-400">
+      {problems.map((problem) => (
+        <li key={`${problem.event}-${problem.kind}`}>
+          {problem.kind === "unknown"
+            ? t("Event {event}: nothing in this world is called \"{name}\", so nobody arrives.", { event: problem.event, name: problem.name })
+            : problem.kind === "tooMany"
+              ? t("Event {event}: with everyone still standing that is {count} creatures, and a fight takes 8; nobody arrives.", { event: problem.event, count: problem.count })
+              : t("Event {event}: with everyone still standing that is {xp} XP against a {ceiling} ceiling; nobody arrives.", { event: problem.event, xp: problem.xp.toLocaleString(), ceiling: problem.ceiling.toLocaleString() })}
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -140,6 +165,7 @@ export function BudgetBar({
           : "."}
         {readout.tooDeadly ? ` ${t("The engine will refuse this as written.")}` : ""}
       </p>
+      <ArrivalWarnings readout={readout} />
     </div>
   );
 }
@@ -157,6 +183,7 @@ export function EncounterRows({
   onDuplicate,
   onDelete,
   onRemoveSetup,
+  onFit,
 }: {
   encounters: PreparedEncounter[];
   maps: MapOption[];
@@ -169,6 +196,8 @@ export function EncounterRows({
   deployLabel?: string;
   onDuplicate: (encounter: PreparedEncounter) => void;
   onDelete: (encounter: PreparedEncounter) => void;
+  // A copy made right for another party; absent on a host that cannot.
+  onFit?: (encounter: PreparedEncounter) => void;
   // Forget the set-up a test saved (issue 685); absent where nothing can.
   onRemoveSetup?: (encounter: PreparedEncounter) => void;
 }) {
@@ -195,6 +224,7 @@ export function EncounterRows({
             { id: "open", label: t("Open", { context: "action.open" }), glyph: "system-encounters", onSelect: () => onOpen(encounter) },
             { id: "deploy", label: deploy, glyph: "tab-battle", disabled: busy, onSelect: () => onDeploy(encounter) },
             { id: "duplicate", label: t("Duplicate"), glyph: "ui-duplicate", disabled: busy, onSelect: () => onDuplicate(encounter) },
+            ...(onFit && !encounter.readout.unknownMonster ? [{ id: "fit", label: t("Fit to a party"), glyph: "system-party", disabled: busy, onSelect: () => onFit(encounter) } satisfies ContextMenuItem] : []),
             ...(encounter.setup && onRemoveSetup
               ? [{ id: "remove-setup", label: t("Remove its set-up"), glyph: "ui-delete", disabled: busy, onSelect: () => onRemoveSetup(encounter) } satisfies ContextMenuItem]
               : []),

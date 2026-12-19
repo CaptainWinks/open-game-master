@@ -38,6 +38,7 @@ import { getActiveEncounter } from "@/lib/db/encounters";
 import { getSheetById, patchSheet } from "@/lib/db/sheets";
 import { insertSheetAudit } from "@/lib/db/sheet-audit";
 import { rollOwnDiceStored } from "@/lib/dm/character-roll";
+import { dicedParts, sheetTarget, spellUsed } from "@/lib/roll-parts";
 import { authoredHealMax } from "@/lib/srd/authored-economy";
 import { noteHealingRoll } from "@/lib/dm/ar-ws-empowered-healing";
 import { castingAbilityMod, healAdditions, healModifier } from "@/lib/dm/heal-bonus";
@@ -51,6 +52,7 @@ import { castShares } from "@/lib/srd/spell-mechanics";
 import type { OneCasting } from "@/lib/dm/action-parts-logic";
 import { castToNoEffect, spellReachProblem, spellWardOn } from "@/lib/dm/cast-reach";
 import { spellAuthorsFor } from "@/lib/dm/spell-authors";
+import { spellHeldProblem } from "@/lib/dm/cast-rules";
 import { handleStabilize } from "@/lib/dm/stabilize";
 import { effectiveMaxHp } from "@/lib/dm/condition-logic";
 import { wakeConditions } from "@/lib/dm/vitals-logic";
@@ -106,8 +108,13 @@ export function castHealingSpell(
   const paying = getSheetById(input.caster.id) ?? input.caster;
   const facts = factsAsCast(paying, spellFactsFor(input.spell, authors));
   if (!facts) {
-    // Not a spell anybody published or the table wrote: heal by the amount.
-    return null;
+    // Not a spell anybody published or the table wrote. One on the caster's
+    // own list (a line written in by hand) heals by the amount, as before.
+    // Any other name (a typo, the table's language) gets the cast tools' own
+    // answer, with the caster's list to pick from (cast-rules.ts): heal said
+    // "needs a spell name to roll" of the spell name it had been sent, then
+    // healed from dice with no slot spent (audit of 2026-12-06, C1).
+    return spellHeldProblem(paying, input.spell, null);
   }
   const { target, caster } = input;
   const resolved = spellMechanicsFor({ spell: input.spell, userIds: authors });
@@ -282,7 +289,7 @@ export function castHealingSpell(
     // table wrote) is still thrown here: those calls share what the first
     // one paid, in memory (action-parts-logic.ts OneCasting), and a call held
     // for a roll is run again alone, without it.
-    const { outcome, roll } = rollOwnDiceStored(campaign, caster, `${name} on ${target.name} (${full})`, full, {
+    const { outcome, roll } = rollOwnDiceStored(campaign, caster, dicedParts(spellUsed(name), full, sheetTarget(target)), full, {
       flatCard: true,
       mayWait: !casting || casting.creatures < 2 || casting.oneCall === true,
     });

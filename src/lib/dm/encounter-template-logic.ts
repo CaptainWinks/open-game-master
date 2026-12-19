@@ -53,6 +53,16 @@ export function parseRoster(value: unknown): TemplateEnemy[] {
     if (!text) {
       continue;
     }
+    // "goblin x2 hidden" is "goblin hidden x2": the count is read from the
+    // end of the line, and fightLine reads the word wherever it stands.
+    const lurking = /^(.+?)[\s,]+hidden$/i.exec(text);
+    if (lurking && /[x*]\s*\d{1,2}$/i.test(lurking[1])) {
+      const counted = /^(.*?)\s*[x*]\s*(\d{1,2})$/i.exec(lurking[1].trim());
+      if (counted) {
+        rows.push({ monster: `${counted[1].trim()} hidden`, count: Number(counted[2]) });
+        continue;
+      }
+    }
     const trailing = /^(.*?)\s*[x*]\s*(\d{1,2})$/i.exec(text);
     const leading = /^(\d{1,2})\s*[x*]?\s+(.*)$/.exec(text);
     if (trailing) {
@@ -73,8 +83,9 @@ export function parseRoster(value: unknown): TemplateEnemy[] {
 // and a list (an agent's odm_dm_invoke) may also carry `returning`, a
 // creature's enemyId from an earlier fight (issue #667). The console used
 // to drop all three, so a human GM could not field an invented foe though
-// the refusal told them to pass a challenge rating. Templates keep to
-// parseRoster: a saved roster names monsters, and an enemyId goes stale.
+// the refusal told them to pass a challenge rating. A saved roster keeps its
+// lines as typed (parseRoster) and is read this way when it is costed and
+// deployed; an enemyId goes stale, so it never keeps one.
 //
 // A foe's look rides the same way, so the console fields the elf bandit the
 // AI GM can ("bandit race elf gender female x4", "race wood elf"). Never at
@@ -87,7 +98,12 @@ export function parseRoster(value: unknown): TemplateEnemy[] {
 // never at its start, so a riding horse keeps its name. "controlled" after
 // the mount's name makes it one its rider steers ("knight riding warhorse
 // controlled"): it takes no turn of its own.
-export type FightRequest = TemplateEnemy & { cr?: number; name?: string; returning?: string; race?: string; gender?: string; mount?: string; controlled?: boolean };
+//
+// "hidden" last on the line ("goblin x2 hidden", "goblin riding wolf
+// hidden") puts it on the board unseen by the players, as the AI GM's
+// hidden does, until the GM reveals it (board-secrets.ts). Never at the
+// start of the line, which is the monster's own name.
+export type FightRequest = TemplateEnemy & { cr?: number; name?: string; returning?: string; race?: string; gender?: string; mount?: string; controlled?: boolean; hidden?: boolean };
 
 const CR_IN_LINE = /(?:^|\s|,|\()cr\s*[:=]?\s*(\d{1,2}\s*\/\s*\d{1,2}|\d{1,2}(?:\.\d+)?)\)?/i;
 const NAMED_AS = /^(.+?)\s+as\s+(.+)$/i;
@@ -95,6 +111,8 @@ const RIDING = /^(.+?)\s+riding\s+(.+)$/i;
 const STEERED = /^(.+?)[\s,]+controlled$/i;
 const RACE_IN_LINE = /(?:\s|,)race\s*[:=]?\s*([a-z][\w'-]*)(\s+[a-z][\w'-]*)?/i;
 const GENDER_IN_LINE = /(?:\s|,)gender\s*[:=]?\s*(female|male|nonbinary)\b/i;
+// Last on the line, so a foe whose own name holds the word keeps it.
+const HIDDEN_IN_LINE = /[\s,]+hidden$/i;
 
 // The text without the part `found` matched, tidied the way the cr strip is.
 function without(text: string, found: RegExpExecArray): string {
@@ -127,8 +145,12 @@ function raceIn(text: string, readsRace: RaceReader): { race: string; rest: stri
   return { race, rest: `${text.slice(0, found.index)} ${text.slice(end)}`.replace(/[\s,]+$/, "").replace(/\s+/g, " ").trim() };
 }
 
-function fightLine(row: TemplateEnemy, readsRace: RaceReader): FightRequest {
+export function fightLine(row: TemplateEnemy, readsRace: RaceReader): FightRequest {
   let monster = row.monster;
+  const lurking = HIDDEN_IN_LINE.exec(monster);
+  if (lurking) {
+    monster = without(monster, lurking);
+  }
   const ridden = RIDING.exec(monster);
   const steered = ridden ? STEERED.exec(ridden[2].trim()) : null;
   const mount = steered ? steered[1].trim() : ridden ? ridden[2].trim() : "";
@@ -173,6 +195,9 @@ function fightLine(row: TemplateEnemy, readsRace: RaceReader): FightRequest {
   if (steered) {
     out.controlled = true;
   }
+  if (lurking) {
+    out.hidden = true;
+  }
   return out;
 }
 
@@ -184,10 +209,16 @@ export function parseFightRoster(value: unknown, readsRace: RaceReader = () => f
           return parseFightRoster(entry, readsRace);
         }
         const row = (entry ?? {}) as Partial<FightRequest>;
-        const out: FightRequest = {
-          monster: String(row.monster ?? "").trim(),
-          count: Math.min(99, Math.max(1, Math.round(Number(row.count) || 1))),
-        };
+        // A prepared fight's roster line rides as an object ({ monster:
+        // "bandit as Raider", count }: fight-opening.ts), so its shorthand is
+        // read here as a typed line's is; before this its "cr 2", "riding
+        // wolf" and "as <name>" were taken for part of the monster's name,
+        // and the fight was refused as naming nobody. A field the object
+        // sends itself wins.
+        const out: FightRequest = fightLine(
+          { monster: String(row.monster ?? "").trim(), count: Math.min(99, Math.max(1, Math.round(Number(row.count) || 1))) },
+          readsRace,
+        );
         if (row.cr !== undefined && Number.isFinite(Number(row.cr))) {
           out.cr = Number(row.cr);
         }
@@ -202,6 +233,9 @@ export function parseFightRoster(value: unknown, readsRace: RaceReader = () => f
         }
         if (typeof row.gender === "string" && row.gender.trim()) {
           out.gender = row.gender.trim();
+        }
+        if (row.hidden === true) {
+          out.hidden = true;
         }
         if (typeof row.mount === "string" && row.mount.trim()) {
           out.mount = row.mount.trim();
@@ -259,8 +293,11 @@ export function addToRoster(rows: TemplateEnemy[], monster: string): TemplateEne
 // never be saved in a shape that only fails at the table. Returns the
 // cleaned rows, or the one sentence explaining what was wrong.
 export function checkRoster(rows: TemplateEnemy[]): { rows: TemplateEnemy[] } | { error: string } {
+  // Every line is counted before any is kept: cut to eight lines first, a
+  // ninth line was dropped without a word and the fight saved short of it.
+  // Eight lines are at least eight creatures, so the total's refusal below
+  // says it for any roster longer than that.
   const cleaned = rows
-    .slice(0, TEMPLATE_MAX_ROWS)
     // The count is bounded but NOT clamped to the combatant cap: quietly
     // turning nine goblins into eight would save a template that is not the
     // fight the DM wrote down. The total is refused below instead.
@@ -277,7 +314,7 @@ export function checkRoster(rows: TemplateEnemy[]): { rows: TemplateEnemy[] } | 
       error: `That is ${rosterSize(cleaned)} creatures; a fight takes ${TEMPLATE_MAX_ENEMIES} or fewer.`,
     };
   }
-  return { rows: cleaned };
+  return { rows: cleaned.slice(0, TEMPLATE_MAX_ROWS) };
 }
 
 // What scaling a roster needs to know of each row: its challenge rating,

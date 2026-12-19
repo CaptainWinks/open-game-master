@@ -16,6 +16,8 @@ import { workshopClassName } from "@/lib/classes/workshop-registry";
 import { contentName, subclassName } from "@/lib/content/names";
 import { CharacterPortrait, ui } from "@/lib/ui";
 import { UseInCampaignDialog } from "../UseInCampaignDialog";
+import { CharacterLoadProblem } from "../CharacterLoadProblem";
+import { loadCharacter, type CharacterLoadFailure } from "../edit/load-character";
 
 // The hero page (backlog F23 and F26): where a new character lands after
 // its first save. A text page, not a toast: its own heading, which takes
@@ -55,6 +57,8 @@ export default function HeroReadyPage({ params }: { params: Promise<{ characterI
   const locale = useLocale();
   const [character, setCharacter] = useState<ReadyCharacter | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<CharacterLoadFailure | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [seating, setSeating] = useState(false);
   const [skip, setSkip] = useState(false);
   const [skipError, setSkipError] = useState("");
@@ -63,17 +67,22 @@ export default function HeroReadyPage({ params }: { params: Promise<{ characterI
   const lowEffects = useLowEffects();
 
   useEffect(() => {
-    fetch(`/api/characters/${characterId}`)
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data) => {
-        if (data?.character) setCharacter(data.character);
-      })
-      .finally(() => setLoading(false));
+    const controller = new AbortController();
+    loadCharacter<ReadyCharacter>(characterId, controller.signal).then((answer) => {
+      if (controller.signal.aborted) return;
+      if ("error" in answer) setLoadError(answer.error);
+      else {
+        setLoadError(null);
+        setCharacter(answer.character);
+      }
+      setLoading(false);
+    });
     fetch("/api/profile", { cache: "no-store" })
       .then((response) => (response.ok ? response.json() : null))
       .then((data) => setSkip(data?.settings?.skipHeroPage === true))
       .catch(() => {});
-  }, [characterId]);
+    return () => controller.abort();
+  }, [characterId, loadAttempt]);
 
   // Focus moves to the heading once, when the page has something to say,
   // so a screen reader starts at the character's name.
@@ -128,7 +137,7 @@ export default function HeroReadyPage({ params }: { params: Promise<{ characterI
       if (!response.ok) throw new Error("refused");
     } catch {
       setSkip(!next);
-      setSkipError("Could not save that. Try again.");
+      setSkipError(t("Could not save that. Try again."));
     }
   }
 
@@ -145,12 +154,14 @@ export default function HeroReadyPage({ params }: { params: Promise<{ characterI
     return (
       <main className="mx-auto w-full max-w-3xl flex-1 p-4 sm:p-6">
         <AppHeader />
-        <div className={cn(ui.card, "ornate texture-noise flex flex-col items-center gap-3 px-6 py-8 text-center")}>
-          <p className="font-serif text-sm text-stone-300">{t("Character not found.")}</p>
-          <Link href="/characters" className={ui.btnSecondary}>
-            {t("Back to your library")}
-          </Link>
-        </div>
+        <CharacterLoadProblem
+          error={loadError}
+          onRetry={() => {
+            setLoading(true);
+            setLoadAttempt((attempt) => attempt + 1);
+          }}
+          backLabel={t("Back to your library")}
+        />
       </main>
     );
   }
@@ -209,16 +220,16 @@ export default function HeroReadyPage({ params }: { params: Promise<{ characterI
               tabIndex={-1}
               className="gold-title font-display text-3xl tracking-wide outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60 sm:text-4xl"
             >
-              {character.name} is ready
+              {t("{name} is ready", { name: character.name })}
             </h1>
             <p className="mt-1 text-sm capitalize text-stone-300">
-              Level {character.level} {ancestry} {calling}
+              {t("Level {level} {ancestry} {calling}", { level: character.level, ancestry, calling })}
             </p>
             {reveal ? <p className="mt-2 font-serif text-base italic text-amber-200">{reveal}</p> : null}
             {portraitPending ? (
-              <p className="mt-2 text-xs text-stone-400">The portrait is still painting. It will appear here when it is done.</p>
+              <p className="mt-2 text-xs text-stone-400">{t("The portrait is still painting. It will appear here when it is done.")}</p>
             ) : !portraitUrl && character.portraitStatus === "failed" ? (
-              <p className="mt-2 text-xs text-stone-500">The portrait couldn&apos;t be painted. You can paint or upload one from the sheet.</p>
+              <p className="mt-2 text-xs text-stone-500">{t("The portrait couldn't be painted. You can paint or upload one from the sheet.")}</p>
             ) : null}
           </div>
         </div>
@@ -226,7 +237,7 @@ export default function HeroReadyPage({ params }: { params: Promise<{ characterI
 
       <section aria-labelledby="hero-tips-heading" className={cn(ui.card, "mb-4 p-4 sm:p-5", motion)}>
         <h2 id="hero-tips-heading" className="font-display text-lg tracking-wide text-amber-100">
-          Three things to try on your turn
+          {t("Three things to try on your turn")}
         </h2>
         {tips.length ? (
           <ol className="mt-3 space-y-3">
@@ -241,7 +252,7 @@ export default function HeroReadyPage({ params }: { params: Promise<{ characterI
             ))}
           </ol>
         ) : (
-          <p className="mt-3 text-sm text-stone-400">Your sheet lists everything you can do once you sit down at a table.</p>
+          <p className="mt-3 text-sm text-stone-400">{t("Your sheet lists everything you can do once you sit down at a table.")}</p>
         )}
       </section>
 
@@ -253,14 +264,14 @@ export default function HeroReadyPage({ params }: { params: Promise<{ characterI
             onChange={(event) => void changeSkip(event.target.checked)}
             className="size-5 accent-amber-400 focus-visible:outline-2 focus-visible:outline-amber-300"
           />
-          Don&apos;t show this again
+          {t("Don't show this again")}
         </label>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => setSeating(true)} className={cn(ui.btnPrimary, "min-w-0 flex-1 sm:flex-none")}>
-            <GameIcon icon={{ kind: "glyph", key: "tab-campaigns" }} size="size-6" /> Bring to a table
+            <GameIcon icon={{ kind: "glyph", key: "tab-campaigns" }} size="size-6" /> {t("Bring to a table")}
           </button>
           <Link href="/characters" className={cn(ui.btnSecondary, "min-w-0 flex-1 sm:flex-none")}>
-            Done
+            {t("Done")}
           </Link>
         </div>
       </div>

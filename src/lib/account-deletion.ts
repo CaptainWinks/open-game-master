@@ -1,4 +1,5 @@
 import { deleteAccountImports } from "@/lib/db/pdf-imports";
+import { readSpeciesPictures } from "@/lib/homebrew/species-pictures-logic";
 import { getGlobalConfig } from "@/lib/db/app-settings";
 import { forgetUsageFor } from "@/lib/usage/ledger";
 import { forgetCorrectionsBy } from "@/lib/db/turn-ledger";
@@ -108,6 +109,13 @@ function uploadsOwnedBy(userId: string): string[] {
       urls.add(url);
     }
   }
+  // Their species' faces (issue 1375), which leave with the shelf.
+  const species = db.prepare(`SELECT data_json AS json FROM homebrew_entries WHERE user_id = ? AND kind = 'race'`).all(userId) as Array<{ json: string | null }>;
+  for (const row of species) {
+    for (const url of Object.values(readSpeciesPictures(parseJson<Record<string, unknown>>(row.json, {}).pictures))) {
+      urls.add(url);
+    }
+  }
   return [...urls];
 }
 
@@ -136,6 +144,10 @@ export function purgeAccount(userId: string) {
     for (const column of ["party_lead_user_id", "human_dm_user_id", "assistant_dm_user_id"]) {
       db.prepare(`UPDATE campaigns SET ${column} = NULL WHERE ${column} = ?`).run(userId);
     }
+
+    // A character they were playing for its own player goes back to that
+    // player (issue 997, src/lib/lent-character-logic.ts).
+    db.prepare(`UPDATE character_sheets SET played_by = NULL WHERE played_by = ?`).run(userId);
 
     // The transcript keeps its words, minus the link to a person.
     db.prepare(`UPDATE campaign_messages SET user_id = NULL WHERE user_id = ?`).run(userId);

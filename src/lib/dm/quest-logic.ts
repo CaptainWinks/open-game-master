@@ -3,7 +3,7 @@
 // sub-arcs into quests; a human DM adds their own and ticks objectives by
 // hand. Pure normalisation and the prompt block; storage is db/quests.ts.
 
-import { textKey } from "../language/text-logic.ts";
+import { containsPhrase, textKey } from "../language/text-logic.ts";
 
 export const QUEST_STATUSES = ["active", "done", "failed", "hidden"] as const;
 export type QuestStatus = (typeof QUEST_STATUSES)[number];
@@ -32,6 +32,30 @@ export const QUEST_OBJECTIVES_MAX = 12;
 
 export function normalizeQuestStatus(raw: unknown): QuestStatus {
   return QUEST_STATUSES.includes(raw as QuestStatus) ? (raw as QuestStatus) : "active";
+}
+
+// A line that is filler, not a step: more dots than letters ("We ... ....?",
+// ".. …..?"). A small model wrote a quest's steps that way when its thought
+// was cut short, and they replaced the quest's real objective on the party's
+// log (live table of 2026-12-12).
+const FILLER = /\.{2,}|…/;
+
+export function fillerLine(text: string): boolean {
+  const dots = (text.match(/[.…]/g) ?? []).length;
+  const letters = (text.match(/[\p{L}\p{N}]/gu) ?? []).length;
+  return FILLER.test(text) && dots >= letters;
+}
+
+// A step as the log shows it: the filler a line trails off into is no part
+// of it ("Accept the job … … ……" is "Accept the job").
+function withoutTrailingFiller(text: string): string {
+  return text.replace(/(?:\s*(?:\.{2,}|…))+\s*[?!]?\s*$/u, "").trim() || text;
+}
+
+// Whether a list sent as a quest's objectives holds any such line: the list
+// was not written whole, and the quest's steps are not replaced by it.
+export function garbledObjectives(raw: unknown): boolean {
+  return Array.isArray(raw) && raw.some((item) => typeof item === "string" && fillerLine(item));
 }
 
 // Objectives from the wire: objects keep their id and tick, and a string is
@@ -64,8 +88,8 @@ export function normalizeObjectives(raw: unknown, previous: QuestObjective[] = [
   const out: QuestObjective[] = [];
   for (const item of items) {
     if (typeof item === "string") {
-      const text = item.trim().slice(0, QUEST_OBJECTIVE_MAX);
-      if (!text) {
+      const text = withoutTrailingFiller(item.trim()).slice(0, QUEST_OBJECTIVE_MAX);
+      if (!text || fillerLine(item)) {
         continue;
       }
       const same = previous.find((objective) => !kept.has(objective.id) && textKey(objective.text) === textKey(text));
@@ -119,9 +143,73 @@ export function renderQuestsForPrompt(quests: Quest[], budget = 1_200): string {
   return lines.length ? `Quests (the party's log; a ticked objective is done):\n${lines.join("\n")}` : "";
 }
 
+// The open list is not the whole log. A settled quest named in the current
+// turn (or one of the most recently updated settled quests) can settle a
+// contradiction with stale dialogue. Keep this brief and omit private rows.
+export function renderSettledQuestsForPrompt(quests: Quest[], playerText: string, budget = 600): string {
+  const groups = new Map<string, Quest[]>();
+  for (const quest of questsVisibleTo(quests, false)) {
+    const key = textKey(quest.title);
+    if (!key) continue;
+    const group = groups.get(key);
+    if (group) group.push(quest);
+    else groups.set(key, [quest]);
+  }
+  const candidates = [...groups].flatMap(([key, group]) => {
+    const settled = group.filter((quest) => quest.status === "done" || quest.status === "failed");
+    if (!settled.length) return [];
+    const updatedMs = settled.reduce((latest, quest) => Math.max(latest, Date.parse(quest.updatedAt) || 0), 0);
+    return [{ group, named: containsPhrase(playerText, key), updatedMs }];
+  }).sort((a, b) => Number(b.named) - Number(a.named) || b.updatedMs - a.updatedMs);
+
+  const heading = "Quest book status (authoritative over earlier narration and NPC dialogue; omission is not evidence that a quest is open):";
+  let used = heading.length;
+  let recent = 0;
+  const lines: string[] = [];
+  for (const { group, named } of candidates) {
+    if (lines.length === 5) break;
+    if (!named && recent >= 3) continue;
+    const title = group[0].title.replace(/\s+/gu, " ").trim();
+    const counts = (["active", "done", "failed"] as const)
+      .map((status) => ({ status: status === "active" ? "open" : status === "done" ? "completed" : "failed", count: group.filter((q) => q.status === status).length }))
+      .filter(({ count }) => count > 0);
+    const line = group.length === 1
+      ? `- ${title}: ${counts[0].status}`
+      : `- ${title}: ${group.length} distinct quests (${counts.map(({ status, count }) => `${count} ${status}`).join(", ")}); clarify which quest before giving a single status.`;
+    if (used + line.length + 1 > budget) continue;
+    lines.push(line);
+    used += line.length + 1;
+    if (!named) recent += 1;
+  }
+  return lines.length ? [heading, ...lines].join("\n") : "";
+}
+
 // What a player's quest log holds: party quests, never the DM's own.
 export function questsVisibleTo(quests: Quest[], steersStory: boolean): Quest[] {
   return steersStory ? quests : quests.filter((quest) => quest.visibility === "party" && quest.status !== "hidden");
+}
+
+// A journal lookup is an out-of-story table note, not a model turn. Always
+// use the party view, even when the person asking could see GM-only rows in
+// their own panel: this answer is published to the entire table. `t` is the
+// table's own language (lend-character.ts tableT), as for every stored line.
+const JOURNAL_STATUS = {
+  active: "{title} (open)",
+  done: "{title} (completed)",
+  failed: "{title} (failed)",
+  hidden: "{title}",
+} as const;
+
+export function questLogReadback(quests: Quest[], scope: "all" | "open", t: (key: string, vars?: Record<string, string | number>) => string): string {
+  const title = t("Quest log (saved state)");
+  const visible = questsVisibleTo(quests, false).filter((quest) => scope === "all" || quest.status === "active");
+  if (!visible.length) return `${title}\n${scope === "open" ? t("No open quests in the party log.") : t("No quests in the party log.")}`;
+  const lines = visible.slice(0, 6).map((quest) => [
+    t(JOURNAL_STATUS[quest.status], { title: quest.title }),
+    ...quest.objectives.map(({ text, done }) => `${done ? "✓" : "□"} ${text}`),
+  ].join("\n"));
+  if (visible.length > lines.length) lines.push(t("Open the quest log to see more entries."));
+  return `${title}\n\n${lines.join("\n\n")}`;
 }
 
 // ---- the arc's quests ----

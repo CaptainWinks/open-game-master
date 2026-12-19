@@ -1,15 +1,17 @@
+import { keepThemeOrigins } from "@/lib/db/custom-themes";
 import { getDatabase, nowIso } from "@/lib/db/core";
 import { copyPrivateSource } from "@/lib/db/private-sources";
 import { copyPrepCards } from "@/lib/db/prep-cards";
 import { copyQuests } from "@/lib/db/quests";
-import { createCampaign, listCampaignsForUser, type Campaign } from "@/lib/db/campaigns";
+import { createCampaign, listCampaignsForUser, updateGameSettings, type Campaign } from "@/lib/db/campaigns";
+import { customThemeChoice, customThemeIdOf, isCustomThemeChoice } from "@/lib/custom-themes/client";
 import { createWorkshop, listWorkshopsForUser } from "@/lib/db/workshops";
 import { getImportSourceForUser } from "@/lib/db/import-sources";
 import { runContentImport } from "@/lib/db/content-import";
 import { copyBeats } from "@/lib/db/workshop-beats";
 import { copyPackDraft } from "@/lib/db/world-pack-drafts";
 import { getCommonWorkshop, setCommonWorkshop } from "@/lib/db/workshop-common";
-import { dedupeName, IMPORT_KINDS, type ImportKind } from "@/lib/workshop/import";
+import { dedupeName, PREP_KINDS, type ImportKind } from "@/lib/workshop/import";
 import { textKey } from "@/lib/language/text-logic";
 
 // Cloning a whole campaign or workshop.
@@ -28,7 +30,7 @@ import { textKey } from "@/lib/language/text-logic";
 
 // Everything except the storyboard, which a workshop clone handles itself.
 // See copyBeats: a board reaching another workshop must stay a board.
-const BOARDLESS_KINDS = IMPORT_KINDS.filter(
+const BOARDLESS_KINDS = PREP_KINDS.filter(
   (kind): kind is ImportKind => kind !== "storyboard",
 );
 
@@ -100,7 +102,8 @@ export function cloneCampaign(
   const result = runContentImport({
     sourceId: source.id,
     campaignId: created.id,
-    selection: source.kind === "workshop" ? BOARDLESS_KINDS : IMPORT_KINDS,
+    // A copy is the world, never the table's play: no story continues in it.
+    selection: source.kind === "workshop" ? BOARDLESS_KINDS : PREP_KINDS,
     houseRulesMode: "replace",
   });
   if ("error" in result) {
@@ -124,6 +127,15 @@ export function cloneCampaign(
         link.run(cast, copyId, created.id);
       }
     }
+  }
+
+  // A table wearing a theme a player made wears its own copy of it, not the
+  // source's row.
+  if (source.kind !== "workshop") keepThemeOrigins(source.id, created.id, result.idMap);
+  const worn = source.gameSettings.appearanceTheme;
+  if (source.kind !== "workshop" && isCustomThemeChoice(worn)) {
+    const copy = result.idMap.get(`themes:${customThemeIdOf(worn)}`);
+    updateGameSettings(created.id, { appearanceTheme: copy ? customThemeChoice(copy) : "genre" });
   }
 
   // A chapter's copy draws on the same shared workshop the chapter did, so

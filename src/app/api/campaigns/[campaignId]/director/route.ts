@@ -15,6 +15,8 @@ import {
   romanceCueAllowed,
 } from "@/lib/dm/director-logic";
 import { publishPersisted } from "@/lib/events";
+import { approvalHold, approvesSchema, markApproved } from "@/lib/dm/ask-approval";
+import { requestT } from "@/lib/request-locale";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -32,6 +34,9 @@ const armSchema = z
   .object({
     oneShot: z.enum(ONE_SHOT_EVENT_IDS as unknown as [string, ...string[]]).nullish(),
     absoluteCommand: z.string().max(MAX_ABSOLUTE_COMMAND_LENGTH * 4).default(""),
+    // The planning proposal this direction settles (issue 1227), marked
+    // approved as it is armed (src/lib/dm/ask-approval.ts).
+    approves: approvesSchema.optional(),
   })
   .refine(
     (value) => Boolean(value.oneShot) || clampAbsoluteCommand(value.absoluteCommand).length > 0,
@@ -89,10 +94,11 @@ export async function POST(
   if (isErrorResponse(context)) {
     return context;
   }
+  const t = requestT(request);
   const raw = await request.json().catch(() => ({}));
   const parsed = armSchema.safeParse(raw);
   if (!parsed.success) {
-    return Response.json({ error: "Nothing to arm." }, { status: 400 });
+    return Response.json({ error: t("Nothing to arm.") }, { status: 400 });
   }
 
   // Clamp before storing, not just before prompting, so what the lead reads
@@ -104,7 +110,12 @@ export async function POST(
   // The Romance cue only where romance is played and the safety tools allow
   // it (issue 501).
   if (oneShot === "romance" && !romanceCueAllowed(context.campaign.gameSettings)) {
-    return Response.json({ error: "Romance is off at this table, so there is no Romance cue." }, { status: 409 });
+    return Response.json({ error: t("Romance is off at this table, so there is no Romance cue.") }, { status: 409 });
+  }
+  const { approves } = parsed.data;
+  const hold = approves ? approvalHold(campaignId, context.user.id, approves, "director") : null;
+  if (hold) {
+    return Response.json({ error: t(hold.error) }, { status: hold.status });
   }
   setDirectorArm({
     campaignId,
@@ -112,6 +123,9 @@ export async function POST(
     absoluteCommand,
     armedByUserId: context.user.id,
   });
+  if (approves) {
+    markApproved(approves);
+  }
 
   // Contentless on the wire: publishPersisted reaches every connected client,
   // so the directive's text would land in every player's browser.

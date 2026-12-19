@@ -39,6 +39,7 @@
 //
 // Called from the use_resource arm of src/lib/dm/mutations.ts before the
 // generic path; must not import mutations.ts.
+import { dieParts, dieSaid, featureUsed, saveSaid, sheetTarget } from "@/lib/roll-parts";
 import { holdsTinker, tinker } from "@/lib/dm/rock-gnome-tinker";
 import type { Campaign } from "@/lib/db/campaigns";
 import { getActiveEncounter, listEnemies, patchEnemyConditions } from "@/lib/db/encounters";
@@ -277,7 +278,7 @@ function celestialRevelation(campaign: Campaign, turnId: string, sheet: Characte
     if (enemy.status !== "alive" || (apart !== null && apart * 5 > SHROUD_FEET)) {
       continue;
     }
-    const save = rollEnemySave(campaign.id, enemy, "cha", dc, { record: { ...(turn ? { turn } : {}), detail: `${enemy.displayName}: CHA save against Necrotic Shroud` } });
+    const save = rollEnemySave(campaign.id, enemy, "cha", dc, { record: { ...(turn ? { turn } : {}), save: saveSaid("against", featureUsed("Necrotic Shroud")) } });
     if (save.success) {
       held.push(enemy.displayName);
       continue;
@@ -327,7 +328,7 @@ function shifting(campaign: Campaign, sheet: CharacterSheet, form: (typeof SHIFT
   // The level plus the Constitution modifier, at least 1.
   const base = Math.max(1, sheet.level + computeSheetDerived(sheet).abilityMods.con);
   const extra = "extraTempHp" in form ? form.extraTempHp : null;
-  const tempHp = extra ? Math.max(base, rollOwnDice(campaign, sheet, `${sheet.name}: Shifting (${form.subtype}) temporary hit points`, `${base}+${extra}`).total) : base;
+  const tempHp = extra ? Math.max(base, rollOwnDice(campaign, sheet, dieParts(dieSaid("temporary_hp_of", { from: featureUsed(`Shifting (${form.subtype})`) }), sheetTarget(sheet)), `${base}+${extra}`).total) : base;
   const updated = patchSheet(sheet.id, {
     resources: { ...sheet.resources, [SHIFTING_COUNTER]: { max: state.max, used: state.used + 1 } },
     ...(tempHp > sheet.tempHp ? { tempHp } : {}),

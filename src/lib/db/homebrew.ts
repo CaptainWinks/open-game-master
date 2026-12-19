@@ -3,7 +3,8 @@ import { getContentDb } from "@/lib/content/db";
 import { repairedWeight } from "@/lib/content/item-weights";
 import { gearFromHomebrewData } from "@/lib/homebrew/gear";
 import { workshopClassFrom, type WorkshopClass } from "@/lib/homebrew/class-data";
-import { registerWorkshopClasses, workshopClassName } from "@/lib/classes/workshop-registry";
+import { workshopClassName } from "@/lib/classes/workshop-registry";
+import { registerWorkshopClassesFrom } from "@/lib/db/workshop-class-sync";
 import { SRD_ARMOR } from "@/lib/srd/armor";
 import { magicItemNamed } from "@/lib/srd/magic-items";
 import { matchGear } from "@/lib/srd/adventuring-gear";
@@ -11,6 +12,7 @@ import { SRD_WEAPONS } from "@/lib/srd/weapons";
 import type { CreateHomebrewInput, HomebrewKind } from "@/lib/schemas/homebrew";
 import type { EquipmentItem } from "@/lib/schemas/sheet";
 import { slugOf, textKey } from "@/lib/language/text-logic";
+import { readSpeciesPictures, type SpeciesLook } from "@/lib/homebrew/species-pictures-logic";
 
 export type HomebrewEntry = {
   id: string;
@@ -123,6 +125,37 @@ export function findHomebrewBySlug(userIds: string[], kind: HomebrewKind, slug: 
   return null;
 }
 
+// An entry by id whoever wrote it: for the readers that check who may see
+// it themselves (a species' face route, src/lib/db/species-faces.ts).
+export function getHomebrewById(id: string): HomebrewEntry | null {
+  const row = getDatabase().prepare(`SELECT * FROM homebrew_entries WHERE id = ?`).get(id) as HomebrewRow | undefined;
+  return row ? mapEntry(row) : null;
+}
+
+// One of a species' pictures set or taken away (issue 1375), written beside
+// whatever else the entry holds: a picture painted while its author kept
+// editing lands without undoing their edits, and their save does not undo
+// the picture (the PATCH route keeps the stored pictures).
+export function setSpeciesPicture(userId: string, id: string, look: SpeciesLook, url: string | null): HomebrewEntry | null {
+  const existing = getHomebrew(userId, id);
+  if (!existing || existing.kind !== "race") {
+    return null;
+  }
+  const pictures = { ...readSpeciesPictures(existing.data.pictures) };
+  if (url) {
+    pictures[look] = url;
+  } else {
+    delete pictures[look];
+  }
+  const data = { ...existing.data };
+  if (Object.keys(pictures).length) {
+    data.pictures = pictures;
+  } else {
+    delete data.pictures;
+  }
+  return updateHomebrew(userId, id, { data });
+}
+
 // An entry by id when it belongs to one of these authors.
 export function getAuthorsHomebrew(userIds: string[], id: string): HomebrewEntry | null {
   for (const userId of [...new Set(userIds.filter(Boolean))]) {
@@ -180,11 +213,7 @@ export function workshopClassesFor(userIds: string[]): WorkshopClass[] {
 // (src/lib/characters/catalog.ts); a forgotten class still answers for the
 // sheets that hold it. Run at start-up and after any write to a class.
 export function syncWorkshopClasses(): void {
-  const rows = getDatabase().prepare(`SELECT * FROM homebrew_entries WHERE kind = 'class'`).all() as HomebrewRow[];
-  registerWorkshopClasses(
-    rows.map(mapEntry).flatMap((entry) => workshopClassFrom(entry) ?? []),
-    { replace: true },
-  );
+  registerWorkshopClassesFrom(getDatabase());
 }
 
 export function updateHomebrew(
@@ -262,11 +291,25 @@ export function isPublishedGearName(name: string): boolean {
 // A name they know that a character lacks is the game saying no; one nobody
 // knows is a call to fix.
 export function isTableGearName(campaignId: string, name: string): boolean {
-  return (
-    isPublishedGearName(name) ||
-    matchGear(name) !== null ||
-    tableAuthors(campaignId).some((author) => listHomebrew(author, "item", { archived: true }).some((entry) => textKey(entry.name) === textKey(name)))
-  );
+  return isPublishedGearName(name) || matchGear(name) !== null || tableItemEntry(campaignId, name) !== null;
+}
+
+// The workshop entry an item of that name is at this table, as a sheet's
+// line finds it (hydrateHomebrewGear): an entry of whoever runs the table,
+// never one under a published gear name, which stays the published thing.
+// What such an item heals and the spell it holds are its entry's.
+export function tableItemEntry(campaignId: string, name: string): HomebrewEntry | null {
+  if (isPublishedGearName(name)) {
+    return null;
+  }
+  const wanted = textKey(name);
+  for (const author of tableAuthors(campaignId)) {
+    const entry = listHomebrew(author, "item", { archived: true }).find((candidate) => textKey(candidate.name) === wanted);
+    if (entry) {
+      return entry;
+    }
+  }
+  return null;
 }
 
 // Whose workshop counts at a table: whoever runs it. The owner made the
