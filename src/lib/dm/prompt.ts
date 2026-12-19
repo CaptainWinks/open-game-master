@@ -99,6 +99,7 @@ import {
   type BlockKind,
   type ContextTrace,
 } from "@/lib/dm/context-budget";
+import { stepHistoryStart } from "@/lib/dm/winks-history-step";
 import type { ChatMessage } from "@/lib/model-client";
 import { describeIntent } from "@/lib/dm/intent-logic";
 import { withoutServerLines } from "@/lib/dm/tool-text";
@@ -2336,7 +2337,9 @@ export function buildDmMessages(
   const fixedTokens =
     estimateTokens(systemParts.join("\n\n")) + estimateTokens(state.directorBlock ?? "") + estimateTokens(capability);
   const historyAllowance = historyAllowanceTokens(state.contextLimitTokens, fixedTokens);
-  const fitted = fitHistory(uncovered.kept, historyAllowance);
+  // Winks fork: the start moves in steps, so a prompt cache keeps the
+  // transcript from turn to turn (src/lib/dm/winks-history-step.ts).
+  const fitted = stepHistoryStart(fitHistory(uncovered.kept, historyAllowance), uncovered.kept);
   const keptText = new Map(fitted.kept.map((entry) => [entry.id, entry.text]));
   // Lines no summary covers that were left out: said at the head of the
   // transcript, ahead of the lines the per-call fit may drop, so the gap
