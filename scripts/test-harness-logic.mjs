@@ -531,7 +531,7 @@ test("a chat model reads the turn-to-turn state after the transcript, the same t
   assert.deepEqual(chat.contextTrace.shape.historyEnd, plain.contextTrace.shape.historyEnd, "the transcript sits in the same place");
 });
 
-test("a chat model reads the rules as the system message and the state as the message before the transcript", () => {
+test("a chat model reads the rules as the system message, a fight's rules as the next, and the state as the message before the transcript", () => {
   const history = [
     { id: "m1", seq: 1, authorType: "player", characterId: "sheet-1", content: "I listen at the chapel door.", intent: null },
     { id: "m2", seq: 2, authorType: "dm", characterId: null, content: "Chanting, low and wet.", intent: null },
@@ -540,42 +540,52 @@ test("a chat model reads the rules as the system message and the state as the me
   const chat = { ...plain, stateAfterRules: true };
   const before = buildDmMessages(plain, history);
   const after = buildDmMessages(chat, history);
-  assert.equal(after.length, before.length + 1, "one more message: the state");
+  assert.equal(after.length, before.length + 2, "two more messages: the fight's rules and the state");
   assert.equal(after[0].role, "system");
   assert.ok(!after[0].content.includes(THIS_TURN_HEADING), "no turn's state in the system message");
-  assert.ok(after[0].content.includes(ENCOUNTER_RULES), "a fight's rules stay with the rules");
-  assert.ok(after[0].content.split("\n").at(-1).startsWith("- FIGHT NARRATION: "), "and its narration line closes them");
+  // The fight's rules ride after the rules (issue 1401): the system message
+  // is the same in and out of a fight, so a prompt cache keeps it across the
+  // fight's start and end.
+  assert.ok(!after[0].content.includes(ENCOUNTER_RULES), "a fight's rules are in the system message");
   assert.equal(after[1].role, "user");
-  assert.ok(after[1].content.startsWith(THIS_TURN_HEADING));
-  assert.ok(after[1].content.endsWith("=== END GAME STATE ==="), "the state still runs to its end");
-  assert.deepEqual(after.slice(2, 2 + history.length), before.slice(1, 1 + history.length), "the history is untouched");
+  assert.ok(after[1].content.startsWith(`=== THIS FIGHT ===\n${ENCOUNTER_RULES.split("\n")[0]}`), "the fight's rules are not the message after the rules");
+  assert.ok(after[1].content.split("\n").at(-1).startsWith("- FIGHT NARRATION: "), "and its narration line closes them");
+  assert.equal(after[2].role, "user");
+  assert.ok(after[2].content.startsWith(THIS_TURN_HEADING));
+  assert.ok(after[2].content.endsWith("=== END GAME STATE ==="), "the state still runs to its end");
+  assert.deepEqual(after.slice(3, 3 + history.length), before.slice(1, 1 + history.length), "the history is untouched");
   assert.equal(after.at(-1).content, "DIRECTOR: the bell rings once.", "the director's note stays last");
   const paragraphs = (text) => text.split("\n\n").sort();
-  assert.deepEqual(paragraphs(`${after[0].content}\n\n${after[1].content}`), paragraphs(before[0].content), "the same text, moved");
+  assert.deepEqual(paragraphs(after.slice(0, 3).map((message) => message.content).join("\n\n")), paragraphs(before[0].content), "the same text, moved");
   // What a prompt cache keeps from one turn of the fight to the next: the
-  // cover countdown and the state move, the system message does not.
-  assert.equal(buildDmMessages({ ...fightingState(1), stateAfterRules: true }, history)[0].content, after[0].content);
-  assert.equal(chat.contextTrace.shape.historyStart, 2);
-  assert.equal(chat.contextTrace.shape.historyEnd, 2 + history.length);
+  // cover countdown and the state move, the rules and the fight's do not.
+  const next = buildDmMessages({ ...fightingState(1), stateAfterRules: true }, history);
+  assert.equal(next[0].content, after[0].content);
+  assert.equal(next[1].content, after[1].content);
+  // And out of a fight the system message is the same one.
+  assert.equal(buildDmMessages({ ...chat, encounter: null }, history)[0].content, after[0].content, "the rules differ out of a fight");
+  assert.equal(chat.contextTrace.shape.historyStart, 3);
+  assert.equal(chat.contextTrace.shape.historyEnd, 3 + history.length);
   // With the moment after the transcript as well, the standing state keeps
   // its place and the moment follows the history.
   const both = buildDmMessages({ ...plain, stateAfterRules: true, momentAfterHistory: true }, history);
-  assert.ok(both[1].content.startsWith(THIS_TURN_HEADING) && !both[1].content.includes(THIS_MOMENT_HEADING));
-  assert.ok(both[2 + history.length].content.startsWith(THIS_MOMENT_HEADING));
+  assert.ok(both[2].content.startsWith(THIS_TURN_HEADING) && !both[2].content.includes(THIS_MOMENT_HEADING));
+  assert.ok(both[3 + history.length].content.startsWith(THIS_MOMENT_HEADING));
   // And the standing state after the transcript too (winks fork): the
-  // system message, then the history, then one message holding the
-  // standing state, the moment and the instruction, in that order, and the
-  // director's note still last.
+  // system message, the fight's rules, then the history, then one message
+  // holding the standing state, the moment and the instruction, in that
+  // order, and the director's note still last.
   const late = { ...plain, stateAfterRules: true, momentAfterHistory: true, standingAfterHistory: true };
   const after2 = buildDmMessages(late, history);
-  assert.equal(after2.length, 3 + history.length);
+  assert.equal(after2.length, 4 + history.length);
   assert.equal(after2.at(-1).content, "DIRECTOR: the bell rings once.");
   assert.equal(after2[0].content, both[0].content, "the system message is the same");
-  assert.deepEqual(after2.slice(1, 1 + history.length), both.slice(2, 2 + history.length), "the history follows the rules");
-  assert.equal(late.contextTrace.shape.historyStart, 1);
+  assert.equal(after2[1].content, both[1].content, "the fight's rules keep their place");
+  assert.deepEqual(after2.slice(2, 2 + history.length), both.slice(3, 3 + history.length), "the history follows the rules");
+  assert.equal(late.contextTrace.shape.historyStart, 2);
   const last = after2.at(-2).content;
-  assert.ok(last.startsWith(both[1].content), "the standing state is word for word the same, first");
-  assert.ok(last.indexOf(THIS_MOMENT_HEADING) > both[1].content.length && last.endsWith(MOMENT_INSTRUCTION));
+  assert.ok(last.startsWith(both[2].content), "the standing state is word for word the same, first");
+  assert.ok(last.indexOf(THIS_MOMENT_HEADING) > both[2].content.length && last.endsWith(MOMENT_INSTRUCTION));
 });
 
 // What Claude Code caches as its second system block: everything after the

@@ -6,7 +6,7 @@ import { register } from "node:module";
 
 register("./lib/register-alias.mjs", import.meta.url);
 
-const { baseCreatureName, chunkSentences, clampSpeed, planSpeech, speechRequests, speechText, FIRST_CHUNK_CHARS, CHUNK_CHARS, CHUNK_RAMP, chunkCap } = await import("../src/lib/tts-segments.ts");
+const { baseCreatureName, chunkSentences, clampSpeed, planSpeech, speechRequests, speechText, FIRST_CHUNK_CHARS, CHUNK_CHARS } = await import("../src/lib/tts-segments.ts");
 const { attributeSpeech, linesOf, segmentsOf } = await import("../src/lib/dm/speech.ts");
 
 // A passage voiced with the lines the server stores for it: here, a
@@ -87,14 +87,64 @@ test("the first request is short, the rest are whole sentences under the cap", (
   assert.ok(requests.every((request) => /[.]$/.test(request.text)), "no sentence is cut in half");
   assert.equal(requests.map((request) => request.text).join(" "), long, "and nothing is lost");
   assert.deepEqual(chunkSentences("Short.", 320), ["Short."]);
-  requests.forEach((request, index) => assert.ok(request.text.length <= chunkCap(index), "each request stays under its step"));
-  assert.ok(requests[1].text.length <= CHUNK_RAMP[1] && requests[1].text.length > FIRST_CHUNK_CHARS, "the second grows, but not straight to the cap");
-  assert.equal(chunkCap(99), CHUNK_CHARS);
   const crumbs = speechRequests([
     { text: "...", voice: "af_heart", speed: 1, speaker: null },
     { text: "Sit.", voice: "bf_emma", speed: 1, speaker: "Marla" },
   ]);
   assert.equal(crumbs.length, 1, "punctuation alone is not sent to be read");
+});
+
+// Issue 1402: a voice that renders about twice as fast as it speaks, one
+// request at a time, heard 15 seconds of nothing after the first request,
+// because the second jumped to CHUNK_CHARS. Played through such a voice,
+// every request is now ready before the ones ahead of it finish.
+function silenceOnSlowVoice(requests, speedUp = 2) {
+  const charsPerSecond = 16;
+  let rendered = 0;
+  let playing = null;
+  let silence = 0;
+  for (const { text } of requests) {
+    rendered += text.length / charsPerSecond / speedUp;
+    if (playing === null) {
+      playing = rendered;
+    } else if (rendered > playing) {
+      silence += rendered - playing;
+      playing = rendered;
+    }
+    playing += text.length / charsPerSecond;
+  }
+  return silence;
+}
+
+test("the requests after the first grow no faster than a slow voice can keep up with", () => {
+  const sentence = "The rain comes down on the slate roofs of the lower town and does not stop. ";
+  const long = sentence.repeat(60).trim();
+  const requests = speechRequests([{ text: long, voice: "af_heart", speed: 1, speaker: null }]);
+  const lengths = requests.map((request) => request.text.length);
+  assert.ok(lengths[0] <= FIRST_CHUNK_CHARS);
+  assert.ok(lengths[1] < 2 * FIRST_CHUNK_CHARS + sentence.length, `the second request ramps up rather than jumping (${lengths.join(", ")})`);
+  assert.ok(lengths.some((length) => length > CHUNK_CHARS - sentence.length), "a long passage still reaches the full request size");
+  assert.equal(silenceOnSlowVoice(requests), 0, `no silence between requests (${lengths.join(", ")})`);
+  assert.equal(requests.map((request) => request.text).join(" "), long, "and nothing is lost");
+  // The ramp runs across the passage's voices: a short narrator line, then a
+  // long speech in another voice, does not jump to the full size either.
+  const voiced = speechRequests([
+    { text: "Marla turns.", voice: "af_heart", speed: 1, speaker: null },
+    { text: long, voice: "bf_emma", speed: 1, speaker: "Marla" },
+  ]);
+  assert.equal(voiced[0].text, "Marla turns.");
+  assert.ok(voiced[1].text.length <= 2 * "Marla turns.".length + sentence.length, `the speech starts small after a short line (${voiced.map((request) => request.text.length).join(", ")})`);
+  // A sentence is never cut, so after a line this short the next sentence
+  // alone takes longer to render than the line plays: the wait is at most
+  // that one sentence's, where the full-size request it used to be cost 37s.
+  const oneSentence = sentence.length / 16 / 2;
+  const across = silenceOnSlowVoice(voiced);
+  assert.ok(across <= oneSentence, `at most one sentence's wait across the voices (${across}s; ${voiced.map((request) => request.text.length).join(", ")})`);
+  const wasAcross = silenceOnSlowVoice([voiced[0], { text: long.slice(0, CHUNK_CHARS) }]);
+  assert.ok(wasAcross > 30, `the old cut waited ${wasAcross}s here`);
+  // Before the fix, a slow voice waited on the second request.
+  const jumped = [requests[0], { text: long.slice(0, CHUNK_CHARS) }];
+  assert.ok(silenceOnSlowVoice(jumped) > 10, "the old cut leaves a gap on such a voice (the check can fail)");
 });
 
 test("a line is voiced as the transcript reads it, never by the name it is said to", () => {
