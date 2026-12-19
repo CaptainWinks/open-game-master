@@ -2150,6 +2150,7 @@
     "lib/dm/prompt.ts#re-word": [["key",1,"the server's own dice marker, [roll:<id>] (engine vocabulary)"]],
     "lib/dm/prompt.ts#str-eq": [["key",2,"tool schema enums and field names, statuses, condition labels and ids (engine vocabulary); creature type"]],
     "lib/dm/prompt.ts#str-list": [["key",10,"tool schema enums and field names, statuses, condition labels and ids (engine vocabulary)"]],
+    "lib/dm/sheet-split.ts#str-list": [["key",1,"ODM's own sheet-line prefixes (winks fork DM_SHEET_SPLIT; engine vocabulary)"]],
     "lib/dm/prompt.ts#toLowerCase": [["key",1,"condition label (engine vocabulary)"]],
     "lib/dm/prompt.ts#toUpperCase": [["display",10,"ability abbreviations and status shown in the prompt; an SRD feat name title-cased"]],
     "lib/dm/proposal-intercept.ts#str-eq": [["key",9,"tool schema enums and field names, statuses, condition labels and ids (engine vocabulary)"]],

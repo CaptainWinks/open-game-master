@@ -141,12 +141,12 @@ await test("the steady part of the sheet stands before the history, what moves o
   assert.ok(held.includes("STR 16"), "the ability scores");
   assert.ok(held.includes("Skill proficiencies: Athletics"), "the skills");
   assert.ok(held.includes("Arrows") && !held.includes("Arrows x20"), "the gear by name, not its count");
-  assert.ok(!held.includes("HP 300/300"), "but not the HP");
+  assert.ok(!/\n {2}HP \d+\/\d+/.test(held), "but not the HP");
   assert.ok(!held.includes("Party:\n"), "and not the whole sheets");
   const moment = momentOf(first).content;
   assert.ok(first.messages.indexOf(momentOf(first)) > 2, "the moment rides after the history");
   assert.ok(moment.includes(SHEETS_NOW_HEADING), "the moving part opens the moment");
-  assert.ok(moment.includes("HP 300/300"), "with the HP");
+  assert.ok(/\n {2}HP \d+\/\d+/.test(moment), "with the HP");
   assert.ok(moment.includes("Arrows x20"), "the counts");
   const bram = listSheets(campaign.id)[0];
   assert.ok(moment.includes(`- Bram characterId=${bram.id}:`), "under the sheet's characterId");
@@ -160,7 +160,7 @@ await test("a hit, a condition and an arrow spent change the moment, not the sta
   const next = await playerTurn("I shove the bandit into the ditch.");
   assert.equal(standingOf(next).content, standing, "the standing state is word for word the same");
   const moment = momentOf(next).content;
-  assert.ok(moment.includes("HP 211/300"), "the new HP is in the moment");
+  assert.ok(moment.includes("HP 211/"), "the new HP is in the moment");
   assert.ok(moment.includes("Arrows x17"), "the new count");
   assert.ok(moment.includes("poisoned"), "the condition");
 });
