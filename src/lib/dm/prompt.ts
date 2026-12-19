@@ -104,6 +104,7 @@ import { describeIntent } from "@/lib/dm/intent-logic";
 import { withoutServerLines } from "@/lib/dm/tool-text";
 import { withoutWrittenCalls } from "@/lib/dm/written-calls";
 import { describeEquipmentItem } from "@/lib/dm/equipment-line";
+import { sheetSplit, splitPartyBlocks, splitSheetText } from "@/lib/dm/sheet-split";
 import { summonStateLine } from "@/lib/dm/summon-rules";
 import { owedSummonLines } from "@/lib/dm/standing-summons";
 import { owedFeatureLines } from "@/lib/dm/owed-feature-lines";
@@ -1642,9 +1643,7 @@ export function buildGameStateBlock(state: DmGameState, playerText = ""): string
         .join("\n")}`,
     );
   }
-  pushOften(
-    `Party:\n${sheets
-      .map((sheet) => {
+  const sheetTexts = sheets.map((sheet) => {
         const base = describeSheet(
           sheet,
           sheet.isCompanion
@@ -1671,9 +1670,16 @@ export function buildGameStateBlock(state: DmGameState, playerText = ""): string
         return events?.length
           ? `${withBetween}\n  Recent developments: ${events.join(" | ")}`
           : withBetween;
-      })
-      .join("\n")}`,
-  );
+      });
+  // Split (winks fork, DM_SHEET_SPLIT=1, sheet-split.ts): each sheet's
+  // steady part stands ahead of the history, what moves opens the moment.
+  if (steadyStateFirst() && sheetSplit()) {
+    const party = splitPartyBlocks(sheets.map((sheet, index) => splitSheetText(sheet, sheetTexts[index])));
+    sections.push(party.steady);
+    often.push(party.now);
+  } else {
+    pushOften(`Party:\n${sheetTexts.join("\n")}`);
+  }
   if (rollLines.length) {
     moment.push(`${RECENT_ROLLS_HEADING}\n${rollLines.join("\n")}`);
   }
