@@ -1,7 +1,7 @@
 // The steady standing state ahead of the history (winks fork,
 // DM_STEADY_STATE=1, src/lib/dm/prompt.ts steadyStateFirst): a fight's rules
-// and the standing state sit in one message between the rules and the
-// history, word for word the same from turn to turn while the fight runs, and
+// (their own message since upstream issue 1401) and the standing state sit
+// between the rules and the history, word for word the same from turn to turn while the fight runs, and
 // what changes on most turns (the party's sheets, the clock) opens the moment
 // after the history. Measured on Claude, the old order wrote about 19K tokens
 // to the prompt cache again on every player turn of a fight.
@@ -22,7 +22,6 @@ process.env.DM_TURN_WARMUP = "0";
 process.env.DM_MOMENT_AFTER_HISTORY = "1";
 // On as it is on our table: the steady state overrides it.
 process.env.DM_STATE_AFTER_HISTORY = "1";
-process.env.DM_STEADY_TOOLS = "1";
 process.env.DM_STEADY_STATE = "1";
 register("./lib/register-alias.mjs", import.meta.url);
 
@@ -110,7 +109,8 @@ const campaign = (() => {
 
 const FIGHT_OPENING = "Combat rules (an encounter is active):";
 const isMoment = (message) => message.role === "user" && typeof message.content === "string" && message.content.includes(THIS_MOMENT_HEADING);
-const standingOf = (body) => body.messages[1];
+const fightOf = (body) => body.messages[1];
+const standingOf = (body) => body.messages[2];
 const momentOf = (body) => body.messages.find(isMoment);
 
 async function playerTurn(line) {
@@ -137,7 +137,8 @@ await test("the fight's rules and the standing state come before the history, th
   const held = standingOf(first);
   assert.equal(held.role, "user");
   assert.ok(held.content.startsWith(THIS_TURN_HEADING), "the standing state's message follows the rules");
-  assert.ok(held.content.includes(FIGHT_OPENING), "with the fight's rules");
+  assert.ok(fightOf(first).content.includes(FIGHT_OPENING), "the fight's rules just ahead of it");
+  assert.ok(!held.content.includes(FIGHT_OPENING), "not inside it");
   assert.ok(held.content.includes("=== GAME STATE (authoritative"), "and the standing state");
   assert.ok(!held.content.includes(THIS_MOMENT_HEADING), "but not the moment");
   assert.ok(!held.content.includes("Party:\n"), "nor the party's sheets");
@@ -147,7 +148,7 @@ await test("the fight's rules and the standing state come before the history, th
   }
   const moment = momentOf(first);
   assert.ok(moment, "the moment rides after the history");
-  assert.ok(first.messages.indexOf(moment) > 1, "after the history, not in the standing state's place");
+  assert.ok(first.messages.indexOf(moment) > 2, "after the history, not in the standing state's place");
   assert.ok(moment.content.includes("Party:\n") && moment.content.includes("Bram"), "the party's sheets open the moment");
   assert.ok(moment.content.includes("Date and time:"), "with the clock");
   assert.ok(!moment.content.includes(FIGHT_OPENING), "the fight's rules ride once");
@@ -159,6 +160,7 @@ await test("a hit taken changes the moment, not the standing state", async () =>
   patchSheet(bram.id, { currentHp: 211 });
   const next = await playerTurn("I shove the bandit into the ditch.");
   assert.equal(standingOf(next).content, standing, "the standing state is word for word the same");
+  assert.ok(fightOf(next).content.startsWith("=== THIS FIGHT ==="), "the fight's rules hold their place");
   assert.ok(momentOf(next).content.includes("211"), "the new HP is in the moment");
 });
 

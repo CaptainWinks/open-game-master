@@ -33,7 +33,6 @@ const {
   describeSpeechFailure,
   upstreamDetail,
   speechTimeoutMs,
-  speechTimeoutScale,
   SPEECH_TIMEOUT_FLOOR_MS,
   SPEECH_TIMEOUT_CEILING_MS,
   synthesizeSpeech,
@@ -128,8 +127,13 @@ await test("a Kokoro voice on a server without it becomes the default voice", ()
   assert.equal(effectiveVoice("af_heart", openai, ["alloy", "echo"]), "alloy");
   // The server really has it (Kokoro behind the OpenAI kind): left alone.
   assert.equal(effectiveVoice("af_heart", openai, ["af_heart"]), "af_heart");
+  // A blend from the voice mixer falls back the same way, and is left alone
+  // where the server has every voice in it.
+  assert.equal(effectiveVoice("af_heart(30)+af_bella(70)", openai, ["alloy"]), "alloy");
+  assert.equal(effectiveVoice("af_river(51)+am_puck(49)", openai, ["af_river"]), "alloy");
+  assert.equal(effectiveVoice("af_river(51)+am_puck(49)", openai, ["af_river", "am_puck"]), "af_river(51)+am_puck(49)");
   // A custom voice is the server's to understand.
-  assert.equal(effectiveVoice("af_heart(30)+af_bella(70)", openai, ["alloy"]), "af_heart(30)+af_bella(70)");
+  assert.equal(effectiveVoice("alloy+nova", openai, ["alloy"]), "alloy+nova");
   assert.equal(effectiveVoice("david attenborough, but more dramatic", openai, []), "david attenborough, but more dramatic");
   assert.equal(effectiveVoice("", openai, []), "alloy");
   // Kokoro itself is always sent what was asked.
@@ -191,11 +195,6 @@ await test("a speech request's patience grows with the passage, between a floor 
   assert.ok(speechTimeoutMs(950) > 45_000 && speechTimeoutMs(950) < 60_000);
   assert.ok(speechTimeoutMs(400) < speechTimeoutMs(800));
   assert.equal(speechTimeoutMs(100_000), 60_000);
-  assert.equal(speechTimeoutMs(100_000, 2.5), 150_000, "a slow self-hosted voice can be given longer");
-  assert.equal(speechTimeoutScale(undefined), 1);
-  assert.equal(speechTimeoutScale("2.5"), 2.5);
-  assert.equal(speechTimeoutScale("0"), 1);
-  assert.equal(speechTimeoutScale("9"), 1);
 });
 
 await test("a passage is skipped only when it is stale, overtaken, and nobody asked for it by name", () => {
