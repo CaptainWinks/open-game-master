@@ -102,6 +102,22 @@ export default {
       };
       await page.context().addInitScript(plant);
       await page.context().addInitScript(watchMedia);
+      // Loop points for the calm takes, as a file's LOOPSTART and LOOPLENGTH
+      // tags would give them (issue 1262): the shipped files carry none. And
+      // a second take for the tavern, as a table that adds room takes has:
+      // every shipped room has one, which loops without a Repeat.
+      await page.route("**/api/ambience", async (route) => {
+        const response = await route.fetch();
+        const library = await response.json();
+        for (const take of library.tracks?.calm ?? []) {
+          take.loopStart = 2;
+          take.loopEnd = 6;
+        }
+        if (library.tracks?.tavern?.length === 1 && library.tracks.cave?.length) {
+          library.tracks.tavern.push({ ...library.tracks.cave[0], title: "A second tavern" });
+        }
+        await route.fulfill({ response, json: library });
+      });
       if (t.app) {
         await page.evaluate(plant);
         await page.evaluate(watchMedia);
@@ -125,6 +141,74 @@ export default {
         async () => (await media()).slice(takes).find((entry) => /\/ambience\/tension(-\d+)?\.opus/.test(entry.asked) && !entry.paused && entry.time > 0.2),
         { timeoutMs: 20_000, label: "the next take playing" },
       );
+
+      // Issue 1262: Repeat keeps the song that is playing. Near its end the
+      // next lap is the same file, where without Repeat it was the other take.
+      const repeat = page.getByRole("button", { name: "Repeat the song" }).locator("visible=true").first();
+      await t.tap(repeat);
+      await eventually(async () => (await repeat.getAttribute("aria-pressed")) === "true", { label: "Repeat pressed" });
+      check((await page.evaluate(() => window.localStorage.getItem("odm_ambience_music_repeat"))) === "1", "Repeat is kept for this listener");
+      const song = await eventually(
+        async () => (await media()).findLast((entry) => /\/ambience\/tension(-\d+)?\.opus/.test(entry.asked) && !entry.paused && entry.time > 0.2),
+        { timeoutMs: 20_000, label: "the song on repeat playing" },
+      );
+      const laps = (await media()).length;
+      await page.evaluate((index) => {
+        const element = window.__odmMedia[index].element;
+        element.currentTime = Math.max(0, element.duration - 1);
+      }, song.index);
+      const lap = await eventually(
+        async () => (await media()).slice(laps).find((entry) => /\/ambience\/tension(-\d+)?\.opus/.test(entry.asked) && !entry.paused && entry.time > 0.2),
+        { timeoutMs: 20_000, label: "the next lap playing" },
+      );
+      check(lap.asked === song.asked, `the next lap is the same song (${lap.asked} after ${song.asked})`);
+
+      // A take whose file marks loop points (the library endpoint is told
+      // here that calm's do, from 2 s to 6 s) jumps back on its own element
+      // once past the loop's end, instead of crossfading to a new one.
+      await steer({ music: "calm" });
+      const looped = await running(/\/ambience\/calm(-\d+)?\.opus/, "the calm music on repeat");
+      const elements = (await media()).length;
+      await page.evaluate((index) => {
+        window.__odmMedia[index].element.currentTime = 5.6;
+      }, looped.index);
+      await eventually(async () => (await media())[looped.index].time >= 5.5, { label: "the song near its loop's end" });
+      await eventually(
+        async () => {
+          const entry = (await media())[looped.index];
+          return !entry.paused && entry.time > 1.9 && entry.time < 5;
+        },
+        { timeoutMs: 10_000, label: "the song back at its loop's start on the same element" },
+      );
+      check(!(await media()).slice(elements).some((entry) => /\/ambience\/calm/.test(entry.asked)), "no new element for the loop");
+      await t.tap(repeat);
+      await eventually(async () => (await repeat.getAttribute("aria-pressed")) === "false", { label: "Repeat released" });
+
+      // The room has its own Repeat once its cue has more than one take
+      // (the commenter on issue 1262 looked for it there too).
+      const tavernTake = /\/ambience\/(tavern|cave)\.opus/;
+      await steer({ bed: "tavern" });
+      const roomRepeat = page.getByRole("button", { name: "Repeat the room sound" }).locator("visible=true").first();
+      await eventually(() => roomRepeat.count(), { label: "the room's Repeat button" });
+      await t.shot("room-repeat");
+      await t.tap(roomRepeat);
+      await eventually(async () => (await roomRepeat.getAttribute("aria-pressed")) === "true", { label: "room Repeat pressed" });
+      check((await repeat.getAttribute("aria-pressed")) === "false", "the music's Repeat stays as it was");
+      check((await page.evaluate(() => window.localStorage.getItem("odm_ambience_bed_repeat"))) === "1", "room Repeat is kept for this listener");
+      const room = await running(tavernTake, "the tavern playing");
+      const roomLaps = (await media()).length;
+      await page.evaluate((index) => {
+        const element = window.__odmMedia[index].element;
+        element.currentTime = Math.max(0, element.duration - 1);
+      }, room.index);
+      const roomLap = await eventually(
+        async () => (await media()).slice(roomLaps).find((entry) => tavernTake.test(entry.asked) && !entry.paused && entry.time > 0.2),
+        { timeoutMs: 20_000, label: "the room's next lap playing" },
+      );
+      check(roomLap.asked === room.asked, `the room's next lap is the same take (${roomLap.asked} after ${room.asked})`);
+      await t.tap(roomRepeat);
+      await eventually(async () => (await roomRepeat.getAttribute("aria-pressed")) === "false", { label: "room Repeat released" });
+      await steer({ bed: "none" });
       await page.keyboard.press("Escape");
 
       // A sting, then the same sting again on an element from the pool.

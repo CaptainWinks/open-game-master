@@ -13,6 +13,7 @@ import { openFall } from "@/lib/dm/last-hit";
 import { SUFFOCATING } from "@/lib/dm/vitals-logic";
 import { handleCastAtPlayer } from "@/lib/dm/cast-tools";
 import { resolveSheetRef } from "@/lib/dm/rolls";
+import { effectUsed, saveSaid, sheetTarget, thrownSaid } from "@/lib/roll-parts";
 import { holdsFeature, isNamed } from "@/lib/srd/feature-names";
 import { getParty } from "@/lib/db/party";
 import { formationView } from "@/lib/dm/formation-logic";
@@ -352,7 +353,7 @@ function resolveHazard(
       }
       // A fall: nobody made it, so the roll names the fall, as an enemy's
       // fall does (src/lib/dm/enemy-fall.ts), and the character is its target.
-      const thrown = sourceDamage(campaign, turn, fallSource(), { characterId: sheet.id, names: [sheet.name] }, { note: `${genre.feet} ft`, dice: ownDice, type: "bludgeoning" });
+      const thrown = sourceDamage(campaign, turn, fallSource(), { characterId: sheet.id, targets: [sheetTarget(sheet)] }, thrownSaid("fall", ownDice, { type: "bludgeoning", at: genre.feet }));
       const rolled = genre.halved ? { ...thrown, total: Math.floor(thrown.total / 2) } : thrown;
       // Kept so Slow Fall and Feather Fall can answer it (src/lib/dm/last-hit.ts).
       const fall = openFall(campaign.id, sheet.id);
@@ -495,7 +496,7 @@ function resolveHazard(
         sheet,
         hours,
         disadvantage: !cold && heatHampers(sheet),
-        detail: (hour) => `${sheet.name}: CON save vs ${cold ? "the cold" : "the heat"}, hour ${hour}`,
+        said: (hour) => saveSaid("at_hour", effectUsed(cold ? "the_cold" : "the_heat"), { named: true, at: hour }),
         reason: source,
         sheets,
         sheetsById,
@@ -538,7 +539,7 @@ function resolveHazard(
         turn,
         sheet,
         hours,
-        detail: (minute) => `${sheet.name}: CON save vs the frigid water, minute ${minute}`,
+        said: (minute) => saveSaid("at_minute", effectUsed("frigid_water"), { named: true, at: minute }),
         reason: source,
         sheets,
         sheetsById,

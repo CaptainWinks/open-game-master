@@ -76,7 +76,7 @@ function fakeComfy(overrides = {}) {
       return new Response("AWS_SECRET_ACCESS_KEY=hunter2");
     }
     const route = routes[url.pathname];
-    return route ? route(url) : new Response("not found", { status: 404 });
+    return route ? route(url, init) : new Response("not found", { status: 404 });
   };
   return { fetchStub, seen };
 }
@@ -149,7 +149,7 @@ assert.deepEqual(checkpointGraph["5"].inputs, {
   model: ["1", 0], positive: ["2", 0], negative: ["3", 0], latent_image: ["4", 0],
   seed: 42, steps: 25, cfg: 6, sampler_name: "euler", scheduler: "normal", denoise: 1,
 });
-assert.equal(checkpointGraph["7"].inputs.filename_prefix, "open-dungeon");
+assert.equal(checkpointGraph["7"].inputs.filename_prefix, "open-game-master");
 passed += 1;
 console.log("ok - standard checkpoint workflow keeps its model, negatives, and sampler");
 
@@ -330,6 +330,23 @@ await test(
   },
 );
 await test(
+  "a ComfyUI whose diffusion_models folder also reads models/checkpoints still offers its checkpoints, not the bare models among them",
+  (() => {
+    // extra_model_paths.yaml points diffusion_models at the checkpoints
+    // folder too, so both loaders list the same files.
+    const shared = [["Anima-2.9B-v1.1-Qwen06B-stripped.safetensors", "illumiyumeXL_v35VPred.safetensors", "waiIllustriousSDXL_v160.safetensors"]];
+    return fakeComfy({
+      "/object_info/CheckpointLoaderSimple": () => json({ CheckpointLoaderSimple: { input: { required: { ckpt_name: shared } } } }),
+      "/object_info/UNETLoader": () => json({ UNETLoader: { input: { required: { unet_name: shared } } } }),
+    });
+  })(),
+  async () => {
+    const status = await comfyStatus(COMFY);
+    assert.deepEqual(status.checkpoints, ["illumiyumeXL_v35VPred.safetensors", "waiIllustriousSDXL_v160.safetensors"]);
+    assert.equal(status.models.find((model) => model.id === "anima").files.unet, "Anima-2.9B-v1.1-Qwen06B-stripped.safetensors");
+  },
+);
+await test(
   "a ComfyUI without the Z-Image loaders still reports its checkpoints",
   fakeComfy({ "/object_info/UNETLoader": () => new Response("no such node", { status: 404 }), "/object_info/VAELoader": () => new Response("<html>") }),
   async () => {
@@ -455,6 +472,56 @@ await test(
     assert.ok(seen.some((call) => call.url.endsWith("/prompt")));
   },
 );
+
+// Issue 1343: a pop scare that changes turns the scene's own picture. The
+// picture and the region's mask go up first, and the graph repaints at the
+// picture's size, whatever size the model paints a new one.
+const { turnMaskPng } = await import("../src/lib/image-models/turn-mask.ts");
+const scene = turnMaskPng(64, 48);
+const uploads = (seen) => seen.filter((call) => call.url.endsWith("/upload/image")).map((call) => call.body.get("image"));
+// ComfyUI files an upload under the name it was sent with.
+const filed = (_url, init) => json({ name: init.body.get("image").name, subfolder: "", type: "input" });
+const turning = () =>
+  generateComfyImage({ url: COMFY, checkpoint: "model.safetensors", prompt: "a face in the water", mode: "fast", aspect: "square", seed: 5, source: scene });
+
+await test(
+  "a turn sends the scene's picture and its region, and repaints at the picture's size",
+  fakeComfy({ "/upload/image": filed }),
+  async ({ seen }) => {
+    const image = await turning();
+    const [picture, mask] = uploads(seen);
+    assert.match(picture.name, /^ogm-turn-[0-9a-f-]+\.png$/);
+    assert.deepEqual(Buffer.from(await picture.arrayBuffer()), scene);
+    assert.equal(mask.name, "ogm-turn-mask-64x48.png", "the region at the picture's own size");
+    const sent = JSON.parse(seen.find((call) => call.url.endsWith("/prompt")).body).prompt;
+    const nodes = Object.values(sent);
+    assert.equal(nodes.find((node) => node.class_type === "LoadImage").inputs.image, picture.name);
+    assert.equal(nodes.find((node) => node.class_type === "LoadImageMask").inputs.image, mask.name);
+    assert.ok(nodes.some((node) => node.class_type === "SetLatentNoiseMask"));
+    assert.equal(image.width, 64);
+    assert.equal(image.height, 48);
+    assert.ok(seen.every((call) => call.redirect === "manual"));
+  },
+);
+
+await test(
+  "an upload redirected to an internal address is refused, and nothing is queued",
+  fakeComfy({ "/upload/image": () => redirectTo(METADATA) }),
+  async ({ seen }) => {
+    const before = generatedFiles();
+    await assert.rejects(turning(), /redirect/);
+    assert.ok(!seen.some((call) => call.url.endsWith("/prompt")));
+    assertNothingLeaked(seen, before);
+  },
+);
+
+await test("something that is not a picture is never sent to be changed", fakeComfy(), async ({ seen }) => {
+  await assert.rejects(
+    generateComfyImage({ url: COMFY, checkpoint: "model.safetensors", prompt: "x", mode: "fast", aspect: "square", source: Buffer.from("not a picture") }),
+    /not one ComfyUI can read/,
+  );
+  assert.ok(!seen.some((call) => call.url.endsWith("/upload/image") || call.url.endsWith("/prompt")));
+});
 
 await imageVariantsSettled();
 process.chdir(repoCwd);

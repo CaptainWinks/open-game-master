@@ -1,10 +1,12 @@
 "use client";
 
+import { odmLocaleHeaders, useLocale } from "@/lib/locale";
 import { useEffect, useRef, useState } from "react";
 import { scopedParams, useContentCampaign } from "@/lib/content-scope";
 import { uniqueByName } from "./pickerRows";
 
 export type PickerEntry = {
+  reading?: import("@/lib/content/published-reading-logic").ContentReading;
   slug: string;
   name: string;
   // "srd" and "bundled": the bundled book's and the builder's own rows, which
@@ -37,6 +39,10 @@ export type PickerEntry = {
   gear?: Record<string, unknown>;
   // A subclass's features by level and its always-prepared spells.
   table?: Record<string, unknown>;
+  // The class a subclass is of, on a search across classes (anyClass=1,
+  // src/lib/workshop/archetype-start.ts).
+  classSlug?: string;
+  className?: string;
 };
 
 
@@ -62,6 +68,7 @@ export function useContentSearch(kind: string, extraParams: Record<string, strin
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<PickerEntry[]>([]);
   const [open, setOpen] = useState(false);
+  const locale = useLocale();
   const [loading, setLoading] = useState(false);
   const [packMissing, setPackMissing] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -85,6 +92,7 @@ export function useContentSearch(kind: string, extraParams: Record<string, strin
             params.set("q", trimmed);
           }
           const response = await fetch(`/api/content/${kind}?${params}`, {
+            headers: odmLocaleHeaders(),
             signal: controller.signal,
           });
           if (response.ok) {
@@ -128,7 +136,7 @@ export function useContentSearch(kind: string, extraParams: Record<string, strin
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, kind, campaignId, JSON.stringify(extraParams)]);
+  }, [query, kind, campaignId, locale, JSON.stringify(extraParams)]);
 
   const unavailable = failed || (packMissing && !results.length && !query.trim());
   return { query, setQuery, results, setResults, open, setOpen, loading, unavailable, packMissing, failed, unadmitted };

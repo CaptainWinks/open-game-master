@@ -12,8 +12,10 @@ import { advanceNpcAgency } from "@/lib/dm/npc-agency";
 import { listFactions } from "@/lib/db/factions";
 import { clampPower, factionsNamedBy } from "@/lib/dm/faction-logic";
 import { shiftFactionPower } from "@/lib/dm/faction-tools";
+import { dangerHere } from "@/lib/realms/realm-here";
 import {
   DEFAULT_TICK_CONFIG,
+  dangerTickConfig,
   drainSparks,
   pacedTickConfig,
   parseTickState,
@@ -109,8 +111,10 @@ function persistTickResult(campaignId: string, result: TickResult) {
 
 // The per-turn tick: one d1000 roll per engine, sparks queued for the next
 // player-driven turn. `moved` is whether the turn moved the story, which
-// restarts the stall clock. Never throws (heartbeat callers must not wedge).
-export function tickWorldState(campaignId: string, options: { moved?: boolean } = {}) {
+// restarts the stall clock; `peaked` whether it ended a fight or settled a
+// beat, which rolls no trouble on top of the win. Never throws (heartbeat
+// callers must not wedge).
+export function tickWorldState(campaignId: string, options: { moved?: boolean; peaked?: boolean } = {}) {
   try {
     const campaign = getCampaignById(campaignId);
     if (!campaign?.gameSettings.worldSimulation) {
@@ -119,10 +123,11 @@ export function tickWorldState(campaignId: string, options: { moved?: boolean } 
     const result = tickWorld(
       parseTickState(getWorldTickJson(campaignId)),
       campaign.storyArc?.worldArcs ?? [],
-      { inEncounter: Boolean(getActiveEncounter(campaignId)), moved: options.moved },
+      { inEncounter: Boolean(getActiveEncounter(campaignId)), moved: options.moved, peaked: options.peaked },
       Math.random,
-      // The table's combat pace moves the encounter dice (issue #432).
-      pacedTickConfig(tickConfig(), campaign.gameSettings.combatPace),
+      // The table's combat pace moves the encounter dice (issue #432), and
+      // the realm the party is in scales them (issue 1352).
+      dangerTickConfig(pacedTickConfig(tickConfig(), campaign.gameSettings.combatPace), dangerHere(campaignId)),
     );
     persistTickResult(campaignId, result);
   } catch (error) {
@@ -143,7 +148,7 @@ export function tickWorldTimeskip(campaignId: string, ticks: number, kind?: Time
       return null;
     }
     if (kind && !getActiveEncounter(campaignId)) {
-      disturbed = timeskipDisturbance(kind, ticks, campaign.gameSettings.combatPace, Math.random);
+      disturbed = timeskipDisturbance(kind, ticks, campaign.gameSettings.combatPace, Math.random, dangerHere(campaignId));
     }
     const result = tickWorldQuietly(
       parseTickState(getWorldTickJson(campaignId)),

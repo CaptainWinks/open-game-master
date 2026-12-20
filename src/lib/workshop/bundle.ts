@@ -131,7 +131,10 @@ export function pickBundleKinds(bundle: WorkshopBundle, kinds: string[]): Worksh
     picked.plugin = null;
   }
   if (!wanted.has("overworld")) {
+    // Every realm's map goes with the home one. The realms themselves stay:
+    // the places, lore and factions that arrive are filed in them.
     picked.overworld = null;
+    picked.realms = (bundle.realms ?? []).map((realm) => ({ ...realm, map: null }));
   }
   return picked;
 }
@@ -162,7 +165,7 @@ export function bundleDependencies(bundle: WorkshopBundle): BundleDependency[] {
   for (const location of bundle.locations) {
     add("locations", "maps", location.map, bundle.maps);
   }
-  for (const anchor of bundle.overworld?.anchors ?? []) {
+  for (const anchor of [...(bundle.overworld?.anchors ?? []), ...(bundle.realms ?? []).flatMap((realm) => realm.map?.anchors ?? [])]) {
     add("overworld", "locations", anchor.location, bundle.locations);
   }
   for (const shop of bundle.shops) {
@@ -261,6 +264,7 @@ export const BUNDLE_KIND_LABELS: Record<string, string> = {
   homebrew: "Homebrew items, spells and options",
   pregens: "Pregenerated characters",
   shops: "Market shops",
+  themes: "Visual themes",
   rules: "House rules",
   plugin: "World pack draft",
   overworld: "Region map",
@@ -281,6 +285,7 @@ export function bundleCounts(bundle: WorkshopBundle): BundleCounts {
     homebrew: bundle.homebrew.length,
     pregens: bundle.pregens.length,
     shops: bundle.shops.length,
+    themes: bundle.themes.length,
   };
 }
 
@@ -295,7 +300,9 @@ export function bundleImageCount(bundle: WorkshopBundle): number {
     bundle.npcs.filter((npc) => npc.portrait !== "").length +
     Object.keys(bundle.world?.images ?? {}).length +
     Object.keys(bundle.world?.entryImages ?? {}).length +
-    (bundle.overworld?.backdrop ? 1 : 0)
+    (bundle.overworld?.backdrop ? 1 : 0) +
+    (bundle.realms ?? []).filter((realm) => realm.map?.backdrop).length +
+    (bundle.themes ?? []).flatMap((theme) => [...Object.values(theme.art), ...Object.values(theme.artDay)]).filter((picture) => picture && picture !== "none").length
   );
 }
 
@@ -312,7 +319,7 @@ export function bundleWarnings(bundle: WorkshopBundle): string[] {
   const images = bundleImageCount(bundle);
   if (images > 0) {
     warnings.push(
-      `Carries ${images} image${images === 1 ? "" : "s"} (map backdrops and portraits). Only pass on art you made or have the right to share.`,
+      `Carries ${images} image${images === 1 ? "" : "s"} (map backdrops${bundle.themes?.length ? ", theme art" : ""} and portraits). Only pass on art you made or have the right to share.`,
     );
   } else if (bundle.maps.length || bundle.npcs.length) {
     warnings.push(

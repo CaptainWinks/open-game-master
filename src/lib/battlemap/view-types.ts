@@ -15,6 +15,7 @@ import type { HandBoardFacts } from "@/lib/battlemap/hand-core";
 import type { ViewZone } from "@/lib/dm/zone-view";
 import type { MapAddonView } from "@/lib/addons/map-view";
 import type { Sex } from "@/lib/actor-sex-logic";
+import type { PcStyles } from "@/lib/addons/pc-style-logic";
 
 export type PlayerMapView = {
   mapId: string;
@@ -36,6 +37,7 @@ export type PlayerMapView = {
   skin: MapSkin;
   // What a map addon left for its board view, or null (src/lib/addons/map-view.ts).
   addonView?: MapAddonView | null;
+  pcStyles?: PcStyles[];
   visible: number[];
   explored: number[];
   tokens: Array<{
@@ -164,6 +166,13 @@ export type PlayerMapView = {
   // carries the advantage the roll gets. Absent from an older host.
   sight?: Record<string, TargetSight>;
   tokenHealth: Record<string, HealthWord>;
+  // The mount under a mounted token (issue 1055), by token id. The two stand
+  // on one token, the rider's, so the mount's own health word and conditions
+  // ride beside the rider's, and only for a token this viewer is shown. An
+  // enemy's mount carries its enemy id; a steed that is a creature's sheet
+  // carries that sheet's id; a mount on record carries its slug, and a health
+  // word only when the record keeps hit points. Absent from an older host.
+  tokenMounts?: Record<string, { refId?: string; slug?: string; name: string; health?: HealthWord; conditions?: Array<{ id: string; label: string; rounds?: number; note?: string }> }>;
   tokenAuras: Record<string, Array<{ id: string; radiusFeet: number; tone: AuraTone }>>;
   tokenFootprint: Record<string, Footprint>;
   tokenElevation: Record<string, "flying" | "burrowing">;

@@ -231,16 +231,25 @@ function liveSheetIds(campaignId: string): Set<string> {
 // smith" and "the smith"; silently answering a social check against the
 // wrong NPC is worse than not finding one, so those surface as lead-facing
 // suggestions instead (see suggestNpcMerges).
+//
+// A name that is a known one but for its accents or apostrophes IS that one
+// (entity-logic.ts "folded"): "Emile" for the tracked "Émile" is a keyboard,
+// not a second person, and no table has both. It resolves here as a match,
+// so every tool acts on the one NPC and answers with the name as recorded.
 export function getNpcByName(campaignId: string, name: string): Npc | null {
   const found = matchRoster(campaignId, name.trim());
-  return found && !found.match.needsConfirmation ? found.npc : null;
+  return found && sameNpc(found.match) ? found.npc : null;
+}
+
+function sameNpc(match: EntityMatch): boolean {
+  return !match.needsConfirmation || match.tier === "folded";
 }
 
 // getNpcByName over a roster already read, for a reader that names many at
 // once (every figure on a board, src/lib/db/npc-faces.ts).
 export function npcNamedIn(npcs: Npc[], name: string): Npc | null {
   const found = matchRosterIn(npcs, name.trim());
-  return found && !found.match.needsConfirmation ? found.npc : null;
+  return found && sameNpc(found.match) ? found.npc : null;
 }
 
 // The roster's best match for a name, across every name and alias.
@@ -271,7 +280,7 @@ function matchRosterIn(npcs: Npc[], name: string): { npc: Npc; match: EntityMatc
 // known name is used instead of a duplicate being registered.
 export function nearestNpcName(campaignId: string, name: string): string | null {
   const found = matchRoster(campaignId, name.trim());
-  return found?.match.needsConfirmation ? found.npc.name : null;
+  return found && !sameNpc(found.match) ? found.npc.name : null;
 }
 
 // Near-misses across the roster (one name inside another, or a typo away),
@@ -415,6 +424,11 @@ export function updateNpcFromDraft(campaignId: string, npcId: string, draft: Npc
   if (!row) {
     return null;
   }
+  // Renamed here, the old name stays one they answer to (a fight's roster, a
+  // wave or a roll-table row is matched by name or alias in encounter-spawn.ts
+  // and found nobody), a full list making room by its oldest alias.
+  const known = draft.aliases.some((alias) => normalizeName(alias) === normalizeName(row.name));
+  const aliases = normalizeName(row.name) && normalizeName(row.name) !== normalizeName(draft.name) && !known ? mergeAliases(draft.aliases.slice(-11), row.name) : draft.aliases;
   db.prepare(
     `UPDATE npcs
      SET name = ?, attitude = ?, trait = ?, location = ?, role = ?, gender = ?, race = ?, attraction_json = ?, aliases_json = ?,
@@ -430,7 +444,7 @@ export function updateNpcFromDraft(campaignId: string, npcId: string, draft: Npc
     // No race in the draft (an older app's form) keeps the stored one.
     draft.race ?? row.race ?? "",
     attractionJson(draft.attraction),
-    JSON.stringify(draft.aliases),
+    JSON.stringify(aliases),
     draft.personality ? JSON.stringify(draft.personality) : "",
     JSON.stringify(draft.goals),
     JSON.stringify(draft.relations),

@@ -55,6 +55,10 @@ export const FIGHT_COLUMNS = [
   "away_ids_json",
   // The once-a-turn marks the turn spent (turn-marks.ts).
   "turn_marks_json",
+  // Whose turn it is, and since when (saveEncounter): a turn taken back
+  // hands back its time, so the GM's turn timer counts from where it was.
+  "turn_key",
+  "turn_since",
 ] as const;
 
 // Columns a row image of another table keeps but no revert writes back:
@@ -192,7 +196,7 @@ const SCENE_COLUMNS = ["status", "outcome", "ended_instant"] as const;
 const ENDED_COLUMNS = [...SCENE_COLUMNS, "summary", "summary_json"] as const;
 
 // A row of another table, as the event log and the revert's question name it.
-const WORDS: Readonly<Record<string, readonly [string, string]>> = {
+export const TURN_CHANGE_WORDS: Readonly<Record<string, readonly [string, string]>> = {
   character_sheets: ["character sheet", "character sheets"],
   campaigns: ["the scene", "the scene"],
   npcs: ["NPC", "NPCs"],
@@ -201,6 +205,8 @@ const WORDS: Readonly<Record<string, readonly [string, string]>> = {
   character_events: ["timeline entry", "timeline entries"],
   locations: ["place", "places"],
   overworld_maps: ["the map", "the map"],
+  realms: ["realm", "realms"],
+  crossings: ["route between realms", "routes between realms"],
   shops: ["shop", "shops"],
   dm_whispers: ["whisper", "whispers"],
   campaign_notes: ["note", "notes"],
@@ -213,7 +219,7 @@ const WORDS: Readonly<Record<string, readonly [string, string]>> = {
 };
 
 function wordFor(table: string, count: number): string {
-  const [one, more] = WORDS[table] ?? ["record", "records"];
+  const [one, more] = TURN_CHANGE_WORDS[table] ?? ["record", "records"];
   if (one.startsWith("the ")) {
     return one;
   }

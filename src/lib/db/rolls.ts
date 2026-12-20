@@ -1,6 +1,6 @@
 import { getDatabase, nowIso, parseJson } from "@/lib/db/core";
 import { redactRoll, rollAccessFor, type ViewerCaps } from "@/lib/dm/viewer";
-import type { Advantage, RollResult } from "@/lib/dice";
+import { rolledAdvantage, type Advantage, type RollResult } from "@/lib/dice";
 import type { RollParts, RollSaid } from "@/lib/roll-parts";
 import { rollSentence } from "@/lib/roll-words";
 
@@ -37,6 +37,8 @@ export type RollVisibility = (typeof ROLL_VISIBILITIES)[number] | "secret";
 // src/lib/roll-sources.ts.
 export type HazardKind = "fall" | "gm" | "trap" | "item" | "effect" | "named";
 export type RollSource = { kind: "hazard"; id: null; name: string; hazard: HazardKind };
+// A seat's copy of a roll made by a creature kept from the table has no `id`
+// (src/lib/hidden-names-logic.ts hiddenRoller): the stored row always does.
 export type RollAttacker = { kind: "sheet" | "enemy" | "pet"; id: string; name: string } | RollSource;
 
 // The kind and roller of a roll whose kind is only known as it runs (a roll
@@ -206,7 +208,8 @@ export function insertRoll(input: RollInsert): StoredRoll {
       input.kind,
       rollSentence(input),
       input.result.expression,
-      input.advantage ?? "none",
+      // What the dice were rolled with (dice.ts rolledAdvantage).
+      rolledAdvantage(input.result.expression, input.advantage),
       input.dc ?? null,
       input.result.total,
       success,

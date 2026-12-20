@@ -160,7 +160,7 @@ await test("An advantage claimed with its reason but no source is asked where it
 });
 
 await test("GAME STATE names the fields a character's traits read, from the same keys the ask reads, so a call can name them at once; a character with none gets no line.", () => {
-  const cue = (sheet) => describeSheet(world.sheet(sheet.id), "player", false).split("\n").find((line) => line.includes("Their traits read these fields"));
+  const cue = (sheet) => describeSheet(world.sheet(sheet.id), "player").split("\n").find((line) => line.includes("Their traits read these fields"));
   assert.match(cue(ranger) ?? "", /survival checks: about 'tracking', creature \(undead\)/);
   assert.match(cue(ranger) ?? "", /terrain 'forest'/);
   assert.match(cue(elf) ?? "", /saves: against 'charmed'/);
@@ -179,8 +179,9 @@ await test("Every circumstance a check can be about is read by a trait's key, so
     features: ["Favored Enemy (undead)", "Stonecunning", "Artificer's Lore", "Stone Camouflage", "Expert Forgery"].map((name) => ({ name, source: "race" })),
     feats: ["Actor", "Stalker", "Forest Denizen", "Floriographer", "Surgical Combatant", "Monster Hunter", "Crafting Expert", "Ace Driver"],
   };
-  // A worn item's key too (Gloves of Thievery on a lock: item-check-riders.ts).
-  const worn = [{ name: "Gloves of Thievery", qty: 1, equipped: true }];
+  // A worn item's key too (Gloves of Thievery on a lock: item-check-riders.ts;
+  // a Sharkskin Vest's swim, from the pack's text, issue #1416).
+  const worn = [{ name: "Gloves of Thievery", qty: 1, equipped: true }, { name: "Sharkskin Vest", qty: 1, equipped: true }];
   const read = new Set([...heldCheckTraits(everything), ...heldFeatChecks(everything), ...itemCheckKeys(worn)].map((key) => key.about));
   // The genre classes' rows are trait keys too (Ear to the Ground, Blackmail
   // Files): authoredRows() holds the SRD subclasses' alone.

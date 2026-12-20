@@ -1,3 +1,4 @@
+import { seatHolds } from "@/lib/dice/held-rolls";
 import type { Campaign } from "@/lib/db/campaigns";
 import { cannotBeSurprised } from "@/lib/dm/surprise-guard";
 import { canSurprise } from "@/lib/dm/genre-b-surprise";
@@ -14,12 +15,9 @@ import { heldDieWaits, rollExtrasFor, spendRollCarriers } from "@/lib/dm/forced-
 import { initiativeWaits, rollCharacterD20 } from "@/lib/dm/character-roll";
 import { resolveRollExpression, type RollArgs } from "@/lib/dm/rolls";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
-import { dmRoll } from "@/lib/dm/roll-card";
+import { wordedDmRoll } from "@/lib/dm/roll-card";
 import { getRoll } from "@/lib/db/rolls";
-import { rollDecidesSurprise, rollSkill } from "@/lib/roll-parts";
-
-// What the party's Stealth is filed as when a fight opens on its ambush.
-const AMBUSH_DETAIL = "stealth, lying in wait";
+import { checkParts, checkSaid, foeCheckParts, initiativeParts, rollDecidesSurprise, rollSkill, saidCheckParts } from "@/lib/roll-parts";
 
 // What happens as a fight opens (SRD 5.1, Combat Step by Step): who is
 // surprised, decided by the hiders' Stealth against each opponent's passive
@@ -28,7 +26,7 @@ const AMBUSH_DETAIL = "stealth, lying in wait";
 // encounter-tools (the initiative totals go back through a callback).
 //
 // Inside the GM call that opens the fight, every roll here joins that call's
-// turn (issue #915): a creature's Stealth through dmRoll, a character's
+// turn (issue #915): a creature's Stealth through wordedDmRoll, a character's
 // Stealth and initiative through the one door for a roll's record
 // (roll-record.ts). No turn is handed in, so a fight opened outside a call
 // (a companion turning on the party, encounter-tools.ts startFightAgainst)
@@ -56,7 +54,7 @@ export function decideAmbush(
   const stealth: number[] = [];
   if (hiders === "enemies") {
     for (const enemy of enemies) {
-      const outcome = dmRoll(campaign.id, null, "skill_check", `${enemy.displayName}: stealth, lying in wait`, d20Expression(enemyStealth(enemy)));
+      const outcome = wordedDmRoll(campaign.id, null, "skill_check", foeCheckParts(enemy, { skill: "stealth" }, checkSaid("lie_in_wait")), d20Expression(enemyStealth(enemy)));
       stealth.push(outcome.total);
     }
     const lowest = Math.min(...stealth);
@@ -114,16 +112,16 @@ export function decideAmbush(
       continue;
     }
     spendRollCarriers(campaign.id, sheet.id, resolved.spendInspiration);
-    // Filed as the ambush's own, so a call run again does not take it for
-    // the GM's earlier ask (stealthThisTurn below).
-    const parts = { ...resolved.parts, purpose: "surprise" as const };
+    // Filed as the ambush's own (`purpose`), so a call run again does not
+    // take it for the GM's earlier ask (stealthThisTurn below), and said in
+    // fields: "stealth, lying in wait", in the reader's language.
+    const parts = saidCheckParts({ ...(resolved.parts ?? checkParts({ skill: "stealth" })), purpose: "surprise" }, checkSaid("lie_in_wait"), null);
     // The player's own Stealth (src/lib/dm/character-roll.ts): a seat on
     // physical dice rolls it before the surprise is decided, as it then
     // rolls its initiative.
     const outcome = rollCharacterD20(campaign, sheet, {
       kind: "skill_check",
       expression: resolved.expression,
-      detail: AMBUSH_DETAIL,
       parts,
       dc: unseen,
       settleHeldDie: waits,
@@ -135,7 +133,6 @@ export function decideAmbush(
       characterId: sheet.id,
       requestedBy: "dm",
       kind: "skill_check",
-      detail: AMBUSH_DETAIL,
       parts,
       result: outcome,
     });
@@ -192,7 +189,7 @@ export function rollOpeningInitiative(
     // Inspiration: WAVE1 R4) is asked through request_roll with the rest the
     // opening leaves out (initiative-ask.ts), so the fight opens and their
     // card waits in it as a real-dice seat's does.
-    if (heldUserIds.has(sheet.userId) || sheet.deathSaves?.dead || initiativeWaits(campaign, sheet)) {
+    if (seatHolds(heldUserIds, sheet.userId, "initiative") || sheet.deathSaves?.dead || initiativeWaits(campaign, sheet)) {
       waiting.push(sheet);
       continue;
     }
@@ -208,13 +205,16 @@ export function rollOpeningInitiative(
     spendRollCarriers(campaign.id, sheet.id, resolved.spendInspiration);
     // Thrown by the server, and still the player's to answer with what they
     // hold (Lucky, Bardic Inspiration: WAVE1 R4) before the order locks.
-    const outcome = rollCharacterD20(campaign, sheet, { kind: "initiative", expression: resolved.expression, detail: resolved.detail, mayWait: false });
+    // Its words are initiative's own, in fields (src/lib/roll-parts.ts), as
+    // the resolver says them of the roll it built.
+    const parts = initiativeParts();
+    const outcome = rollCharacterD20(campaign, sheet, { kind: "initiative", expression: resolved.expression, parts, mayWait: false });
     const roll = recordRoll({
       campaignId: campaign.id,
       characterId: sheet.id,
       requestedBy: "dm",
       kind: "initiative",
-      detail: resolved.detail,
+      parts,
       result: outcome,
     });
     note = record(sheet.id, roll.total) ?? note;

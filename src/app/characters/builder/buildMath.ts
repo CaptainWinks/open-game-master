@@ -1,3 +1,4 @@
+import { builderSpeaks, type Locale } from "../../../lib/i18n/translate.ts";
 // The build math table (backlog F10): every number the sheet will carry,
 // beside the picks, with the parts each is made of. Pure, so
 // scripts/test-builder-build-math.mjs can check it without React.
@@ -8,7 +9,9 @@
 // for armor class, the gear receipt's weapon lines (receiptMath.ts) and the
 // slots the save stores (casting.ts builderSpellSlots). This module only
 // lays them out as rows and says what changed.
+import { isWorkshopClassId } from "@/lib/homebrew/class-data";
 import type { Ability } from "@/lib/schemas/sheet";
+import { contentName } from "@/lib/content/names";
 import { pickedVariant, type SpeciesVariantGroup } from "@/lib/content/species-variants";
 import { SRD_SKILLS, findSkill, formatModifier, mathPartLabel, proficiencyBonus, skillLabel, type DerivedPart } from "@/lib/srd";
 import { ABILITY_NAMES } from "@/lib/srd/legality/types";
@@ -54,7 +57,7 @@ export type BuildMathInput = {
     Partial<Pick<BuilderDerived, "extras" | "casterKlass" | "casterLevel" | "pactSlots" | "multiclass" | "casterDesks" | "classList">>;
   // The scores as assigned, before the race's bonus.
   scores: Record<Ability, number | null>;
-  klass: { name: string; hitDie: number } | undefined;
+  klass: { id?: string; name: string; hitDie: number } | undefined;
   // Built for a table that has chosen how hit points are worked.
   atTable: boolean;
 };
@@ -96,8 +99,10 @@ export function buildMathSections({ t, derived, scores, klass, atTable }: BuildM
   const parts = hp.parts;
   // A class list's later levels, class by class: each its own die.
   const split = hp.split ?? null;
-  const nameOf = (id: string) =>
-    derived.extras?.find((entry) => entry.klass.id === id)?.klass.name ?? klass.name;
+  const nameOf = (id: string | undefined) => {
+    const name = derived.extras?.find((entry) => entry.klass.id === id)?.klass.name ?? klass.name;
+    return id && !isWorkshopClassId(id) ? contentName("classes", name, (t as { locale?: Locale }).locale ?? "en") : name;
+  };
   const level1 = t("level 1: d{die} {max}, Con {con}{bonus} = {first}", {
     die: parts.hitDie,
     max: parts.hitDie,
@@ -153,7 +158,7 @@ export function buildMathSections({ t, derived, scores, klass, atTable }: BuildM
             : []),
           ...featurePart,
         ].join("; ");
-  const acLine = armorClassLine(t, derived.acInfo?.ac ?? derived.ac, derived.acInfo?.parts);
+  const acLine = armorClassLine(t, derived.acInfo?.ac ?? derived.ac, derived.acInfo?.parts, (t as { locale?: Locale }).locale ?? "en");
   sections.push({
     id: "core",
     title: t("Core"),
@@ -208,7 +213,7 @@ export function buildMathSections({ t, derived, scores, klass, atTable }: BuildM
     })),
   });
 
-  const locale = (t as { locale?: "en" | "fr" }).locale ?? "en";
+  const locale = (t as { locale?: Locale }).locale ?? "en";
   sections.push({
     id: "skills",
     title: t("Skills"),
@@ -229,11 +234,11 @@ export function buildMathSections({ t, derived, scores, klass, atTable }: BuildM
       ? t("multiclass table at caster level {level}", { level: casterLevelFor(derived.classList ?? []) })
       : derived.multiclass && derived.casterKlass
         ? t("{klass} table at {lower} level {level}", {
-            klass: derived.casterKlass.name,
-            lower: derived.casterKlass.name.toLowerCase(),
+            klass: nameOf(derived.casterKlass.id),
+            lower: nameOf(derived.casterKlass.id).toLowerCase(),
             level: derived.casterLevel ?? effectiveLevel,
           })
-        : t("{klass} table at level {level}", { klass: klass.name, level: effectiveLevel });
+        : t("{klass} table at level {level}", { klass: nameOf(klass.id), level: effectiveLevel });
   // With more than one casting class each has its own save DC and attack,
   // from its own ability (backlog F9, phase 2).
   const desks = (derived.casterDesks ?? []).filter((desk) => desk.ability && desk.spellSaveDc !== null);
@@ -242,21 +247,21 @@ export function buildMathSections({ t, derived, scores, klass, atTable }: BuildM
     ? desks.flatMap((desk) => [
         {
           id: `spell-dc-${desk.classId}`,
-          label: t("{klass} spell save DC", { klass: desk.klass.name }),
+          label: t("{klass} spell save DC", { klass: nameOf(desk.klass.id) }),
           value: String(desk.spellSaveDc),
           working: t("8, proficiency {prof}, {code} modifier {mod}", {
             prof: formatModifier(sheet.proficiencyBonus),
-            code: (desk.ability ?? "").toUpperCase(),
+            code: t((desk.ability ?? "").toUpperCase()),
             mod: formatModifier((desk.spellSaveDc ?? 8) - 8 - sheet.proficiencyBonus),
           }),
         },
         {
           id: `spell-attack-${desk.classId}`,
-          label: t("{klass} spell attack", { klass: desk.klass.name }),
+          label: t("{klass} spell attack", { klass: nameOf(desk.klass.id) }),
           value: formatModifier(desk.spellAttack ?? 0),
           working: t("proficiency {prof}, {code} modifier {mod}", {
             prof: formatModifier(sheet.proficiencyBonus),
-            code: (desk.ability ?? "").toUpperCase(),
+            code: t((desk.ability ?? "").toUpperCase()),
             mod: formatModifier((desk.spellAttack ?? 0) - sheet.proficiencyBonus),
           }),
         },
@@ -266,7 +271,7 @@ export function buildMathSections({ t, derived, scores, klass, atTable }: BuildM
     ...SLOT_LEVELS.flatMap(([level, ordinal]) => {
       const slot = derived.spellSlots[level];
       return slot && slot.max > 0
-        ? [{ id: `slots-${level}`, label: t("{ordinal}-level slots", { ordinal }), value: String(slot.max), working: slotTable }]
+        ? [{ id: `slots-${level}`, label: t("{ordinal}-level slots", { ordinal: t(ordinal) }), value: String(slot.max), working: slotTable }]
         : [];
     }),
     // A warlock's pact slots on a class list sit apart from the rest.
@@ -277,7 +282,7 @@ export function buildMathSections({ t, derived, scores, klass, atTable }: BuildM
             label: t("Pact magic slots"),
             value: t("{count} at {ordinal} level", {
               count: derived.pactSlots.max,
-              ordinal: SLOT_LEVELS[derived.pactSlots.level - 1]?.[1] ?? derived.pactSlots.level,
+              ordinal: t(SLOT_LEVELS[derived.pactSlots.level - 1]?.[1] ?? String(derived.pactSlots.level)),
             }),
             working: t("warlock levels, recovered on a short rest"),
           },
@@ -306,7 +311,7 @@ export function buildMathSections({ t, derived, scores, klass, atTable }: BuildM
       ? [
           {
             id: `weapon-${row.name}`,
-            label: row.name,
+            label: builderSpeaks(locale) ? contentName("items", row.name, locale) : row.name,
             value: t("{toHit} to hit, {damage} {type}", {
               toHit: formatModifier(row.weapon.toHit),
               damage: row.weapon.damage,
@@ -341,6 +346,7 @@ export function knownSoFarRows({
   racialBonus,
   proficientSkills,
   t,
+  locale,
 }: {
   level: number;
   klass: { name: string; hitDie: number; saves: string[] } | undefined;
@@ -355,14 +361,18 @@ export function knownSoFarRows({
     | undefined;
   racialBonus: Partial<Record<Ability, number>>;
   proficientSkills: string[];
+  locale?: Locale;
   // The reader's words (builder.math.known*); without it the test-pinned
   // English stands.
   t?: Translator;
 }): BuildMathRow[] {
   const say = (key: string, vars: Record<string, string | number> = {}, english: string) =>
     typeof t === "function" ? t(key, vars) : english;
+  // A rules name (an ability, a skill, the class) in Chinese words; the other
+  // languages keep the English names these rows showed before Chinese came.
+  const named = (english: string) => (locale === "zh" ? say(english, {}, english) : english);
   const bonuses = ABILITIES.flatMap((ability) =>
-    racialBonus[ability] ? [`${ABILITY_NAMES[ability]} ${formatModifier(racialBonus[ability] ?? 0)}`] : [],
+    racialBonus[ability] ? [`${named(ABILITY_NAMES[ability])} ${formatModifier(racialBonus[ability] ?? 0)}`] : [],
   );
   // The bumps the race leaves to the player (a half-elf's two +1s) that are
   // not placed yet: a placed one is in racialBonus beyond the race's own.
@@ -392,7 +402,7 @@ export function knownSoFarRows({
   const variant = race?.variants ? pickedVariant(race) : null;
   const skills = proficientSkills.flatMap((id) => {
     const skill = findSkill(id);
-    return skill ? [skill.name] : [];
+    return skill ? [named(skill.name)] : [];
   });
   // The level's bonus: a character being built is attuned to nothing yet
   // (attuning takes a short rest in play), so no Ioun Stone of Mastery adds.
@@ -405,12 +415,12 @@ export function knownSoFarRows({
     },
     ...(klass
       ? [
-          { id: "hit-die", label: say("Hit die", {}, "Hit die"), value: `d${klass.hitDie}`, working: klass.name },
+          { id: "hit-die", label: say("Hit die", {}, "Hit die"), value: `d${klass.hitDie}`, working: named(klass.name) },
           {
             id: "save-proficiencies",
             label: say("Proficient saves", {}, "Proficient saves"),
-            value: klass.saves.map((save) => ABILITY_NAMES[save] ?? save).join(", "),
-            working: klass.name,
+            value: klass.saves.map((save) => named(ABILITY_NAMES[save] ?? save)).join(", "),
+            working: named(klass.name),
           },
         ]
       : []),
@@ -420,7 +430,7 @@ export function knownSoFarRows({
             id: "species-choice",
             label: race.variants.label,
             value: variant?.name ?? say("still to choose", {}, "still to choose"),
-            working: race.name,
+            working: locale === "zh" ? contentName("species", race.name, locale) : race.name,
           },
         ]
       : []),
@@ -430,13 +440,13 @@ export function knownSoFarRows({
             id: "ancestry-bonuses",
             label: say("Ancestry bonuses", {}, "Ancestry bonuses"),
             value: bonuses.join(", ") || say("none", {}, "none"),
-            working: race.name,
+            working: locale === "zh" ? contentName("species", race.name, locale) : race.name,
           },
           {
             id: "speed",
             label: say("Speed", {}, "Speed"),
-            value: `${race.speed} ft`,
-            working: race.name,
+            value: locale === "zh" ? `${race.speed} 英尺` : `${race.speed} ft`,
+            working: locale === "zh" ? contentName("species", race.name, locale) : race.name,
           },
         ]
       : []),

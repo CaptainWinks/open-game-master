@@ -21,6 +21,20 @@ export function addressesDm(text: string): boolean {
   return AT_DM.test(text);
 }
 
+// A player's line said aloud in character: one that opens on a quotation
+// mark of any table language. The composer's Say wraps plain words in "…"
+// and keeps words that carry marks of their own as written (speech.ts
+// spokenLine), so a German player's „Wofür ist das Seil?“ opens on „, and a
+// French one's « … » on «. Read as opening on " alone, those lines went to
+// the model as an attempt to resolve (issue 1191), and a climb was rolled for
+// a German question (issue 1189). A line may open on ” too, as Swedish and
+// Finnish write it.
+const SAID_ALOUD = /^\s*["“”„«»‹「『]/u;
+
+export function saidAloud(content: string): boolean {
+  return SAID_ALOUD.test(content);
+}
+
 type Line = { authorType: string; content: string };
 
 // The table note left when the answer could not be had. It is not a move,
@@ -50,7 +64,7 @@ export function oocQuestionPending(history: readonly Line[], { heldMoves = false
   }
   const since = history
     .slice(lastDm + 1)
-    .filter((line) => !isUnansweredNote(line));
+    .filter((line) => !isUnansweredNote(line) && !(line.authorType === "system" && isOocAnswer(line.content)));
   return (
     since.some((line) => line.authorType === "player" && line.content.startsWith(OOC_PREFIX) && addressesDm(line.content)) &&
     since.every((line) => line.authorType === "player" && (heldMoves || line.content.startsWith(OOC_PREFIX)))
@@ -104,6 +118,21 @@ export function oocAnswer(text: string): string {
 
 export function isOocAnswer(content: string): boolean {
   return content.startsWith(OOC_PREFIX);
+}
+
+// The same label at the head of a line of a turn's own narration. The model
+// reads "(ooc)" on every line of table talk and on its own stored answers,
+// and opens a move's reply on it when table talk stood beside the move
+// (audit 2026-12-06, C2). A passage stored that way is an answer to every
+// reader above: no speaker cards, Reroll and Continue on the passage before
+// it, a recap without it. The label goes and its words stay, as a party
+// character's line label does (narration-tidy-logic.ts withoutLineLabels).
+// Never applied to the answer answerOutOfCharacter stores, nor to the past
+// passages the prompt reads back, which keep theirs.
+const OOC_LINE_LABEL = /^[ \t]*(?:\(ooc\)[ \t]*(?:ooc[ \t]*[:\-][ \t]*)?|ooc[ \t]*[:\-][ \t]+)/gim;
+
+export function withoutOocLabels(text: string): string {
+  return text.replace(OOC_LINE_LABEL, "");
 }
 
 export const OOC_ANSWER_INSTRUCTION =

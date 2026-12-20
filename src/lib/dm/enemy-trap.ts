@@ -25,11 +25,12 @@ import { immuneToCondition } from "@/lib/dm/damage-logic";
 import { canonicalCondition } from "@/lib/dm/set-condition";
 import { mergeAdvantage, rollDerivation, removeConditions, wakesOnDamage, type ConditionMeta } from "@/lib/dm/condition-logic";
 import { rollEnemySave, settleFailedSave, type SaveOrigin } from "@/lib/dm/forced-save";
+import { checkSaid, foeCheckParts, foeTarget, namedCheck, saveSaid, thrownSaid, trapUsed, type CheckSaid } from "@/lib/roll-parts";
 import { bindsWorthResisting } from "@/lib/dm/legendary-logic";
 import { enemyExhaustion } from "@/lib/dm/monster-abilities";
 import { rollCharacterCheck } from "@/lib/dm/contest-roll";
 import { critDamageExpression } from "@/lib/dm/encounter-logic";
-import { dmRoll, sourceAttack, sourceDamage } from "@/lib/dm/roll-card";
+import { sourceAttack, sourceDamage, wordedDmRoll } from "@/lib/dm/roll-card";
 import type { RollSource } from "@/lib/db/rolls";
 import { trapSource } from "@/lib/roll-sources";
 import { trapHoldOn } from "@/lib/dm/trap-escape";
@@ -125,7 +126,7 @@ export function springOnEnemy(
     const ac = enemyAcWithEffects(campaign.id, live());
     const sign = trap.attackBonus >= 0 ? "+" : "-";
     // The trap's own roll: it is named in front, and the creature is its target.
-    const attack = sourceAttack(campaign, turn, by, { name: start.displayName }, ac, `1d20${sign}${Math.abs(trap.attackBonus)}`);
+    const attack = sourceAttack(campaign, turn, by, { target: foeTarget(start) }, ac, `1d20${sign}${Math.abs(trap.attackBonus)}`);
     const hit = attack.crit !== "nat1" && (attack.crit === "nat20" || attack.total >= ac);
     if (!hit) {
       return { name: start.displayName, hit: false, note: `${name} misses ${start.displayName} (${attack.crit === "nat1" ? "a natural 1" : `${attack.total} vs AC ${ac}`}).` };
@@ -146,7 +147,7 @@ export function springOnEnemy(
           multiplyNumeric: campaign.gameSettings?.variantRules?.criticalDamageMods,
         })
       : part.dice;
-    const amount = /^\d+$/.test(dice) ? Number(dice) : sourceDamage(campaign, turn, by, { names: [start.displayName] }, { dice, type: part.type }).total;
+    const amount = /^\d+$/.test(dice) ? Number(dice) : sourceDamage(campaign, turn, by, { targets: [foeTarget(start)] }, thrownSaid("plain", dice, { type: part.type })).total;
     if (amount > 0) {
       lines.push(`${land(amount, part.type)} ${part.type}.`);
     }
@@ -168,7 +169,7 @@ export function springOnEnemy(
     ...(trap.condition ? { against: trap.condition } : {}),
     ...(origin ? { origin } : {}),
     ...(trap.damage ? { damageType: trap.damage.type } : {}),
-    record: { turn, detail: `${start.displayName}: ${ability.toUpperCase()} save against ${name}` },
+    record: { turn, save: saveSaid("against", trapUsed(name)) },
   });
   row.save = save.autoFailed ? `failed outright (${save.notes.join("; ")})` : `${save.total} vs DC ${dc}`;
   row.saved = save.success;
@@ -177,7 +178,7 @@ export function springOnEnemy(
   }
   const hpBefore = live().currentHp;
   if (trap.damage && (!save.success || halfOnSave)) {
-    const rolled = sourceDamage(campaign, turn, by, { names: [start.displayName] }, { dice: trap.damage.dice, type: trap.damage.type }).total;
+    const rolled = sourceDamage(campaign, turn, by, { targets: [foeTarget(start)] }, thrownSaid("plain", trap.damage.dice, { type: trap.damage.type })).total;
     const amount = save.success ? Math.floor(rolled / 2) : rolled;
     if (amount > 0) {
       lines.push(`${land(amount, trap.damage.type)} ${trap.damage.type}${save.success ? " (half, on the save)" : ""}.`);
@@ -202,16 +203,16 @@ export function springOnEnemy(
 // disadvantage while poisoned or frightened or at a level of exhaustion
 // (SRD 5.1, Conditions; Exhaustion). A character fighting the party checks
 // as the character it is.
-export function rollEnemyAbilityCheck(campaign: Campaign, turn: DmTurn, enemy: EncounterEnemy, ability: "str" | "dex", dc: number, detail: string): number {
+export function rollEnemyAbilityCheck(campaign: Campaign, turn: DmTurn, enemy: EncounterEnemy, ability: "str" | "dex", dc: number, said: CheckSaid): number {
   const asSheet = isSheetFoe(enemy) ? getSheetById(enemy.id) : null;
   if (asSheet) {
-    const check = rollCharacterCheck(campaign, asSheet, { ability, dc }, detail, turn);
+    const check = rollCharacterCheck(campaign, asSheet, { ability, dc }, namedCheck(said), turn);
     return check.autoFailed ? 0 : check.total;
   }
   const worn = enemyExhaustion(enemy.conditions) >= 1;
   const advantage = mergeAdvantage([...rollDerivation(enemy.conditions, "ability_check", ability).sources, ...(worn ? ["disadvantage" as const] : [])]);
   const score = enemy.stats.abilities?.[ability] ?? 10;
-  return dmRoll(campaign.id, turn, "ability_check", detail, d20Expression(abilityMod(score), advantage), { roller: "enemy", kind: "check", who: enemy.displayName }).total;
+  return wordedDmRoll(campaign.id, turn, "ability_check", foeCheckParts(enemy, { ability }, said), d20Expression(abilityMod(score), advantage), { roller: "enemy", kind: "check", who: enemy.displayName }).total;
 }
 
 // An enemy's action to break a trap's hold (a hunting trap's jaws, a
@@ -231,11 +232,11 @@ export function enemyTrapEscape(campaign: Campaign, turn: DmTurn, enemy: Encount
   }
   spendEnemyAction(encounter, enemy.id);
   saveEncounter(encounter);
-  const total = rollEnemyAbilityCheck(campaign, turn, enemy, hold.ability, hold.dc, `${enemy.displayName}: ${hold.ability.toUpperCase()} check to break free of the ${hold.trap}`);
+  const total = rollEnemyAbilityCheck(campaign, turn, enemy, hold.ability, hold.dc, checkSaid("break_free_the", { from: trapUsed(hold.trap) }));
   const escaped = total >= hold.dc;
   let bitten = 0;
   if (!escaped && hold.hurts) {
-    bitten = sourceDamage(campaign, turn, trapSource(hold.trap), { names: [enemy.displayName] }, { dice: hold.hurts.dice, type: hold.hurts.type }).total;
+    bitten = sourceDamage(campaign, turn, trapSource(hold.trap), { targets: [foeTarget(enemy)] }, thrownSaid("plain", hold.hurts.dice, { type: hold.hurts.type })).total;
     if (bitten > 0) {
       // The party, for the XP if the bite ends the fight.
       const party = fieldedSheets(campaign);

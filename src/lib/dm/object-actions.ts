@@ -15,7 +15,9 @@
 //     tool releases it off their turn for the reaction (readied-release.ts;
 //     a readied attack through pc_attack, src/lib/dm/pc-attack-plan.ts).
 
+import { feelForUnseen } from "@/lib/dm/unseen-search";
 import { revealSetTraps } from "@/lib/dm/set-traps";
+import { usedAsName } from "@/lib/srd/item-row";
 import { coatsAsBonusAction, drinksAsBonusAction } from "@/lib/srd/feat-combat";
 import { isBasicPoison } from "@/lib/dm/attack-onhit";
 import type { Campaign } from "@/lib/db/campaigns";
@@ -30,6 +32,7 @@ import { tilesBetween } from "@/lib/dm/attack-spatial";
 import { canAct } from "@/lib/dm/can-act";
 import { heldTurnRefusal } from "@/lib/dm/held-turn";
 import { rollCharacterCheck } from "@/lib/dm/contest-roll";
+import { checkSaid } from "@/lib/roll-parts";
 import { findCarriedItem, itemUseProblem, thrownFlaskProblem } from "@/lib/dm/item-logic";
 import { attacksAllowedFor, budgetFor, storeBudget } from "@/lib/dm/turn-budget";
 import { READIED, READIED_WORDS, RELEASE_TOOLS, type Readiable } from "@/lib/dm/readied-kinds";
@@ -77,7 +80,7 @@ export function prepareUseItem(
   const encounter = getActiveEncounter(campaign.id);
   // A flask thrown in a fight is pc_attack's, asked before the action is
   // priced so nothing is spent (item-logic.ts).
-  const thrown = thrownFlaskProblem(sheet.name, carried?.name ?? itemName, Boolean(encounter));
+  const thrown = thrownFlaskProblem(sheet.name, carried ?? { name: itemName }, Boolean(encounter));
   if (thrown) {
     return thrown;
   }
@@ -182,7 +185,7 @@ export function objectAction(
   // here or to pc_attack (item-logic.ts thrownFlaskProblem), and pc_attack
   // takes only creatures, so this is where it is spent; it shatters whatever
   // it strikes.
-  if (carried && gearWeaponFor(carried.name)?.thrown) {
+  if (carried && gearWeaponFor(usedAsName(carried))?.thrown) {
     const index = sheet.equipment.indexOf(carried);
     priced.spend();
     saveEquipment(campaign, turn, sheet, withAmmoCount(sheet.equipment, index, (carried.qty ?? 1) - 1), "use_item", { item: carried.name }, (reason ?? `Used ${carried.name}`).slice(0, 200));
@@ -200,7 +203,7 @@ export function objectAction(
   }
   // A torch or a tinderbox put to poured oil within 5 feet lights it
   // ("If lit, the oil burns for 2 rounds"). Neither is used up by it.
-  const kindles = carried && (gearWeaponFor(carried.name)?.type === "fire" || matchGear(carried.name) === TINDERBOX);
+  const kindles = carried && (gearWeaponFor(usedAsName(carried))?.type === "fire" || matchGear(usedAsName(carried)) === TINDERBOX);
   const lit = kindles ? lightOil(campaign, sheet.id, 1) : null;
   if (carried && lit) {
     priced.spend();
@@ -233,17 +236,21 @@ export function searchAction(
     campaign,
     sheet,
     { skill },
-    `${sheet.name}: Search (${skill === "perception" ? "Perception" : "Investigation"})`,
+    checkSaid("search", { named: true }),
     turn,
   );
   // A hidden trap set on the board that the check meets (set-traps.ts).
   const traps = revealSetTraps(campaign, sheet, skill, check.total);
+  // Unseen platforms and walls within reach are felt, with no roll
+  // (unseen-search.ts).
+  const felt = feelForUnseen(campaign, sheet);
   return {
     ok: true,
     action: "Search",
     skill,
     total: check.total,
     ...(traps ? { found: traps } : {}),
+    ...(felt ? { felt } : {}),
     ...(check.notes.length ? { notes: check.notes } : {}),
     note: `${sheet.name} searches: ${skill} ${check.total}. Compare it with what is there to find: a hidden creature's Stealth must be beaten (a tie keeps it hidden), a trap's or a clue's DC only met.`,
   };

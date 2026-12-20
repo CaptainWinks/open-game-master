@@ -27,13 +27,14 @@ import type { Campaign } from "@/lib/db/campaigns";
 import {
   getActiveEncounter,
   getEnemy,
+  patchEnemyConditions,
   recordEncounterTarget,
   saveEncounter,
 } from "@/lib/db/encounters";
 import { getBattleMapForEncounter } from "@/lib/db/battle-maps";
 import type { DmTurn } from "@/lib/db/dm-turns";
 import { recordRoll } from "@/lib/dm/roll-record";
-import { rollAgainst } from "@/lib/roll-labels";
+import { actionParts, sheetTarget } from "@/lib/roll-parts";
 import { getSheetById } from "@/lib/db/sheets";
 import { d20Expression, rollExpression } from "@/lib/dice";
 import { synthesizeStats } from "@/lib/bestiary/synthesize";
@@ -807,7 +808,7 @@ export function handleEnemyAttack(
       characterId: target.id,
       requestedBy: "dm",
       kind: "attack",
-      detail: rollAgainst(attack.name, target.name),
+      parts: actionParts(attack, sheetTarget(target)),
       advantage,
       result: hitOutcome,
       attacker: { kind: "enemy", id: enemy.id, name: enemy.displayName },
@@ -924,7 +925,7 @@ export function handleEnemyAttack(
       characterId: target.id,
       requestedBy: "dm",
       kind: "damage",
-      detail: rollAgainst(attack.name, target.name),
+      parts: actionParts(attack, sheetTarget(target)),
       result: damageOutcome,
       attacker: { kind: "enemy", id: enemy.id, name: enemy.displayName },
       turn,
@@ -1120,8 +1121,19 @@ export function handleEnemyAttack(
   hitLog.afterWaiting(retaliationWaits);
   notes.push(...retaliation.result);
 
+  // Attacking from hiding gives the attacker away, hit or miss (SRD 5.1,
+  // Unseen Attackers and Targets), as a character's attack does
+  // (pc-attack.ts): a hidden enemy kept its advantage swing after swing, and
+  // a lurker the GM kept off the players' board stayed off it while it
+  // struck (its figure follows the condition, src/lib/db/hide-watch.ts).
+  const hider = getEnemy(standing.id);
+  const gaveAway = Boolean(hider && hider.conditions.some((entry) => isConditionNamed(entry, "hidden")));
+  if (hider && gaveAway) {
+    patchEnemyConditions(hider.id, hider.conditions.filter((entry) => !isConditionNamed(entry, "hidden")));
+  }
   const names = [...new Set(planned.map((attack) => attack.name))];
   return {
+    ...(gaveAway ? { gaveAway: `${standing.displayName} attacked from hiding: no longer hidden, and on the players' board now.` } : {}),
     attack: names.join(", "),
     vsAc: targetAc(),
     target: target.name,

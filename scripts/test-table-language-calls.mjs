@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { openWorld } from "./lib/enforce-world.mjs";
 import { suite } from "./lib/enforce-harness.mjs";
-import { call, fakeModel, reply } from "./lib/enforce-narrator.mjs";
+import { call, fakeModel, reply, settleQueue } from "./lib/enforce-narrator.mjs";
 
 const { test, finish } = suite("test-table-language-calls");
 
@@ -91,6 +91,53 @@ await test("The claims reader, which only a machine reads, never carries the dir
   );
   assert.equal(sent.italian.length, 1);
   assert.ok(!sent.italian[0].includes("TABLE LANGUAGE"));
+});
+
+await test("A Turkish player message reaches the narrator and both seats read it as written", async () => {
+  const world = await openWorld({ gameSettings: { tableLanguage: "turkish", ttsEnabled: false } });
+  const hero = world.addHero({ name: "Işıl" });
+  const guest = world.addUser();
+  world.addHero({ name: "Çağrı", user: guest });
+  const { campaignId } = world;
+  const model = await fakeModel();
+  const send = (body, headers = {}) => new Request("http://test/", {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body),
+  });
+  const params = (more = {}) => ({ params: Promise.resolve({ campaignId, ...more }) });
+  const action = "Işıl, güçlü bir büyüyle kapıyı açıyor.";
+  const answer = "Kapının ardında mavi bir ışık titreşiyor.";
+  try {
+    model.pointAt(world);
+    model.script([reply({ text: answer })]);
+    world.signIn(world.owner);
+    const actions = await world.route("campaigns/[campaignId]/actions");
+    const sent = await actions.POST(send({ characterId: hero.id, kind: "do", content: action }, { "X-Odm-Locale": "tr" }), params());
+    assert.equal(sent.status, 202, await sent.text());
+    await settleQueue(campaignId);
+    assert.ok(model.requests.some((request) => request.messages.some((message) => message.content?.includes(languageDirective("turkish")))));
+    assert.ok(model.requests.some((request) => request.messages.some((message) => message.content?.includes(action))));
+
+    const threads = await world.route("campaigns/[campaignId]/side-chat");
+    const threadResponse = await threads.POST(send({ kind: "dm", memberUserIds: [guest.id] }), params());
+    assert.equal(threadResponse.status, 201);
+    const { thread } = await threadResponse.json();
+    const side = await world.route("campaigns/[campaignId]/side-chat/[threadId]/messages");
+    const privateLine = "Çığlık duydun mu, Çağrı?";
+    const privateSent = await side.POST(send({ content: privateLine }), params({ threadId: thread.id }));
+    assert.equal(privateSent.status, 201);
+
+    world.signIn(guest);
+    const fromEnglish = new Request("http://test/", { headers: { "X-Odm-Locale": "en" } });
+    const historyRoute = await world.route("campaigns/[campaignId]/messages");
+    const history = await (await historyRoute.GET(fromEnglish, params())).json();
+    assert.ok(history.messages.some((message) => message.content === action));
+    assert.ok(history.messages.some((message) => message.content === answer));
+    assert.ok(!history.messages.some((message) => message.content === privateLine));
+    const inbox = await (await side.GET(fromEnglish, params({ threadId: thread.id }))).json();
+    assert.ok(inbox.messages.some((message) => message.content === privateLine));
+  } finally {
+    model.close();
+  }
 });
 
 await test("An Italian question needs no English word to reach the rules, the sheet and the archive.", async () => {
@@ -209,15 +256,18 @@ const CALL = /\b(?:requestUtilityMessage|requestDmMessage|arcModelCall)\(/g;
 const CLASSIFIED = {
   // The DM turn and everything that replays its conversation: the system
   // prompt is buildDmSystem's, which carries the directive.
-  "src/lib/dm/turn.ts": { prose: 4, machine: 0 },
-  // The body-state read of a narration (src/lib/dm/npc-state-guard.ts): a
-  // JSON list of who the prose holds, frees or downs, read by the server.
-  "src/lib/dm/npc-state-guard.ts": { prose: 0, machine: 1 },
-  "src/lib/dm/player-word-read.ts": { prose: 0, machine: 1 },
-  // The read of the players' words for whether the party parts
-  // (src/lib/dm/party-split.ts readParting): JSON the server parses. The one
-  // text it keeps, the place the others go to, is the players' own words.
-  "src/lib/dm/party-split.ts": { prose: 0, machine: 1 },
+  // Direct NPC dialogue is prose in the inherited table-language context,
+  // as is the one tool-free correction of narration that slipped into English.
+  "src/lib/dm/turn.ts": { prose: 6, machine: 0 },
+  // The per-turn readers' one call and its second ask (askReader), JSON the
+  // server parses every time: the claims reader's claim list (claims.ts),
+  // the read of an exchange for things and money changing hands (issue 1097,
+  // item-claims.ts), the body-state read of a narration (who the prose
+  // holds, frees or downs: npc-state-guard.ts), the read of a player's own
+  // words (player-word-read.ts), and the read of the players' words for
+  // whether the party parts (party-split.ts readParting; the one text it
+  // keeps, the place the others go to, is the players' own words).
+  "src/lib/dm/reader-call.ts": { prose: 0, machine: 2 },
   "src/lib/dm/continue-scene.ts": { prose: 1, machine: 0 },
   "src/lib/dm/renarrate.ts": { prose: 1, machine: 0 },
   "src/lib/dm/narration-guard.ts": { prose: 1, machine: 0 },
@@ -239,8 +289,15 @@ const CLASSIFIED = {
   "src/lib/dm/compaction.ts": { prose: 2, machine: 0 },
   "src/lib/dm/lore-check.ts": { prose: 1, machine: 0 },
   "src/lib/dm/npc-suggest.ts": { prose: 1, machine: 0 },
+  // The coach's reason for a pick and its drafts for the message box are
+  // read by the player (issue 1410).
+  "src/lib/dm/suggest.ts": { prose: 1, machine: 0 },
+  // A new name, a look and a trait for something in the workshop.
+  "src/lib/dm/describe-change.ts": { prose: 1, machine: 0 },
   "src/lib/dm/overworld-describe.ts": { prose: 1, machine: 0 },
   "src/lib/dm/recap.ts": { prose: 1, machine: 0 },
+  // The Discord session recap: the players read it in their channel.
+  "src/lib/discord/session-recap.ts": { prose: 1, machine: 0 },
   "src/lib/dm/setup.ts": { prose: 1, machine: 0 },
   // The party backstory's draft button: a draft the players edit.
   "src/lib/dm/party-draft.ts": { prose: 1, machine: 0 },
@@ -250,12 +307,7 @@ const CLASSIFIED = {
   "src/lib/dm/world-arc.ts": { prose: 1, machine: 0 },
   // WorldForge's forge, ask and draft, through one helper.
   "src/lib/dm/world-ai.ts": { prose: 1, machine: 0 },
-  // The claims reader and the waypoint judge: a JSON claim list, a list of
-  // step numbers.
-  "src/lib/dm/claims.ts": { prose: 0, machine: 1 },
-  // The read of an exchange for things and money changing hands (issue
-  // 1097): a JSON claim list the server holds to its own refs.
-  "src/lib/dm/item-claims.ts": { prose: 0, machine: 1 },
+  // The waypoint judge: a list of step numbers.
   "src/lib/dm/waypoint-tick.ts": { prose: 0, machine: 1 },
   // The image rewrite: English for an image model, never the table's language.
   "src/lib/image-english.ts": { prose: 0, machine: 1 },

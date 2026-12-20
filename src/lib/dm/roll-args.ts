@@ -3,12 +3,14 @@
 // three and resolves the roll itself.
 
 import { z } from "zod";
-import { normalizeAbility } from "@/lib/dm/arg-coerce";
+import { normalizeAbility, normalizeSkill } from "@/lib/dm/arg-coerce";
 import { dcForDifficulty, normalizeDifficulty } from "@/lib/srd/dc";
 import { CREATURE_TYPES } from "@/lib/bestiary/creature-type";
-import { CHECK_ABOUT, CHECK_SENSES, NATURAL_TERRAINS, NONE, SAVE_AGAINST } from "@/lib/dm/roll-about";
+import { CHECK_ABOUT, CHECK_LIGHTS, CHECK_SENSES, NATURAL_TERRAINS, NONE, SAVE_AGAINST } from "@/lib/dm/roll-about";
 import { ADVANTAGE_SOURCES } from "@/lib/dm/pc-attack-options";
 import { fittedText } from "@/lib/dm/fitted-text";
+import { textKey } from "@/lib/language/text-logic";
+import { findSkill } from "@/lib/srd";
 
 // A check: what it is about, for the features keyed to it (Favored Enemy,
 // Stonecunning, Stone Camouflage, Actor, Dungeon Delver...): the
@@ -20,6 +22,9 @@ export const CHECK_KEY_FIELDS = {
   creature: z.string().trim().max(40).optional(),
   terrain: z.enum([...NATURAL_TERRAINS, NONE]).optional(),
   by: z.enum([...CHECK_SENSES, NONE]).optional(),
+  // The light on what a check by sight looks at, where it differs from the
+  // roller's own (place-light.ts rollerLight).
+  seenIn: z.enum(CHECK_LIGHTS).optional(),
 };
 
 export const rollArgsSchema = z.object({
@@ -36,7 +41,7 @@ export const rollArgsSchema = z.object({
     "initiative",
     "custom",
   ]),
-  skill: z.string().optional(),
+  skill: z.preprocess(normalizeSkill, z.string().optional()),
   ability: z.preprocess(
     normalizeAbility,
     z.enum(["str", "dex", "con", "int", "wis", "cha"]).optional(),
@@ -92,6 +97,9 @@ export const rollArgsSchema = z.object({
   againstEnemyId: z.string().max(80).optional(),
   againstMonster: z.string().max(80).optional(),
   contestSkill: z.string().max(40).optional(),
+  // A pet's own check, with its owner in characterId (pet-check-roll.ts):
+  // a familiar's or a companion's Perception, rolled from its block.
+  petName: z.string().trim().max(60).optional(),
 }).transform((args) => {
   // Fold a difficulty tier down into a concrete dc so every downstream
   // consumer (success computation, result text) sees one number. An explicit
@@ -106,6 +114,18 @@ export const rollArgsSchema = z.object({
 // against illusions), named by the engines that know the spell
 // (roll-about.ts saveAgainst), never asked of a call.
 export type RollArgs = z.infer<typeof rollArgsSchema> & { school?: string };
+
+// A saving throw has no skill: it is an ability's (SRD 5.1, Saving Throws).
+// A call of kind saving_throw that names a real skill is that skill's check
+// sent under the wrong kind. It rolled the save and dropped the skill, so an
+// "Arcana check on the sigil" was an Intelligence save (audit of 2026-12-06,
+// B12). Read from the skill field alone, never from the reason's words. For
+// an AI GM's own call (invoke-roll.ts): a person at the console picked the
+// kind on the form, whatever its skill box still holds.
+export function saveNamingSkill(args: RollArgs): RollArgs {
+  const skill = args.kind === "saving_throw" && args.skill ? findSkill(textKey(args.skill).replace(/[\s-]+/g, "_")) : null;
+  return skill ? { ...args, kind: "skill_check" } : args;
+}
 
 // The DC of a request_roll at this table. A named difficulty moves with the
 // table's strictness (two points a step, docs/rules-coverage.md), as it does

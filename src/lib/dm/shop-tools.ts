@@ -1,4 +1,5 @@
 import { recordRoll } from "@/lib/dm/roll-record";
+import { checkParts, checkSaid, namedUsed, saidCheckParts, sheetTarget } from "@/lib/roll-parts";
 import { z } from "zod";
 import { sellsAtFullValue } from "@/lib/dm/genre-cc-a-fixer";
 import type { Campaign } from "@/lib/db/campaigns";
@@ -18,9 +19,10 @@ import { SRD_ARMOR } from "@/lib/srd/armor";
 import { bundledPriceCopper } from "@/lib/srd/starting-wealth";
 import { SRD_WEAPONS } from "@/lib/srd/weapons";
 import { grantItemMath, removeItemMath } from "@/lib/dm/mutation-math";
-import { resolveRollExpression, resolveSheetRef, type RollArgs, unknownSheetRef } from "@/lib/dm/rolls";
+import { resolvedAdvantage, resolveRollExpression, resolveSheetRef, type RollArgs, unknownSheetRef } from "@/lib/dm/rolls";
 import { heldDieWaits, rollExtrasFor, spendRollCarriers } from "@/lib/dm/forced-save";
 import { rollCharacterD20 } from "@/lib/dm/character-roll";
+import { npcCreature } from "@/lib/dm/npc-creature";
 import { sheetsAgainstParty } from "@/lib/dm/combat-sides";
 import { canAct } from "@/lib/dm/can-act";
 import { incapacitatedBy } from "@/lib/dm/condition-logic";
@@ -444,7 +446,11 @@ export function handleBuyItem(campaign: Campaign, rawArguments: string, at: Trad
   }
   const line = findStockLine(shop.stock, args.item);
   if (!line) {
-    return { error: `${shop.name} does not stock "${args.item}". On the shelf: ${shop.stock.map((entry) => entry.itemName).join(", ") || "nothing"}.`, refused: "rules" };
+    // The GM's call is told where else the goods come from (issue 1317): a
+    // peddler's wares were sent at the one shop standing here, refused, and
+    // paid for with modify_gold alone. The Market's counter sells its shelf.
+    const elsewhere = at.atCounter ? "" : " Goods a seller who is no shop here sells are bought with purchase, no shop named, and price for goods no list has. Nothing was bought.";
+    return { error: `${shop.name} does not stock "${args.item}". On the shelf: ${shop.stock.map((entry) => entry.itemName).join(", ") || "nothing"}.${elsewhere}`, refused: "rules" };
   }
   if (line.qty < args.qty) {
     return { error: `${shop.name} has only ${line.qty} of ${line.itemName}.`, retry: true };
@@ -498,7 +504,7 @@ export function handleSellItem(campaign: Campaign, rawArguments: string, at: Tra
     return refused;
   }
   if (!shop.buys) {
-    return { error: `${shop.name} does not buy.`, refused: "rules" };
+    return { error: `${shop.name} does not buy.${at.atCounter ? "" : " A buyer the story provides is settled with purchase, no shop named. Nothing was sold."}`, refused: "rules" };
   }
   const removal = removeItemMath(sheet.equipment, args.item, args.qty);
   if (!removal) {
@@ -549,8 +555,6 @@ const haggleSchema = z.object({
   skill: z.string().trim().max(40).optional(),
   presentCharacterIds: z.array(z.string().trim().min(1).max(80)).max(12).default([]),
 });
-
-const SKILL_LABEL = { persuasion: "Persuasion", intimidation: "Intimidation", deception: "Deception" } as const;
 
 // A haggle (Albert's rules, 2026-10-23, after #456): a win lowers the price
 // a step, a failure holds it, a failure by BAD_FAILURE_MARGIN or more raises
@@ -610,11 +614,14 @@ export function handleHaggle(campaign: Campaign, rawArguments: string, at: Trade
     }
   }
   // Held carriers and lasting effects ride the haggling check, and the
-  // carrier is spent by it.
+  // carrier is spent by it. The check is made with the keeper, so what rides
+  // a check with them does too (a Glazed Blade's Persuasion with humanoids,
+  // issue #1416).
   const dc = haggleDc(shop.size);
   const waits = heldDieWaits(sheet, dc);
+  const keeper = shop.keeperNpcId ? getNpcById(shop.keeperNpcId) : null;
   const resolved = resolveRollExpression(
-    { kind: "skill_check", skill } as unknown as RollArgs,
+    { kind: "skill_check", skill, creature: npcCreature(campaign, keeper) } as unknown as RollArgs,
     sheet,
     { ...rollExtrasFor(campaign, sheet, "skill_check"), keepHeldDie: waits },
   );
@@ -624,9 +631,13 @@ export function handleHaggle(campaign: Campaign, rawArguments: string, at: Trade
   spendRollCarriers(campaign.id, sheet.id, resolved.spendInspiration);
   // The player's own d20 (src/lib/dm/character-roll.ts): on physical dice
   // they roll it, and the price moves once it lands.
-  const detail = `${sheet.name}: haggling at ${shop.name} (${SKILL_LABEL[skill]})`;
-  const rolled = rollCharacterD20(campaign, sheet, { kind: "skill_check", expression: resolved.expression, detail, parts: resolved.parts, dc, settleHeldDie: waits });
-  recordRoll({ campaignId: campaign.id, characterId: sheet.id, requestedBy: "dm", kind: "skill_check", detail, parts: resolved.parts, dc, result: rolled });
+  // Its words, in fields (issue #1064): the shop is said by the name its
+  // table gave it, and the skill by the name a sheet shows it under.
+  const parts = saidCheckParts(resolved.parts ?? checkParts({ skill }), checkSaid("haggle", { from: namedUsed(shop.name) }), sheetTarget(sheet));
+  // On record with the advantage the d20 was rolled with (issue #1416).
+  const advantage = resolvedAdvantage(resolved);
+  const rolled = rollCharacterD20(campaign, sheet, { kind: "skill_check", expression: resolved.expression, advantage, parts, dc, settleHeldDie: waits });
+  recordRoll({ campaignId: campaign.id, characterId: sheet.id, requestedBy: "dm", kind: "skill_check", advantage, parts, dc, result: rolled });
   const steps = haggleSteps(skill, rolled.total, dc);
   // A companion who already haggled here keeps the price they got.
   const joining = company.filter((other) => !dealFor(shop, other.id));

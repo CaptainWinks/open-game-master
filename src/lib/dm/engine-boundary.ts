@@ -13,7 +13,8 @@
 // mutates mechanical state; a detection at most costs one corrective model call.
 
 import type { NarrationClaim } from "./claims-logic.ts";
-import { THIS_MOMENT_HEADING, THIS_TURN_HEADING } from "../prompt-boundary.ts";
+import type { MadeRoll } from "./rolls.ts";
+import { FIGHT_BEGUN_NOTE, THIS_FIGHT_HEADING, THIS_MOMENT_HEADING, THIS_TURN_HEADING } from "../prompt-boundary.ts";
 import { textKey, WORD_CHAR } from "../language/text-logic.ts";
 import { splitParts } from "./action-parts-logic.ts";
 import { withoutLeadingStopWords } from "../language/language.ts";
@@ -24,8 +25,8 @@ import type { TableLanguage } from "../schemas/game-settings-options.ts";
 // ---------------------------------------------------------------------------
 
 // Consolidates rules that were (and still are) scattered through DM_SYSTEM,
-// ENCOUNTER_RULES and REAL_DICE_RULE into one labelled contract the rest can
-// point at. Nothing was deleted: the detailed per-tool rules still carry the
+// ENCOUNTER_RULES and the held-dice block (held-dice-logic.ts) into one
+// labelled contract the rest can point at. Nothing was deleted: the detailed per-tool rules still carry the
 // argument-level instructions the model needs, and this block states the
 // principle they all share, in one place, at the top of the prompt where it is
 // hardest to lose. Consolidated here: never state a die result yourself
@@ -111,7 +112,11 @@ export type EarlierSwing = { target: string; hit: boolean; damage?: number };
 // blow the prose lands on one of them with no enemy call behind it is no
 // blow (issue 931: the guard's round-1 hit on the hero was told again as new
 // when its real swing, rolled after, missed).
-export type LiveParty = { id: string; name: string };
+// `hp`: their hit points as the sheet stands, and `out` when a condition has
+// them unconscious with hit points left (a Sleep spell): what a drop or a
+// death told of them is ruled against (ruleClaims). Left out for a character
+// whose hit points are not the sheet's own (a wild shape's).
+export type LiveParty = { id: string; name: string; hp?: number; out?: boolean };
 export type LiveState = { enemies: readonly LiveEnemy[]; struck?: readonly EarlierSwing[]; party?: readonly LiveParty[] };
 
 export type ResolvedOutcomes = {
@@ -143,7 +148,7 @@ export type ResolvedOutcomes = {
   touched?: Set<string>;
   // The party's fighters in a running fight, by the key a creature is given
   // (normalizeCreatureName), with their sheet id and name (LiveState.party).
-  party?: Map<string, { id: string; display: string }>;
+  party?: Map<string, { id: string; display: string; hp?: number; out?: boolean }>;
 };
 
 function parseJsonObject(raw: unknown): Record<string, unknown> | null {
@@ -533,11 +538,11 @@ export function resolveOutcomes(
   }
 
   const touched = new Set([...creatures.keys(), ...attacks.keys(), ...targeted]);
-  const party = new Map<string, { id: string; display: string }>();
+  const party = new Map<string, { id: string; display: string; hp?: number; out?: boolean }>();
   for (const member of live?.party ?? []) {
     const key = normalizeCreatureName(member.name, language);
     if (key.length >= 3 && !party.has(key)) {
-      party.set(key, { id: member.id, display: member.name });
+      party.set(key, { id: member.id, display: member.name, ...(member.hp === undefined ? {} : { hp: member.hp }), ...(member.out ? { out: true } : {}) });
     }
   }
 
@@ -564,8 +569,24 @@ export function resolveOutcomes(
     }
     // The encounter's own hit points come last, so they win: they are the
     // state after every call this turn made.
+    //
+    // A corpse from an earlier turn does not stand in for a namesake still on
+    // its feet. Sprite 2 lay dead from the round before; a mace blow on
+    // Sprite 1 that no call rolled was told as a kill, and it stood, with
+    // Sprite 1 alive on the board and the next player told there was nothing
+    // left to shoot (live table of 2026-12-12). Both are "sprite" here, death
+    // is sticky, and so the name read as a dead creature: a blow on it was a
+    // blow on nobody and its death no news. Nothing this turn touched the
+    // name, so whatever the prose tells of it now it tells of the one
+    // standing. When a call of this turn did touch it, the dead one may be
+    // this turn's kill, and both are kept as before.
+    const standing = new Set(live.enemies.filter((enemy) => enemy.status === "alive").map((enemy) => normalizeCreatureName(enemy.name, language)));
     for (const enemy of live.enemies) {
       if (enemy.status !== "alive" && enemy.status !== "dead") {
+        continue;
+      }
+      const key = normalizeCreatureName(enemy.name, language);
+      if (enemy.status === "dead" && standing.has(key) && !touched.has(key)) {
         continue;
       }
       recordCreature(creatures, enemy.name, {
@@ -701,6 +722,20 @@ export function ruleClaims(claims: readonly NarrationClaim[], outcomes: Resolved
       case "dies":
       case "downed": {
         const creature = outcomes.creatures.get(claim.target);
+        // One of the party (claims-logic.ts checkClaims files them under
+        // their key): down means 0 hit points on the sheet, or a condition
+        // that has them unconscious.
+        const member = creature ? undefined : outcomes.party?.get(claim.target);
+        if (member?.hp !== undefined && member.hp > 0 && !member.out) {
+          add({
+            kind: "death",
+            detail:
+              claim.kind === "dies"
+                ? `${member.display} is alive at ${member.hp} HP, but the narration kills them`
+                : `${member.display} is still up at ${member.hp} HP, but the narration drops them`,
+            clause: claim.quote,
+          });
+        }
         if (!creature || creature.ambiguous || creature.dead || creature.downed) {
           break;
         }
@@ -744,6 +779,8 @@ export function ruleClaims(claims: readonly NarrationClaim[], outcomes: Resolved
         }
         break;
       case "fight_start":
+      case "fight_end":
+      case "flees":
       case "roll_ask":
         break;
     }
@@ -805,6 +842,61 @@ export function fakeEncounterPrompt(claims: readonly NarrationClaim[]): string {
   return `[System] Your narration reads as a fight starting${quote ? ` ("${quote}")` : ""}, but you never called start_encounter, so no encounter exists: no enemies, no initiative, no hit points. Combat runs only on server-tracked enemies. If a fight is starting, call start_encounter now with those enemies, then narrate the fight breaking out from the tool results. If nobody has attacked anyone, call no tool and give the same narration again. Do not restate enemy counts, CR, or stat-block details in prose; the encounter panel shows the table those.`;
 }
 
+// The other side of the same mistake: a fight the prose ends while the
+// encounter runs on. A supervisor said "The exercise is stopped" and told
+// the sentinel powering down, with no end_encounter behind it, and the board
+// kept round 1, the player's turn and the sentinel at full hit points, after
+// a reload too (issue 1316). The reader reports it as a fight_end claim: a
+// fight called off, stood down, given up or fled; never a talk of stopping,
+// nor a last foe killed, which the server ends itself.
+export function fightEnded(claims: readonly NarrationClaim[]): boolean {
+  return claims.some((claim) => claim.kind === "fight_end");
+}
+
+// What the turn loop sends back for it, quoting the words that end the
+// fight. The way back is offered as well, as fakeEncounterPrompt offers it:
+// a fight that is not over is told again as still on, not ended for the
+// asking. A fight both sides call off is a truce, not a victory.
+export function unendedFightPrompt(claims: readonly NarrationClaim[]): string {
+  const quote = claims.find((claim) => claim.kind === "fight_end")?.quote ?? "";
+  return `[System] Your narration ends the fight${quote ? ` ("${quote}")` : ""}, but you never called end_encounter, so the encounter is still running: the initiative order, the turn and the foes' hit points stay on the board. If the fight is over now, call end_encounter with the outcome that fits (truce when both sides stop or it is called off, enemies_fled when the foes give up or run, party_fled when the party gets away; victory only when every foe is beaten), then narrate from the result. If the fight is not over, call no tool and tell the moment again with the fight still on.`;
+}
+
+// The same for one foe: the narration runs it off into the trees while the
+// board keeps its token, its hit points and its turn in the order. A claim
+// names a creature key, which several foes of one kind share ("Goblin 1" and
+// "Goblin 2" are both "goblin"): every foe still standing under that key is
+// listed, and only the caller knows whether it may pick among them.
+export type FleeingFoe = { name: string; enemyIds: string[]; quote: string };
+
+export function fleeingFoes(claims: readonly NarrationClaim[], live: LiveState | null, language: TableLanguage): FleeingFoe[] {
+  if (!live) {
+    return [];
+  }
+  const found: FleeingFoe[] = [];
+  for (const claim of claims) {
+    if (claim.kind !== "flees" || found.some((entry) => normalizeCreatureName(entry.name, language) === claim.target)) {
+      continue;
+    }
+    // Still standing: one lying at 0 hit points is knocked out, not running.
+    const standing = live.enemies.filter((enemy) => enemy.status === "alive" && enemy.hp > 0 && normalizeCreatureName(enemy.name, language) === claim.target);
+    if (standing.length) {
+      found.push({ name: standing.length === 1 ? standing[0].name : claim.target, enemyIds: standing.map((enemy) => enemy.id), quote: claim.quote });
+    }
+  }
+  return found;
+}
+
+// What the turn loop sends back for it. enemy_flees holds the rules (a foe
+// goes on its own turn, and a blow on the way out may stop it), so the way
+// back covers a refusal too.
+export function unfledFoePrompt(foes: readonly FleeingFoe[]): string {
+  const names = foes.map((foe) => foe.name).join(" and ");
+  const quote = foes[0]?.quote ?? "";
+  const many = foes.length > 1 || foes.some((foe) => foe.enemyIds.length > 1);
+  return `[System] Your narration takes ${names} out of the fight${quote ? ` ("${quote}")` : ""}, but you never called enemy_flees, so ${many ? "they are" : "it is"} still on the board, with ${many ? "their turns" : "its turn"} in the initiative order. For each one leaving the fight now, call enemy_flees with its enemyId from GAME STATE, then narrate from the result: it says whether it got away (a foe goes on its own turn, and a blow on the way out may stop it). For one that stays, or that the result keeps in the fight, call no tool for it and tell the moment again with it still in the fight.`;
+}
+
 // ---------------------------------------------------------------------------
 // Part 5: blows landed in prose alone
 // ---------------------------------------------------------------------------
@@ -839,12 +931,15 @@ export function unrolledFigure(
   for (const message of conversation) {
     // The game state is no table note: its numbers (hit points, the last
     // rolls) are not figures the turn dealt, wherever a chat model reads it
-    // (src/lib/dm/prompt.ts momentAfterHistory and stateAfterRules).
+    // (src/lib/dm/prompt.ts momentAfterHistory and stateAfterRules). Nor are
+    // the fight's rules, in their own message or the mid-turn note.
     if (
       message.role === "system" ||
       typeof message.content !== "string" ||
       message.content.startsWith(THIS_MOMENT_HEADING) ||
-      message.content.startsWith(THIS_TURN_HEADING)
+      message.content.startsWith(THIS_TURN_HEADING) ||
+      message.content.startsWith(THIS_FIGHT_HEADING) ||
+      message.content.startsWith(FIGHT_BEGUN_NOTE)
     ) {
       continue;
     }
@@ -912,6 +1007,95 @@ export function unpaidCast(claims: readonly NarrationClaim[], outcomes: Resolved
     }
   }
   return null;
+}
+
+// The first deed the reply settles for a party character whom no check of
+// this turn rolled: the hero's sneak back into the searched camp, let
+// through with no Stealth roll (issue 1226). Any check the turn made for
+// that character counts as the one that decided it, whatever its skill, so
+// a reply that tells a roll's result is never sent back for it.
+export function uncheckedAttempt(
+  claims: readonly NarrationClaim[],
+  made: readonly Pick<MadeRoll, "characterId" | "kind">[],
+): Extract<NarrationClaim, { kind: "settled" }> | null {
+  for (const claim of claims) {
+    if (claim.kind === "settled" && !made.some((roll) => roll.characterId === claim.character && roll.kind !== "initiative")) {
+      return claim;
+    }
+  }
+  return null;
+}
+
+// The way out when the deed truly could not fail is to tell it again as it
+// was: a GM may let the certain happen with no roll.
+export function uncheckedAttemptPrompt(attempt: Extract<NarrationClaim, { kind: "settled" }>): string {
+  const watched = attempt.skill === "stealth" ? " with againstMonster naming who watches and no dc (the server rolls their Perception)" : " with a difficulty";
+  return `[System] Your narration tells ${attempt.name}'s attempt with no check this turn ("${attempt.quote}"), so nothing has decided it yet. If it could go either way (someone could see or hear them, a fall, a lock or a foe could stop them), call request_roll for ${attempt.name}: characterId ${attempt.character}, kind skill_check, skill ${attempt.skill} (or the skill the try truly takes)${watched}, then narrate what the check decides. check_notice does not decide it: that tests what the party notices. If nothing could have stopped it, tell the moment again as it was.`;
+}
+
+// Whether a turn moved the party: a move_party that ran and was not refused,
+// or one the reply being read sends. An arrival told beside it is the map's.
+export function movedParty(conversation: readonly GuardMessage[], sending: ReadonlyArray<{ name: string }> = []): boolean {
+  return (
+    sending.some((call) => call.name === "move_party") ||
+    collectExchanges(conversation).some((exchange) => exchange.name === "move_party" && exchange.result !== null && exchange.result.error === undefined)
+  );
+}
+
+// The first arrival the narration told while nothing moved the party: only
+// asked of a reply when the turn made no move and can still make one
+// (claims.ts readReply arrival), so any such claim is owed a move_party.
+export function unmovedArrival(claims: readonly NarrationClaim[]): Extract<NarrationClaim, { kind: "arrived" }> | null {
+  return claims.find((claim): claim is Extract<NarrationClaim, { kind: "arrived" }> => claim.kind === "arrived") ?? null;
+}
+
+// The party told across the brook to the pasture with no move_party stayed at
+// the signpost on the map, before and after a reload (issue 1315). The way out
+// when they are not there yet, or the place is part of where they stand, is
+// to tell the moment again without the arrival.
+// A place of another realm (issue 1352) is reached by a crossing, never by
+// move_party, which refuses it: the way out named there is travel with `to`,
+// which runs the voyage's days and lands the party when they are done.
+export function unmovedArrivalPrompt(
+  arrival: Extract<NarrationClaim, { kind: "arrived" }>,
+  here: string,
+  across: { place: string; realm: string } | null = null,
+): string {
+  if (across) {
+    return `[System] Your narration has the party arrive at ${across.place} ("${arrival.quote}"), but nothing moved them: the map still has them at ${here}, and ${across.place} lies in ${across.realm}, another realm. move_party cannot take them there. If they set out, call travel with to "${across.place}", which runs the crossing's days and lands them only when it is done, then narrate from its result. If they are not there yet, tell the moment again as it is, without the arrival.`;
+  }
+  const named = arrival.place ? ` (${arrival.place})` : "";
+  return `[System] Your narration has the party arrive somewhere new ("${arrival.quote}"), but nothing moved them: the map still has them at ${here}, so the map and the story disagree. If they did get there, call move_party with the place's name${named} (characterIds for only those who went, when the party splits up), then narrate the arrival from its result. If they are not there yet (still on the way, held up, turned back), or the place is only a part of ${here}, tell the moment again as it is, without the arrival.`;
+}
+
+// The tools that pass the time a rest or an hour takes: a call that ran and
+// was not refused, or one the reply being read sends. A rest or hours told
+// beside one of them are the clock's.
+const CLOCK_TOOLS: ReadonlySet<string> = new Set(["take_rest", "pass_time", "travel"]);
+export function passedTime(conversation: readonly GuardMessage[], sending: ReadonlyArray<{ name: string }> = []): boolean {
+  return (
+    sending.some((call) => CLOCK_TOOLS.has(call.name)) ||
+    collectExchanges(conversation).some((exchange) => CLOCK_TOOLS.has(exchange.name) && exchange.result !== null && exchange.result.error === undefined)
+  );
+}
+
+// The first rest or hours the narration told with no clock behind them:
+// only asked of a reply when the turn moved no clock and still can
+// (claims.ts readReply clock), so either is owed a tool.
+export function untoldTime(claims: readonly NarrationClaim[]): Extract<NarrationClaim, { kind: "rested" | "elapsed" }> | null {
+  return claims.find((claim): claim is Extract<NarrationClaim, { kind: "rested" | "elapsed" }> => claim.kind === "rested" || claim.kind === "elapsed") ?? null;
+}
+
+// A night slept in the prose alone gives back no hit points, hit dice or
+// slots and leaves the sky at its hour; hours waited in it run no effect
+// out and bring no dusk. The way out when it did not happen is to tell the
+// moment again without it, as an arrival with no move is (issue 1315).
+export function untoldTimePrompt(claim: Extract<NarrationClaim, { kind: "rested" | "elapsed" }>): string {
+  if (claim.kind === "rested") {
+    return `[System] Your narration has the party take a ${claim.rest} rest ("${claim.quote}"), but no take_rest ran: no one regained hit points, hit dice or spell slots and the clock has not moved, so the sheets and the sky disagree with the story. If they do rest, call take_rest with kind ${claim.rest}, then narrate the rest from its result. If the rest has not happened (only planned, cut short, or not yet begun), tell the moment again as it is, without it.`;
+  }
+  const span = claim.hours === 1 ? "an hour" : `about ${claim.hours} hours`;
+  return `[System] Your narration lets ${span} pass ("${claim.quote}"), but nothing moved the clock, so the hour, the sky and every timed effect disagree with the story. If that time did pass, call pass_time (amount ${claim.hours}, unit hours), or travel for a march on the road, or take_rest for a night's sleep, then narrate from its result. If less time passed, tell the moment again without it.`;
 }
 
 export function unrolledBlowPrompt(clause: string): string {

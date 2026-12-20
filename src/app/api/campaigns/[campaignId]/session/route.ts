@@ -6,6 +6,8 @@ import { isAgentRequest } from "@/lib/dm/agent-turn";
 import { requestDmTurn } from "@/lib/dm/loop";
 import { runningDmJob } from "@/lib/dm/queue";
 import { endSession, sessionHoldOn, startSession } from "@/lib/dm/session-hold";
+import { queueSessionRecap } from "@/lib/discord/session-recap";
+import { returnLentCharacters } from "@/lib/dm/lend-character";
 import { maySteerSessions } from "@/lib/dm/session-hold-logic";
 import { resumeTable, tableBreakOn } from "@/lib/dm/table-break";
 import { settleTableWait } from "@/lib/dm/table-wait";
@@ -21,7 +23,9 @@ export const dynamic = "force-dynamic";
 // with a break. Both answer a repeat with `already` and change nothing, so
 // a double press or two of them at once never ends or starts twice.
 
-const bodySchema = z.object({ action: z.enum(["end", "start"]) });
+// discordRecap: false ends the session without posting its recap to the
+// campaign's Discord channel this once (the end-session confirm's checkbox).
+const bodySchema = z.object({ action: z.enum(["end", "start"]), discordRecap: z.boolean().optional() });
 
 export async function POST(
   request: Request,
@@ -74,8 +78,18 @@ export async function POST(
     if (!already && tableBreakOn(campaignId)) {
       resumeTable(campaignId, user);
     }
+    // Whoever played a character for its own player tonight gives it back
+    // (issue 997): nobody is still playing somebody else's hero next week.
+    if (!already) {
+      returnLentCharacters(campaign);
+    }
     // A table waiting for everyone stops its clock until the next session.
     settleTableWait(campaignId);
+    // The channel hears how the session went (docs/sharing.md), once: a
+    // repeat press that changed nothing posts nothing.
+    if (!already && parsed.data.discordRecap !== false) {
+      queueSessionRecap(campaignId, hold.number);
+    }
     return Response.json({ ok: true, sessionHold: hold, ...(already ? { already: true } : {}) });
   }
 

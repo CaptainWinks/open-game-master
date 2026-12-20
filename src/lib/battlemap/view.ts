@@ -1,3 +1,4 @@
+import { boardPcStyles } from "@/lib/addons/pc-styles";
 import { formSenses } from "@/lib/srd/mt-srd-form-senses";
 import { visibleWalk } from "@/lib/battlemap/confirmed-walk";
 import { speedCannotBeReduced } from "@/lib/srd/genre-b-post-apocalyptic";
@@ -8,7 +9,7 @@ import { getCampaignById, getFloor } from "@/lib/db/campaigns";
 import { actingSheetFor } from "@/lib/character-seat";
 import { getClock } from "@/lib/db/clock";
 import { lightRemaining } from "@/lib/dm/light-timers";
-import { breakDown } from "@/lib/dm/calendar";
+import { skyMomentOf } from "@/lib/dm/sun-logic";
 import { effectiveAmbient } from "@/lib/battlemap/daylight";
 import { weatherObscurementTiles } from "@/lib/srd/weather";
 import { listEffects } from "@/lib/db/active-effects";
@@ -31,6 +32,7 @@ import { funeralMarchCovers } from "@/lib/dm/genre-cc-a-march";
 import { listSheets } from "@/lib/db/sheets";
 import { footprintDistance, enemyFootprint, footprintIndexes, type Footprint } from "@/lib/battlemap/footprint";
 import { healthWord } from "@/lib/battlemap/health-words";
+import { mountVitals } from "@/lib/dm/mount-link";
 import {
   getBattleMapForEncounter,
   getExplored,
@@ -52,7 +54,7 @@ import { sensesFromText, type Senses } from "@/lib/srd/senses";
 import { mrSensesOver } from "@/lib/srd/mt-mr-senses";
 import { reachableTiles, speedToTiles } from "@/lib/battlemap/movement";
 import { pcMoveTraits } from "@/lib/battlemap/passage";
-import { crawlingTraits, flyingSpeedOf, tileIndex, type BattleToken, type TokenMovement } from "@/lib/battlemap/types";
+import { crawlingTraits, flyingSpeedOf, tileIndex, withBrink, type BattleToken, type TokenMovement } from "@/lib/battlemap/types";
 import { itemSpeeds } from "@/lib/srd/magic-items";
 import { drawingsFor, labelsFor } from "@/lib/battlemap/scene";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
@@ -68,6 +70,8 @@ import { viewZones } from "@/lib/dm/zone-view";
 import { addSilenceChips, movesProne, viewerMoves } from "@/lib/battlemap/view-moves";
 import { windStepOn } from "@/lib/dm/jump-reach";
 import { undoableMove, undoOffer } from "@/lib/battlemap/move-undo";
+import { knownTerrain, shownTerrain } from "@/lib/battlemap/unseen";
+import { partyFinds } from "@/lib/battlemap/view-unseen";
 import type { AuraTone, PlayerMapView } from "@/lib/battlemap/view-types";
 import { ENEMY_TURN_NAME, turnOwner } from "@/lib/dm/turn-owner";
 import { holdsFeature } from "@/lib/srd/feature-names";
@@ -76,6 +80,7 @@ import { foeLook, pickedGender, storedSex, type Sex } from "@/lib/actor-sex-logi
 import { castLookup, npcFace } from "@/lib/db/npc-faces";
 import { enemiesAhead, ownTurnOf } from "@/lib/dm/held-turn";
 import { soleSurvivorSpeed } from "@/lib/dm/genre-a-horror-party";
+import { localeOfTableLanguage } from "@/lib/i18n/locale";
 
 export type { PlayerMapView } from "@/lib/battlemap/view-types";
 
@@ -83,7 +88,7 @@ export type { PlayerMapView } from "@/lib/battlemap/view-types";
 // notes ride to every seat, so they are written where they are built.
 function tableT(campaignId: string): (key: string, vars?: Record<string, string | number>) => string {
   const language = getCampaignById(campaignId)?.gameSettings.tableLanguage ?? "english";
-  return (key, vars) => translate(language === "french" ? "fr" : "en", key, vars);
+  return (key, vars) => translate(localeOfTableLanguage(language), key, vars);
 }
 
 // A token's side when it is not its kind's: the rim the board draws.
@@ -300,12 +305,20 @@ export function buildPlayerMapView(
   userId: string,
   // `enemyNumbers` is the seat's capsFor().enemyNumbers: whether an intent
   // may carry its expected damage.
-  options: { fullVision?: boolean; enemyNumbers?: boolean } = {},
+  // `table`: the TV's view from a seat that sees the whole map (the GM's,
+  // table/page.tsx): the whole board with no fog, but none of what only the
+  // GM sees. The TV used to strip only the hidden tokens in the browser, so
+  // a GM's TV showed every GM-only marker, secret door, unfound trap and
+  // hidden aura to the room.
+  options: { fullVision?: boolean; enemyNumbers?: boolean; table?: boolean; readOnly?: boolean } = {},
 ): PlayerMapView | null {
   // The DM sees the whole board. Everything below that reads `visible` or
   // `explored` then falls through to the full tile set, so there is one
   // branch rather than a fog exception per feature.
   const fullVision = options.fullVision === true;
+  // And what only the GM may see of it: hidden creatures, GM-only markers
+  // and drawings, door states, unfound traps, the GM's numbers.
+  const gmSees = fullVision && options.table !== true;
   const encounter = getActiveBoard(campaignId);
   if (!encounter) {
     return null;
@@ -325,12 +338,7 @@ export function buildPlayerMapView(
   // anyone sees; under a roof, the author does (src/lib/battlemap/daylight.ts).
   const clock = getClock(campaignId);
   const clockInstant = clock.instant;
-  const ambient = effectiveAmbient(
-    map.ambient,
-    map.outdoors,
-    breakDown(clock.calendar, clock.instant).hour,
-    clock.weather,
-  );
+  const ambient = effectiveAmbient(map.ambient, map.outdoors, skyMomentOf(clock), clock.weather);
   // Spectators (no sheet/token) see only ally positions on a dark field.
   // Spell areas stop sight (a fog cloud, magical darkness) and light it
   // (Daylight): src/lib/dm/zone-rules.ts.
@@ -369,24 +377,35 @@ export function buildPlayerMapView(
     };
     // A darkness this character sees through is not there for them (zones.ts zoneLights).
     visible = visibleTiles({ ...vision, zones: lightsWithZones(map, sheet.id) }, viewer, tokens, sources, lit);
-    explored = mergeExplored(map.id, sheet.id, visible, tileCount);
+    // Rechecking an offer is not a visit to the board. It must not add to
+    // anyone's fog memory or discover unseen terrain for the party.
+    explored = options.readOnly
+      ? new Set([...getExplored(map.id, sheet.id, tileCount), ...visible])
+      : mergeExplored(map.id, sheet.id, visible, tileCount);
   } else if (sheet) {
     explored = getExplored(map.id, sheet.id, tileCount);
   }
 
+  const enemiesById = new Map(listEnemies(encounter.id).map((enemy) => [enemy.id, enemy]));
+  const sheetsById = new Map(listSheets(campaignId).map((entry) => [entry.id, entry]));
+  // What the party has found of the unseen platforms and walls, this look
+  // included (view-unseen.ts), and the ground it plans its walks on: an
+  // unseen square not found is what it looks like (unseen.ts).
+  const found = options.readOnly ? new Set(map.found) : partyFinds({ campaignId, map, tokens, sheetsById, vision, sources, lit, sensesOf: sheetSenses, footprintOf: footprintLookup(enemiesById) });
+  const ground = { engine: map.terrain, drawn: map.drawnTerrain, width: map.width, height: map.height, found };
+  const knownGround = knownTerrain(ground);
+
   // Terrain memory: what the character has explored, blanked elsewhere.
   // The DM's projection is the DRAWN board, door glyphs and all, with the
   // states beside it; a player's is the engine's, where a locked or secret
-  // door is the wall it currently is.
-  const terrainChars = (fullVision ? map.drawnTerrain : map.terrain).split("");
+  // door is the wall it currently is, and an unseen square the party has
+  // not found is what it looks like.
+  const terrainChars = (gmSees ? map.drawnTerrain : shownTerrain(ground)).split("");
   for (let i = 0; i < tileCount; i += 1) {
     if (!explored.has(i)) {
       terrainChars[i] = " ";
     }
   }
-
-  const enemiesById = new Map(listEnemies(encounter.id).map((enemy) => [enemy.id, enemy]));
-  const sheetsById = new Map(listSheets(campaignId).map((entry) => [entry.id, entry]));
   // Sides (src/lib/dm/combatant.ts): who is an ally of this viewer, and the
   // rim of a creature fighting on the side its kind does not.
   const sides = tokenSides(encounter);
@@ -416,7 +435,7 @@ export function buildPlayerMapView(
       // The DM hid it, so for everyone but the DM it is not on the board at
       // all. Withholding rather than dimming is the point: a shape the
       // players can see but not identify is still a warning.
-      if (token.hidden && !fullVision) {
+      if (token.hidden && !gmSees) {
         return false;
       }
       if (token.kind === "enemy") {
@@ -482,8 +501,10 @@ export function buildPlayerMapView(
       const occupied = occupiedTiles(map, tokens, myToken, footprintLookup(enemiesById));
       // The same passage the move route allows (src/lib/battlemap/passage.ts).
       const traits = withZoneSteps(pcMoveTraits({ width: map.width, theme: map.theme, drawnTerrain: map.drawnTerrain, tokens, mover: myToken, sheet, footprintOf: footprintLookup(enemiesById), enemySize: (refId) => enemiesById.get(refId)?.stats.size, sideOf: tokenSides(encounter), anyGround: crossesAnyGround(encounter, sheet) }), map, "pc");
+      // Lit on the ground the party knows, with one step off the edge onto
+      // what looks like the drop, as the move route takes the walk.
       const reach = (limit: number, moveTraits: typeof traits) =>
-        [...reachableTiles(map.terrain, map.width, map.height, occupied, myToken, limit, characterFootprint(sheet.id), myToken.movement === "fly", moveTraits).entries()];
+        [...reachableTiles(knownGround, map.width, map.height, occupied, myToken, limit, characterFootprint(sheet.id), myToken.movement === "fly", withBrink(moveTraits)).entries()];
       const costs = reach(budgetLeft, traits);
       // A prone character's crawl, every square one extra, priced on the
       // movement in hand as the move route prices it (SRD 5.1, Being Prone).
@@ -523,6 +544,11 @@ export function buildPlayerMapView(
   ]);
   const tokenConditions: PlayerMapView["tokenConditions"] = {};
   const tokenHealth: PlayerMapView["tokenHealth"] = {};
+  // The mount under each shown rider (issue 1055): its own health word and
+  // conditions, under the same gate as the rider's, since they ride the
+  // rider's token and a token this viewer is not shown is not in the loop.
+  const tokenMounts: NonNullable<PlayerMapView["tokenMounts"]> = {};
+  const riddenBy = getMounts(campaignId);
   const tokenAuras: PlayerMapView["tokenAuras"] = {};
   const tokenFootprint: PlayerMapView["tokenFootprint"] = {};
   const tokenElevation: PlayerMapView["tokenElevation"] = {};
@@ -533,7 +559,7 @@ export function buildPlayerMapView(
   const effectAuras = new Map<string, Array<{ id: string; radiusFeet: number; tone: AuraTone }>>();
   for (const effect of listEffects(campaignId)) {
     // An effect the party cannot tell is there draws no ring on their board.
-    if (!effect.aura || (!effect.visible && !fullVision)) {
+    if (!effect.aura || (!effect.visible && !gmSees)) {
       continue;
     }
     const list = effectAuras.get(effect.targetId) ?? [];
@@ -559,6 +585,11 @@ export function buildPlayerMapView(
       tokenHealth[shown.id] = healthWord(enemy.currentHp, enemy.maxHp, {
         dead: enemy.status === "dead",
       });
+      const under = enemy.ridesEnemyId ? enemiesById.get(enemy.ridesEnemyId) : undefined;
+      if (under && under.status === "alive") {
+        const mountRows = enemyStageRows(under, nameOf, tableT(campaignId));
+        tokenMounts[shown.id] = { refId: under.id, name: under.displayName, health: healthWord(under.currentHp, under.maxHp), ...(mountRows.length ? { conditions: mountRows } : {}) };
+      }
       const footprint = enemyFootprint(enemy);
       if (footprint > 1) {
         tokenFootprint[shown.id] = footprint;
@@ -573,6 +604,18 @@ export function buildPlayerMapView(
         tokenConditions[shown.id] = rows;
       }
       tokenHealth[shown.id] = characterHealthWord(pcSheet);
+      // What the character rides: a steed that is a creature's sheet is read
+      // from that sheet; a mount on record has a health word only when the
+      // record keeps hit points (mountVitals), which a blow to it lowers.
+      const ridden = riddenBy[pcSheet.id];
+      if (ridden) {
+        const steed = ridden.sheetId ? sheetsById.get(ridden.sheetId) : undefined;
+        const steedRows = steed ? characterStageRows(steed, nameOf, tableT(campaignId)) : [];
+        const vitals = steed ? null : mountVitals(ridden);
+        tokenMounts[shown.id] = steed
+          ? { refId: steed.id, name: steed.name, health: characterHealthWord(steed), ...(steedRows.length ? { conditions: steedRows } : {}) }
+          : { ...(ridden.sheetId ? {} : { slug: ridden.ref }), name: ridden.name, ...(vitals ? { health: healthWord(vitals.hp, vitals.maxHp) } : {}) };
+      }
       // A rider is drawn in the mount's space (issue 1055).
       const riding = characterFootprint(pcSheet.id);
       if (riding > 1) {
@@ -588,7 +631,7 @@ export function buildPlayerMapView(
     }
   }
   // A creature standing in Silence is deafened by it (view-moves.ts).
-  const spellZones = viewZones(map, encounter, explored, fullVision ? null : { characterId: sheet?.id ?? null, cell: myToken ? tileIndex(map.width, myToken.x, myToken.y) : null });
+  const spellZones = viewZones(map, encounter, explored, fullVision ? null : { characterId: sheet?.id ?? null, cell: myToken ? tileIndex(map.width, myToken.x, myToken.y) : null }, gmSees);
   addSilenceChips(spellZones, shownTokens, tokenConditions, map.width);
   const shownIds = new Set(shownTokens.map((token) => token.id));
   const turnToken =
@@ -640,13 +683,13 @@ export function buildPlayerMapView(
             down: (sheetsById.get(token.refId)?.currentHp ?? 1) <= 0,
           })),
         shownTokenIds: shownIds,
-        enemyNumbers: fullVision || options.enemyNumbers === true,
+        enemyNumbers: gmSees || options.enemyNumbers === true,
       })
     : [];
   // The viewer's last walk, while it can still be taken back.
   const undoMove = sheet && myToken && encounter.kind !== "scene" ? undoOffer(undoableMove(encounter, map.id, sheet.id)) : undefined;
 
-  return {
+  const view: PlayerMapView = {
     mapId: map.id,
     width: map.width,
     height: map.height,
@@ -675,13 +718,14 @@ export function buildPlayerMapView(
     currentTurnName: enemiesFirst ? ENEMY_TURN_NAME : (currentEntry?.name ?? ""),
     board: encounter.kind,
     fullVision,
-    labels: labelsFor(map.labels, map.width, { dm: fullVision, explored }),
+    labels: labelsFor(map.labels, map.width, { dm: gmSees, explored }),
     drops: dropsOn(campaignId, map.id, map.width, explored, myToken),
-    mounts: Object.fromEntries(Object.entries(getMounts(campaignId)).map(([characterId, mount]) => [characterId, mount.name])),
+    mounts: Object.fromEntries(Object.entries(riddenBy).map(([characterId, mount]) => [characterId, mount.name])),
     spellZones,
-    drawings: drawingsFor(map.drawings, { dm: fullVision, round: encounter.round }),
+    drawings: drawingsFor(map.drawings, { dm: gmSees, round: encounter.round }),
     tokenConditions,
     tokenHealth,
+    tokenMounts,
     tokenAuras,
     tokenFootprint,
     tokenElevation,
@@ -732,7 +776,7 @@ export function buildPlayerMapView(
           };
         })()
       : {}),
-    ...(fullVision
+    ...(gmSees
       ? {
           doors: map.doors,
           zones: map.zones,
@@ -753,6 +797,9 @@ export function buildPlayerMapView(
         }
       : {}),
   };
+  const styles = boardPcStyles(campaignId, userId, view, sheetsById);
+  if (styles.length) view.pcStyles = styles;
+  return view;
 }
 
 // Tiles no one may move through or onto: every living token except the

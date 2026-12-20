@@ -7,6 +7,7 @@
 // Dexterity save against the arrow's own damage and the option's dice, half on
 // a success. It refuses before it writes, as every resolver of
 // src/lib/dm/authored-spend-effects.ts does.
+import { dieParts, dieSaid, featureUsed, saveSaid, sheetTarget } from "@/lib/roll-parts";
 import { getBattleMapForEncounter, getTokenByRef } from "@/lib/db/battle-maps";
 import { getActiveEncounter, getEnemy, listEnemies, type Encounter, type EncounterEnemy } from "@/lib/db/encounters";
 import { getSheetById, listSheets } from "@/lib/db/sheets";
@@ -17,7 +18,7 @@ import { publishEncounter } from "@/lib/dm/enemy-damage";
 import { rollEnemySave } from "@/lib/dm/forced-save";
 import { buildAttackProfile } from "@/lib/dm/pc-attack-profile";
 import { applyPcDamage } from "@/lib/dm/pc-damage";
-import { rollCard, sheetAttacker } from "@/lib/dm/roll-card";
+import { sheetAttacker, wordedCard } from "@/lib/dm/roll-card";
 import { resolveTargetFoe } from "@/lib/dm/sheet-foe";
 import type { ToolError } from "@/lib/dm/tool-errors";
 import { attacksAllowedFor, budgetFor, storeBudget } from "@/lib/dm/turn-budget";
@@ -82,7 +83,7 @@ export function arcaneShot(ctx: SpendContext, shot: Shot): Resolution {
   const dc = 8 + derived.proficiencyBonus + derived.abilityMods.int;
   const extra = shotDamage(shot, ctx.held.level);
   const lines: string[] = [];
-  const roll = (what: string, dice: string) => Number(rollCard(campaign, ctx.turn, sheet.id, "custom", `${sheet.name}: ${what}`, dice, sheetAttacker(sheet)).total);
+  const roll = (say: "plain" | "the_arrow", dice: string) => Number(wordedCard(campaign, ctx.turn, sheet.id, "custom", dieParts(dieSaid(say, { from: featureUsed(label) }), sheetTarget(sheet)), dice, sheetAttacker(sheet)).total);
   const alive = (enemy: EncounterEnemy) => {
     const fresh = getEnemy(enemy.id);
     return fresh && fresh.status === "alive" ? fresh : null;
@@ -98,7 +99,7 @@ export function arcaneShot(ctx: SpendContext, shot: Shot): Resolution {
     !rollEnemySave(campaign.id, enemy, ability, dc, {
       magical: true,
       ...(condition ? { resist: true, against: condition } : {}),
-      record: { turn: ctx.turn ?? undefined, detail: `${enemy.displayName}: save against the ${label}` },
+      record: { turn: ctx.turn ?? undefined, save: saveSaid("shot", featureUsed(label)) },
     }).success;
   const lay = (enemy: EncounterEnemy, condition: string, meta: Record<string, unknown>, said: string) => {
     lines.push(enemyCondition(ctx, enemy, condition, meta) ? said : `${enemy.displayName} cannot be ${condition}.`);
@@ -126,8 +127,8 @@ export function arcaneShot(ctx: SpendContext, shot: Shot): Resolution {
     }
     storeBudget(encounter, spent.budget);
     const caught = shot === "piercing" ? [target, ...onTheLine(encounter, sheet.id, target)] : [target];
-    const arrow = roll(`${label}, the arrow`, built.profile.damageExpression);
-    const more = roll(label, extra.dice ?? "1d6");
+    const arrow = roll("the_arrow", built.profile.damageExpression);
+    const more = roll("plain", extra.dice ?? "1d6");
     for (const enemy of caught) {
       const failed = fails(enemy, "dex");
       lines.push(`${enemy.displayName} ${failed ? "fails" : "makes"} the Dexterity save (DC ${dc}).`);
@@ -148,7 +149,7 @@ export function arcaneShot(ctx: SpendContext, shot: Shot): Resolution {
   if (!ctx.marks.includes(`${BOW_HIT}${target.id}`)) {
     return refuse(`${label} rides an arrow from a shortbow or longbow that hit ${target.displayName} this turn, and none has.`);
   }
-  const amount = extra.dice ? roll(label, extra.dice) : 0;
+  const amount = extra.dice ? roll("plain", extra.dice) : 0;
   hurt(target, amount, extra.type);
   const fresh = alive(target);
   switch (shot) {

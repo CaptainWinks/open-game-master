@@ -10,8 +10,9 @@ import {
   saveDmTurn,
 } from "@/lib/db/dm-turns";
 import { clearMessageDmTurn, findMessageForDmTurn } from "@/lib/db/messages";
-import { publishPersisted } from "@/lib/events";
+import { publishEphemeral, publishPersisted } from "@/lib/events";
 import { enqueueDmJob } from "@/lib/dm/queue";
+import { narrationShown, takeNarrationSeq } from "@/lib/dm/narration-slot";
 import { setDmStatus } from "@/lib/dm/status";
 import { withoutRollMarkers } from "@/lib/dm/tool-text";
 import { MAX_MODEL_CALLS, answerLandedCards, reenterDmTurn, startDmTurn } from "@/lib/dm/turn";
@@ -23,6 +24,7 @@ import {
   carriedDirectorBlock,
   checkRetryEligible,
   danglingToolCallIds,
+  orphanAnswersAsNews,
   retryCallIndex,
   promptOutgrown,
   rewindHaltedCall,
@@ -135,6 +137,10 @@ export function requestTurnRetry(request: RetryRequest): RetryResult {
   // A turn that burned its whole call budget resumes at the forced-narration
   // call so the retry always produces prose instead of another tool loop.
   claimed.callIndex = retryCallIndex(rewind.callIndex, MAX_MODEL_CALLS);
+  // A turn stored by an older build may hold a tool answer that names no
+  // call, which a strict backend refuses the whole request for: that is what
+  // halted it, and replayed as stored it halts the retry too (issue 1417).
+  claimed.conversation = orphanAnswersAsNews(claimed.conversation);
   // A roll card whose dice landed on the halted turn was never handed on,
   // since nothing resumes a turn that failed. It is answered as a turn that
   // resumes answers it, by the same function: a plain card with its roll, a
@@ -170,6 +176,15 @@ export function requestTurnRetry(request: RetryRequest): RetryResult {
   }
   saveDmTurn(claimed);
 
+  // The narration holds its place from the click, as a turn's does from its
+  // start: a line posted before the job below runs was in none of this
+  // turn's prompt, so it belongs after this narration, and the turn it asks
+  // for answers it. Opened only in the job (reenterDmTurn), the line took the
+  // seq above the narration, the replay told the halted move under it, and
+  // the follow-up turn found the GM's message last and answered nothing
+  // (issue 1191).
+  narrationShown(campaignId, turnId);
+
   setDmStatus(campaignId, "thinking");
   // Through the per-campaign serial queue like every other DM job, so a retry
   // can never run alongside a turn a player's action just started.
@@ -203,6 +218,9 @@ export function requestTurnRetry(request: RetryRequest): RetryResult {
       if (promptOutgrown(asBuilt, now)) {
         fresh.status = "done";
         saveDmTurn(fresh);
+        // Started over from the transcript, the turn reads a line posted
+        // since the click itself: the place held for this row goes.
+        releaseNarrationSlot(campaignId, turnId);
         await startDmTurn(campaignId, { directorBlock: carriedDirectorBlock(asBuilt) });
         return;
       }
@@ -230,7 +248,17 @@ function abandonRetry(campaignId: string, turnId: string) {
     turn.status = "failed";
     saveDmTurn(turn);
   }
+  releaseNarrationSlot(campaignId, turnId);
   // A turn parked on physical dice owns the status line; only the idle case is
   // ours to restore.
   setDmStatus(campaignId, getAwaitingTurn(campaignId) ? "awaiting_rolls" : "idle");
+}
+
+// The place a retry held for its narration, let go when nothing will fill
+// it: the draft bubble a line posted meanwhile moved above it goes too, as a
+// parked turn closed untold lets its place go (turn.ts closeUntold).
+function releaseNarrationSlot(campaignId: string, turnId: string) {
+  if (takeNarrationSeq(campaignId, turnId) !== null) {
+    publishEphemeral(campaignId, "dm_draft_seq", { seq: null });
+  }
 }

@@ -1,6 +1,7 @@
 import { recordRoll } from "@/lib/dm/roll-record";
+import { checkParts, checkSaid, dieParts, dieSaid, npcTarget, saidCheckParts, sheetTarget } from "@/lib/roll-parts";
 import { z } from "zod";
-import { dmRoll } from "@/lib/dm/roll-card";
+import { wordedDmRoll } from "@/lib/dm/roll-card";
 import type { Campaign } from "@/lib/db/campaigns";
 import {
   endRelationshipsWithSubject,
@@ -54,9 +55,10 @@ import { getActiveEncounter } from "@/lib/db/encounters";
 import { actNote, outwardApproval } from "@/lib/dm/scheme-logic";
 import { revealAct, runningAct, schemesPossible, schemeTool } from "@/lib/dm/scheme-tools";
 import type { DmTurn } from "@/lib/db/dm-turns";
-import { resolveRollExpression, unknownSheetRef } from "@/lib/dm/rolls";
+import { resolvedAdvantage, resolveRollExpression, unknownSheetRef } from "@/lib/dm/rolls";
 import { heldDieWaits, rollExtrasFor, spendRollCarriers } from "@/lib/dm/forced-save";
 import { rollCharacterD20 } from "@/lib/dm/character-roll";
+import { npcCreature } from "@/lib/dm/npc-creature";
 import type { RollArgs } from "@/lib/dm/rolls";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
 import { toolError, type ToolResult } from "@/lib/dm/tool-errors";
@@ -342,8 +344,9 @@ export function handleRelationshipBeat(
     // (src/lib/dm/scheme-logic.ts): every outward rule reads the act.
     const target = beatDc(outwardApproval(relationship));
     const waits = heldDieWaits(sheet, target);
+    // Made with them, so what rides a check with their kind rides it.
     const resolved = resolveRollExpression(
-      { kind: "skill_check", skill: spec.skill } as unknown as RollArgs,
+      { kind: "skill_check", skill: spec.skill, creature: npcCreature(campaign, subject.npc) } as unknown as RollArgs,
       sheet,
       { ...rollExtrasFor(campaign, sheet, "skill_check"), keepHeldDie: waits },
     );
@@ -352,13 +355,15 @@ export function handleRelationshipBeat(
     }
     spendRollCarriers(campaign.id, sheet.id, resolved.spendInspiration);
     dc = target;
+    // "Aria: persuasion toward Mira", said in fields.
+    const parts = saidCheckParts(resolved.parts ?? checkParts({ skill: spec.skill }), checkSaid("toward", { of: npcTarget(subject) }), sheetTarget(sheet));
     // The player's own d20 (src/lib/dm/character-roll.ts): on physical dice
     // they roll it, and a roll that falls short waits on what they hold.
     const rolled = rollCharacterD20(campaign, sheet, {
       kind: "skill_check",
       expression: resolved.expression,
-      detail: `${sheet.name}: ${spec.skill} toward ${subject.name}`,
-      parts: resolved.parts,
+      advantage: resolvedAdvantage(resolved),
+      parts,
       dc: target,
       settleHeldDie: waits,
     });
@@ -368,8 +373,8 @@ export function handleRelationshipBeat(
       characterId: sheet.id,
       requestedBy: "dm",
       kind: "skill_check",
-      detail: `${sheet.name}: ${spec.skill} toward ${subject.name}`,
-      parts: resolved.parts,
+      advantage: resolvedAdvantage(resolved),
+      parts,
       dc,
       result: rolled,
       turn,
@@ -812,7 +817,7 @@ function romanceStep(
     to,
     warmth,
     // The NPC's own mind: the DM sees the die, the table the answer.
-    dmRoll(campaign.id, null, "custom", `${subject.name}: whether they agree`, "1d20").total,
+    wordedDmRoll(campaign.id, null, "custom", dieParts(dieSaid("whether_agree"), npcTarget(subject)), "1d20").total,
   );
   if (!consent.accepted) {
     const approval = applyApproval(relationship.approval, REFUSAL_COST);

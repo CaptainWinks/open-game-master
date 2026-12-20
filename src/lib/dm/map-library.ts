@@ -453,6 +453,7 @@ export function deployPreparedMap(campaign: Campaign, mapId: string): LibraryOut
     },
     skin: prepared.skin,
     addonView: prepared.addonView,
+    dropFeet: prepared.dropFeet,
   });
   setBattleMapBackdrop(live.id, prepared.backdrop?.path ?? "", prepared.backdrop?.transform ?? null);
   restandOnPrepared(live.id, prepared);
@@ -489,6 +490,8 @@ function placeProps(mapId: string, campaignId: string, prepared: PreparedMap) {
         // The object it was drawn as in the editor, so the board can draw it
         // the same way (docs/visual-overhaul-plan.md 4.5).
         stamp: prop.stamp,
+        // Kept from the players until the GM shows it (scene.ts MapProp).
+        hidden: prop.hidden === true,
       })),
   );
 }
@@ -539,6 +542,7 @@ export function openSceneOnPreparedMap(
     outdoors: prepared.outdoors,
     skin: prepared.skin,
     addonView: prepared.addonView,
+    dropFeet: prepared.dropFeet,
   });
   const spawns = partySpawnTiles(prepared.terrain, prepared.width, prepared.height, sheets.length);
   const fallback: XY = spawns[0] ?? { x: 1, y: 1 };

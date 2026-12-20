@@ -8,6 +8,7 @@ import { ui } from "@/lib/ui";
 import { textKey } from "@/lib/language/text-logic";
 import { useT } from "@/lib/locale";
 import type { MessageKey } from "@/lib/messages-logic";
+import { prefersReducedMotion } from "@/lib/effects-mode";
 
 // The painted glyph each section of this dialog leads with, by title. The
 // other help dialogs pass titles that are not here and keep their line icon.
@@ -136,7 +137,7 @@ const SECTION_WORDS: Record<string, string> = {
   "Report a problem": "bug broken error crash report problem github issue admin host",
   "What the GM remembers": "memory pin remember canon facts forget",
   "The side panel": "tabs inventory sheet hp party story notes chat settings layout arrange",
-  Dice: "roll rolls secret physical real pixels bluetooth",
+  Dice: "roll rolls secret server digital physical real pixels bluetooth throw shake",
   "Voice and narration": "volume mute unmute sound speaker read aloud tts microphone mic dictation push to talk",
   "Live voice chat": "microphone mic headphones call talk mute proximity side rooms",
   "Ambience and music": "volume sound music audio mute soundtrack",
@@ -159,7 +160,7 @@ export function helpMatches(title: string, query: string, text = ""): boolean {
 function jumpToSection(title: string) {
   const target = document.getElementById(sectionId(title));
   if (!target) return;
-  const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const calm = prefersReducedMotion();
   target.scrollIntoView({ behavior: calm ? "auto" : "smooth", block: "start" });
   target.removeAttribute("data-flash");
   void target.offsetWidth;

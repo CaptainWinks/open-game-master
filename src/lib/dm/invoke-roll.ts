@@ -15,6 +15,7 @@
 // after the dice land (src/lib/dm/after-roll.ts) whether they are physical or
 // digital, an initiative roll feeds the encounter, and a damage roll aimed at
 // an enemy applies itself.
+import { seatHolds } from "@/lib/dice/held-rolls";
 import { recordRoll } from "@/lib/dm/roll-record";
 import { cardRoller } from "@/lib/dm/roll-card";
 import { kindAndRoller } from "@/lib/db/rolls";
@@ -30,18 +31,24 @@ import { foretoldLeft } from "@/lib/dm/foretold-logic";
 import { claimedAdvantage } from "@/lib/dm/pc-attack-options";
 import { askedFields, unnamedTraitFields } from "@/lib/dm/roll-feature-riders";
 import { lightHangsOnSense } from "@/lib/dm/notice-logic";
+import { rollerLight } from "@/lib/dm/place-light";
 import { dimLightSpares } from "@/lib/dm/dim-sight";
 import { CHECK_SENSES } from "@/lib/dm/roll-about";
 import { findSkill } from "@/lib/srd";
+import { ABILITY_NAMES } from "@/lib/srd/legality/types";
 import { textKey } from "@/lib/language/text-logic";
-import { rollExpression } from "@/lib/dice";
+import { rolledAdvantage, rollExpression } from "@/lib/dice";
 import { heroRollTag } from "@/lib/dice-script-logic";
+import { fightActionRefusal } from "@/lib/dm/fight-check-logic";
+import { ownTurnOf } from "@/lib/dm/held-turn";
 import { getActiveEncounter } from "@/lib/db/encounters";
 import { getFoe } from "@/lib/dm/sheet-foe";
 import { charmedBy } from "@/lib/dm/enemy-profile";
 import { createPendingRoll, listOpenPendingRolls, publicPendingRoll, setPendingCombatNote, type DmTurn } from "@/lib/db/dm-turns";
 import { getSheetById } from "@/lib/db/sheets";
-import { publishPersisted } from "@/lib/events";
+import { publishPersisted, publishWithSeq } from "@/lib/events";
+import { insertCampaignMessage } from "@/lib/db/messages";
+import { tableNoteSeq } from "@/lib/dm/narration-slot";
 import { rollExtrasFor, spendRollCarriers } from "@/lib/dm/forced-save";
 import { autoApplyDamageRoll, serverLandsDamageRoll } from "@/lib/dm/enemy-damage";
 import { heldInitiative, recordInitiativeRoll } from "@/lib/dm/encounter-tools";
@@ -49,12 +56,14 @@ import { applyInitiativeRefills } from "@/lib/dm/feature-hooks";
 import {
   customRollIsCheck,
   resolveRollExpression,
+  resolvedAdvantage,
   resolveSheetRef,
   rollArgsSchema,
   unknownSheetRef,
   rollDcFor,
   type RollArgs,
 } from "@/lib/dm/rolls";
+import { saveNamingSkill } from "@/lib/dm/roll-args";
 import { strictnessShift } from "@/lib/dm/safety-logic";
 import type { Campaign } from "@/lib/db/campaigns";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
@@ -62,11 +71,32 @@ import { moteAfterRoll, moteOf } from "@/lib/dm/authored-mote";
 import { applyRollGates, throwGatedContest } from "@/lib/dm/roll-gates";
 import { afterRollDeadline, armAfterRollKeep } from "@/lib/dm/after-roll-timer";
 import { badArguments, invalidArguments, toolError, type ToolResult } from "@/lib/dm/tool-errors";
-import { swayUnasked } from "@/lib/dm/player-word";
-import { swaySkill } from "@/lib/dm/player-word-logic";
+import { deedUnasked, swayUnasked } from "@/lib/dm/player-word";
+import { companionCheckRefusal } from "@/lib/dm/companion-question";
+import { deedCheck, swaySkill } from "@/lib/dm/player-word-logic";
+import { rollPetCheck } from "@/lib/dm/pet-check-roll";
+import { rollAbility, rollSkill } from "@/lib/roll-parts";
 
 // A roll the model names as a hit die (#932).
 const HIT_DIE = /\bhit[\s-]*di(?:e|ce)\b/i;
+
+// The line a check that fails with no dice leaves at the table, where a
+// roll's card would have been: "Avery's Perception check fails
+// automatically, with no dice to roll: darkness: sees nothing without a
+// light or darkvision."
+function postAutoFailLine(campaignId: string, name: string, args: RollArgs, skill: string | null, notes: string[]) {
+  const roll = args.kind === "saving_throw" ? "save" : "check";
+  const what = skill ? `${skill} check` : args.ability ? `${ABILITY_NAMES[args.ability] ?? args.ability} ${roll}` : args.kind.replaceAll("_", " ");
+  const seq = tableNoteSeq(campaignId);
+  const message = insertCampaignMessage({
+    campaignId,
+    seq,
+    authorType: "system",
+    glyph: "die-d20",
+    content: `${name}'s ${what} fails automatically, with no dice to roll${notes.length ? `: ${notes.join("; ")}` : ""}.`,
+  });
+  publishWithSeq(campaignId, seq, "message_added", { message });
+}
 
 export function handleRequestRoll(
   campaign: Campaign,
@@ -104,7 +134,8 @@ export function handleRequestRoll(
     // it, and named no field (#875, gap sweep 2026-11-09).
     return invalidArguments(needs, parsed.error, raw);
   }
-  let args: RollArgs = parsed.data;
+  // The AI's save that names a skill is that skill's check (roll-args.ts).
+  let args: RollArgs = aiAsked ? saveNamingSkill(parsed.data) : parsed.data;
   // A hit die is spent, not rolled as a check: a request_roll for one rolled
   // a d20 and healed nobody, and the narration healed the player anyway
   // (#932). Asked before anything is rolled.
@@ -127,8 +158,9 @@ export function handleRequestRoll(
     args = { ...args, advantage: claim.requested };
   }
   const sheet = resolveSheetRef(args.characterId, sheets, sheetsById);
-  // The dead roll nothing: not a check, not a save, not initiative.
-  if (sheet) {
+  // The dead roll nothing: not a check, not a save, not initiative. A pet's
+  // check is the pet's roll, its owner only named in characterId.
+  if (sheet && !args.petName) {
     const fresh = getSheetById(sheet.id) ?? sheet;
     if (fresh.deathSaves?.dead) {
       return {
@@ -140,10 +172,32 @@ export function handleRequestRoll(
   // A roll to sway someone answers an attempt, and a player who only asked
   // a question or listened made none (src/lib/dm/player-word.ts swayUnasked).
   if (sheet && args.kind === "skill_check" && swaySkill(args.skill)) {
-    const unasked = swayUnasked(campaignId, turn, sheet);
+    const unasked = swayUnasked(campaignId, turn, sheet, args.skill);
     if (unasked) {
       return unasked;
     }
+  }
+  // So does a deed's check (a climb, a sneak) when no one at the table chose
+  // one, only asked (issue 1189, player-word.ts deedUnasked).
+  if (sheet && deedCheck(args)) {
+    const unasked = deedUnasked(campaignId, turn, [sheet], args.skill);
+    if (unasked) {
+      return unasked;
+    }
+  }
+  // A companion the players only asked what they can cast answers from
+  // their sheet; a check in place of the spell is a cast in all but name
+  // (issue 1214, companion-question.ts).
+  if (sheet && (args.kind === "skill_check" || args.kind === "ability_check")) {
+    const unasked = companionCheckRefusal(campaign, turn.id, getSheetById(sheet.id) ?? sheet);
+    if (unasked) {
+      return unasked;
+    }
+  }
+  // A pet's own check (issue 1219): its owner in characterId, held to the
+  // owner's player's words above as the owner's own check would be.
+  if (args.petName) {
+    return sheet ? rollPetCheck(campaign, turn, getSheetById(sheet.id) ?? sheet, args) : toolError(unknownSheetRef("characterId", args.characterId, sheets, "A pet's check names its owner in characterId and the pet in petName. Nothing was rolled."));
   }
   // A contest is the character's check against the creature, and the server
   // rolls the creature's side. A call that named the creature in characterId,
@@ -159,6 +213,14 @@ export function handleRequestRoll(
         "A contest is ONE request_roll for the party character who makes the check, with their own skill; the creature goes in againstEnemyId or againstMonster, and the server rolls its side. Nothing was rolled.",
       ),
     );
+  }
+  // A check, a save and initiative are a party character's own roll. A call
+  // that left characterId out was refused only as "needs a valid characterId
+  // from GAME STATE": gpt-oss-20b sent the same Stealth check back three
+  // times, the turn ran out of calls, and the sneak was told with no roll
+  // (the sneak smoke of issue 1226). The refusal names who can roll.
+  if (!sheet && (args.kind === "skill_check" || args.kind === "ability_check" || args.kind === "saving_throw" || args.kind === "initiative")) {
+    return toolError(unknownSheetRef("characterId", args.characterId, sheets, `${args.kind} is rolled by the party character who makes it: send it again with their characterId. Nothing was rolled.`));
   }
   // No stealth on a normal or fast march, and the creature a contest is
   // against (src/lib/dm/roll-gates.ts). Its check, which sets the DC, is
@@ -179,6 +241,19 @@ export function handleRequestRoll(
       retry: true,
     };
   }
+  // Nor is a Hide or a Grapple a bare check there (fight-check-logic.ts):
+  // the AI's own call on the character's turn is sent to take_action. A
+  // person at the console rolls what they rule.
+  if (aiAsked && sheet) {
+    const action = fightActionRefusal(
+      { kind: args.kind, skillId: findSkill(textKey(args.skill ?? "").replace(/[\s-]+/g, "_"))?.id ?? null, againstEnemyId: args.againstEnemyId, againstMonster: args.againstMonster },
+      sheet.name,
+      ownTurnOf(getActiveEncounter(campaignId), sheet.id),
+    );
+    if (action) {
+      return action;
+    }
+  }
   // Out of a fight there is no one on the board to swing at: the AI's attack
   // roll with no fight running rolled a bare d20 that hit nobody, and
   // gpt-oss-20b and Qwen3.6-35B, each rolling one after the last goblin fell,
@@ -188,6 +263,18 @@ export function handleRequestRoll(
     return {
       error: "No fight is running, so there is nobody to attack: every enemy of the last fight is down or gone. If the character attacks someone who stands, start the fight with start_encounter and resolve the swing with pc_attack; otherwise narrate what they do instead.",
       refused: "rules",
+    };
+  }
+  // Nor is there an order to roll for: start_encounter rolls every side's
+  // initiative as the fight opens. The AI's initiative roll with no fight
+  // running threw a d20 into nothing, and the start_encounter that followed
+  // rolled it again (audit of 2026-12-06, B7). Asked of `aiAsked`, so a GM
+  // program at the AI door is told as the turn loop's model is; a person at
+  // the console rolls what they rule.
+  if (args.kind === "initiative" && sheet && aiAsked && !getActiveEncounter(campaignId)) {
+    return {
+      error: "No fight is running, so there is no initiative to roll. Call start_encounter with the enemies: it rolls initiative for every creature as the fight opens. Nothing was rolled.",
+      retry: true,
     };
   }
   // The same holds for the damage: a party character's damage on an enemy
@@ -250,12 +337,17 @@ export function handleRequestRoll(
   // (src/lib/dm/after-roll.ts): a roll behind the screen cannot.
   const fresh = sheet ? (getSheetById(sheet.id) ?? sheet) : null;
   const canWait = (Boolean(model) || (args.visibility ?? "public") === "public") && canWaitOnRoll(args.kind) && rollsCanWait(fresh);
+  // What a check by sight looks at may lie in other light than the roller
+  // stands in (a lit room seen from a dark hall): named, it is the light the
+  // check reads (place-light.ts rollerLight).
+  const seenIn = sheet && args.seenIn && (args.kind === "skill_check" || args.kind === "ability_check") ? rollerLight(campaignId, sheet, args.seenIn) : null;
   const extras = sheet
-    ? { ...rollExtrasFor(campaign, sheet, args.kind), ...(charmedTarget ? { charmedTarget } : {}), keepHeldDie: canWait }
+    ? { ...rollExtrasFor(campaign, sheet, args.kind), ...(seenIn ? { light: seenIn } : {}), ...(charmedTarget ? { charmedTarget } : {}), keepHeldDie: canWait }
     : { encumbrance: campaign.gameSettings.variantRules.encumbrance };
   // A trait of the character's that a field the model left unnamed would
   // call on (src/lib/dm/roll-about.ts): it names the field, or 'none', before
   // anything is rolled, so the trait is never lost to an omission.
+  const skillRow = args.kind === "skill_check" ? findSkill(textKey(args.skill ?? "").replace(/[\s-]+/g, "_")) : null;
   if (turn.actor === "ai" && sheet) {
     const asked = unnamedTraitFields(sheet, args);
     if (asked.length) {
@@ -269,9 +361,9 @@ export function handleRequestRoll(
     // Perception check in the dark that named none rolled as in daylight
     // (finding K08). It is asked for, as a trait's field is.
     const light = "light" in extras ? extras.light : null;
-    if (args.kind === "skill_check" && args.by === undefined && lightHangsOnSense(light, findSkill(textKey(args.skill ?? "").replace(/[\s-]+/g, "_"))?.id, Boolean(dimLightSpares(sheet)))) {
+    if (args.kind === "skill_check" && args.by === undefined && lightHangsOnSense(light, skillRow?.id, Boolean(dimLightSpares(sheet)))) {
       return {
-        error: `${sheet.name} stands in ${light === "dark" ? "darkness" : "dim light"}, which a check by sight reads. Name ${askedFields([{ field: "by", values: [...CHECK_SENSES] }])}, as the fiction is, and send the roll again. Nothing was rolled.`,
+        error: `${sheet.name} stands in ${light === "dark" ? "darkness" : "dim light"}, which a check by sight reads. Name ${askedFields([{ field: "by", values: [...CHECK_SENSES] }])}, as the fiction is, and seenIn if what they look at lies in other light (a lit room seen from the dark), and send the roll again. Nothing was rolled.`,
         retry: true,
       };
     }
@@ -280,14 +372,27 @@ export function handleRequestRoll(
   if ("error" in resolved) {
     return toolError(resolved);
   }
+  // What the rules that answer this roll read of it before it is on record:
+  // its fields where it has them, as a stored roll is read.
+  const flight = { detail: resolved.detail, parts: "parts" in resolved ? (resolved.parts ?? null) : null };
   if ("autoFail" in resolved) {
+    // Failed for the dark the roller stands in, with no light named for what
+    // they look at: the model may know that place is lit.
+    const unlitSight = turn.actor === "ai" && args.seenIn === undefined && args.by === "sight" && "light" in extras && extras.light === "dark";
+    // No dice, so no card: the table is shown the check and why it failed.
+    // With nothing on screen, a table that asked for a Perception check in
+    // the dark read the silence as the GM refusing to roll (a player's
+    // report, 2026-11-28). A roll behind the screen shows nothing.
+    if (sheet && (model || (args.visibility ?? "public") === "public")) {
+      postAutoFailLine(campaignId, sheet.name, args, skillRow?.name ?? null, resolved.notes);
+    }
     return {
       ok: true,
       success: false,
       autoFailed: true,
       note: `${sheet?.name ?? "The character"} automatically fails: ${resolved.notes.join("; ")}.${
-        model ? " No dice are rolled; narrate the failure." : ""
-      }`,
+        model ? " No dice are rolled; the table is shown the failure and its reason. Narrate it." : ""
+      }${unlitSight ? " If what they look at is lit, send it again with seenIn." : ""}`,
     };
   }
   // Every refusal is behind us, so the creature's side of a contest is thrown
@@ -316,7 +421,14 @@ export function handleRequestRoll(
   // still to make), and so does a wizard's own card.
   const beforeOwn = canWait && fresh ? ownBeforeRollChoices(fresh, { kind: args.kind, expression: resolved.expression, reactionFree: reactionFreeFor(campaignId, fresh.id) }) : [];
   const foretelling = canWait && fresh && args.kind !== "initiative" ? foretoldLeft(fresh).length > 0 || beforeOwn.length > 0 : false;
-  if (sheet && (foretelling || realDiceUserIds.has(sheet.userId))) {
+  // The player rolls this kind of roll themselves, on screen or with dice
+  // in hand (src/lib/dice/held-rolls.ts).
+  const ownDice = sheet ? seatHolds(realDiceUserIds, sheet.userId, args.kind) : false;
+  // A save asked with a DC goes on record with the foe whose turn it is as
+  // it lands (recordRequestedSave, below): a card that waits carries the
+  // ability, so the roll that lands from it is put on record too.
+  const requestedSave = args.kind === "saving_throw" && args.dc !== undefined && args.ability ? { requestedSave: args.ability } : null;
+  if (sheet && (foretelling || ownDice)) {
     const pending = createPendingRoll({
       campaignId,
       turnId: turn.id,
@@ -324,25 +436,30 @@ export function handleRequestRoll(
       userId: sheet.userId,
       characterId: sheet.id,
       kind: args.kind,
-      detail: resolved.detail,
-      parts: resolved.parts,
+      // What the roll says of itself, as the resolver gives it: fields that
+      // make its words where it is asked for by name, else the words typed
+      // for it (src/lib/dm/rolls.ts `said`).
+      ...resolved.said,
       expression: resolved.expression,
-      advantage: args.advantage ?? "none",
+      advantage: rolledAdvantage(resolved.expression, resolvedAdvantage(resolved)),
       dc: args.dc ?? null,
       reason: args.reason?.slice(0, 200) ?? "",
       targetEnemyId: args.kind === "damage" ? args.targetEnemyId ?? null : null,
-      // The mote the spent inspiration die carried, set off as the roll lands.
-      ...(mote ? { carry: { mote } } : {}),
+      // The mote the spent inspiration die carried, set off as the roll lands,
+      // and the tool a check is made with, for the offers that read it once
+      // the player's dice are in (after-roll.ts optionsForPending).
+      ...(mote || args.tool || requestedSave ? { carry: { ...(mote ? { mote } : {}), ...(args.tool ? { tool: args.tool } : {}), ...requestedSave } } : {}),
       asked: aiAsked,
       // The screen holds while the player's dice are on their way.
       visibility: model ? "public" : args.visibility ?? "public",
-      ...(realDiceUserIds.has(sheet.userId) ? {} : { parkedFor: "foretold" as const }),
+      ...(ownDice ? {} : { parkedFor: "foretold" as const }),
     });
-    if (foretelling) {
-      const told = [contestLine, ...(resolved.conditionNotes ?? [])].filter(Boolean).join("; ");
-      if (told) {
-        setPendingCombatNote(pending.id, told);
-      }
+    // What the server's throw would have told the model of the contest and
+    // the conditions, for the answer the resumed turn writes: dice entered
+    // at the table are told it too, as a foretold roll is.
+    const told = [contestLine, ...(resolved.conditionNotes ?? [])].filter(Boolean).join("; ");
+    if (told) {
+      setPendingCombatNote(pending.id, told);
     }
     publishPersisted(campaignId, "roll_pending", { pendingRoll: publicPendingRoll(pending) });
     return {
@@ -370,7 +487,7 @@ export function handleRequestRoll(
     if (sheet && typeof args.dc === "number" && canWaitOnRoll(args.kind)) {
       outcome = takeFate(campaignId, purpose, sheet.name, outcome, args.dc)?.outcome ?? outcome;
       // Saving Face, Lucky Footwork, Inspired Ingenuity or Bountiful Luck (lineage-watch.ts).
-      outcome = takeLineage(campaignId, purpose, sheet.name, outcome, { dc: args.dc }, resolved.detail)?.outcome ?? outcome;
+      outcome = takeLineage(campaignId, purpose, sheet.name, outcome, { dc: args.dc }, args.kind === "saving_throw" ? rollAbility(flight) : null)?.outcome ?? outcome;
     }
     // The server threw it: the dice wait on the player when something they
     // hold could change the result, or a wizard beside them could make them
@@ -378,8 +495,8 @@ export function handleRequestRoll(
     const options = canWait && sheet && fresh
       // A luck point spent before the throw (luck: true) was this roll's one.
       ? [
-          ...afterRollOptions(fresh, { kind: args.kind, outcome, dc: args.dc ?? null, spent: resolved.spendInspiration?.split("|").includes(LUCK_SPEND) ? ["lucky"] : [], reactionFree: reactionFreeFor(campaignId, fresh.id), check: { skill: args.kind === "skill_check" ? resolved.detail : null, tool: args.tool } }),
-          ...allyChoicesFor(campaignId, fresh, { kind: args.kind, outcome, dc: args.dc ?? null, detail: resolved.detail }),
+          ...afterRollOptions(fresh, { kind: args.kind, outcome, dc: args.dc ?? null, spent: resolved.spendInspiration?.split("|").includes(LUCK_SPEND) ? ["lucky"] : [], reactionFree: reactionFreeFor(campaignId, fresh.id), check: { skill: args.kind === "skill_check" ? rollSkill(flight) : null, tool: args.tool } }),
+          ...allyChoicesFor(campaignId, fresh, { kind: args.kind, outcome, dc: args.dc ?? null, save: args.kind === "saving_throw" ? rollAbility(flight) : null }),
         ]
       : [];
     if (sheet && options.length) {
@@ -390,15 +507,14 @@ export function handleRequestRoll(
         userId: sheet.userId,
         characterId: sheet.id,
         kind: args.kind,
-        detail: resolved.detail,
-        parts: resolved.parts,
+        ...resolved.said,
         expression: resolved.expression,
-        advantage: args.advantage ?? "none",
+        advantage: rolledAdvantage(resolved.expression, resolvedAdvantage(resolved)),
         dc: args.dc ?? null,
         reason: args.reason?.slice(0, 200) ?? "",
         // The tool a check is made with, for the offers that read it again
         // as the roll changes (after-roll.ts optionsForPending).
-        ...(args.tool ? { carry: { tool: args.tool } } : {}),
+        ...(args.tool || requestedSave ? { carry: { ...(args.tool ? { tool: args.tool } : {}), ...requestedSave } } : {}),
         asked: aiAsked,
         parkedFor: "after_roll",
         thrown: { outcome, options, choosing: false, landing: { status: "fallback", physical: false, source: "digital" }, deadline: afterRollDeadline(campaignId, sheet.userId) },
@@ -432,9 +548,8 @@ export function handleRequestRoll(
       // Free text about the sheet's own roll: its owner reads as the roller,
       // and an attack or damage roll says so. With no sheet it is the GM's.
       ...kindAndRoller(args.kind, null, cardRoller(sheet)),
-      detail: resolved.detail,
-      parts: resolved.parts,
-      advantage: args.advantage ?? "none",
+      ...resolved.said,
+      advantage: rolledAdvantage(resolved.expression, resolvedAdvantage(resolved)),
       dc: args.dc ?? null,
       result: outcome,
       // A screen is a person's tool; the model's rolls are the table's.

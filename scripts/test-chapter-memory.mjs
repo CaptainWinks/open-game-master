@@ -7,7 +7,12 @@
 // 2. a long chapter that does get summarized is read whole, in budgeted
 //    spans condensed first, not just its last 24,000 characters;
 // 3. lines a turn left out are folded as soon as they fall out of the
-//    window, in a batch the utility window holds, not at 120 messages.
+//    window, in a batch the utility window holds, not at 120 messages;
+// 4. a running summary cut at its reply cap is not kept: the summary before
+//    it and its mark stay, as when nothing came back.
+// Every call that writes play into memory (a span, the closing call, the
+// running summary, the facts compaction pulls) is told that a character's
+// guess is theirs, not something that happened (issue 1314).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -32,6 +37,9 @@ const {
   MAX_CONDENSED_SPANS,
 } = await import("../src/lib/dm/chapter-summary-logic.ts");
 const { estimateTokens } = await import("../src/lib/dm/context-budget.ts");
+const { SAID_IS_NOT_SHOWN } = await import("../src/lib/dm/fact-logic.ts");
+const saysSaidIsNotShown = (body, what) =>
+  assert.ok(String(body.messages[0].content).includes(SAID_IS_NOT_SHOWN), `${what} keeps a character's guess theirs (issue 1314)`);
 
 // ---- pure: spans and the record kept without a summary -----------------------------
 {
@@ -63,6 +71,8 @@ const { estimateTokens } = await import("../src/lib/dm/context-budget.ts");
 // ---- a fake backend whose summarizer can fail ------------------------------------
 const requests = [];
 let failChapter = true;
+// The running summary's reply is cut at its cap (finish_reason "length").
+let cutSummary = false;
 const server = http.createServer((req, res) => {
   const chunks = [];
   req.on("data", (chunk) => chunks.push(chunk));
@@ -74,15 +84,15 @@ const server = http.createServer((req, res) => {
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     requests.push(body);
     const system = String(body.messages?.[0]?.content ?? "");
-    const reply = (content) => {
+    const reply = (content, finish = "stop") => {
       if (body.stream) {
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`);
-        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: finish }] })}\n\n`);
         res.end("data: [DONE]\n\n");
         return;
       }
-      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ choices: [{ message: { content }, finish_reason: finish }] }));
     };
     if (system.includes("closing a chapter") || system.includes("condense one part")) {
       if (failChapter) {
@@ -94,6 +104,10 @@ const server = http.createServer((req, res) => {
         return;
       }
       reply(JSON.stringify({ title: "The Gate", summary: "The party made its way to the gate and kept its word.", highlights: ["They reached the gate."], facts: [] }));
+      return;
+    }
+    if (system.includes("canonical campaign memory") && cutSummary) {
+      reply("Earlier, the party crossed the ford and", "length");
       return;
     }
     if (system.includes("canonical campaign memory")) {
@@ -216,6 +230,10 @@ function table(title, lines, promiseAt = 1, recordMilestone = true) {
     const tokens = Math.ceil(JSON.stringify(body.messages).length / 4);
     assert.ok(tokens + (body.max_tokens ?? 0) <= 16_384, `each call fits the window (${tokens} + ${body.max_tokens})`);
   }
+  for (const body of spanCalls) {
+    saysSaidIsNotShown(body, "a span");
+  }
+  saysSaidIsNotShown(closing, "the closing call");
   const closed = listChapters(campaign.id).find((chapter) => chapter.status === "closed");
   assert.equal(closed.title, "The Gate");
   assert.deepEqual(getCampaignSummaryState(campaign.id).summary, "", "a real summary takes over: the running one restarts");
@@ -233,6 +251,10 @@ function table(title, lines, promiseAt = 1, recordMilestone = true) {
   assert.equal(await maybeCompactHistory(campaign.id, { evicted: 20 }), true);
   const fold = requests.find((body) => String(body.messages[0].content).includes("canonical campaign memory"));
   assert.ok(fold, "twenty lines out are folded now");
+  saysSaidIsNotShown(fold, "the running summary");
+  const facts = requests.find((body) => String(body.messages[0].content).includes("Extract durable memory"));
+  assert.ok(facts, "the fold pulls facts from the same lines");
+  saysSaidIsNotShown(facts, "the facts compaction pulls");
   const tokens = Math.ceil(JSON.stringify(fold.messages).length / 4);
   assert.ok(tokens + (fold.max_tokens ?? 0) <= 8_192, `the batch fits the utility window (${tokens} + ${fold.max_tokens})`);
   const state = getCampaignSummaryState(campaign.id);
@@ -240,6 +262,26 @@ function table(title, lines, promiseAt = 1, recordMilestone = true) {
   assert.match(state.summary, /Silver Oath/);
   setCampaignSummaryState(campaign.id, "", 0);
   console.log(`ok: lines that fell out of an 8K window are folded at once, ${state.coveredCount} in a batch that fits`);
+}
+
+// ---- 4. a summary cut at its cap is not kept ---------------------------------------------
+// It replaced the summary before it and moved the mark on, so what the cut
+// lost (the end of the old summary, the newest of the passages) was covered
+// by nothing (audit 2026-12-06, D4).
+{
+  process.env.OPENAI_COMPAT_CONTEXT = "8192";
+  const campaign = table("Cut summary", 30, 3);
+  setCampaignSummaryState(campaign.id, "Earlier, Bram swore the Silver Oath to Mara at the ford.", 4);
+  const before = getCampaignSummaryState(campaign.id);
+  cutSummary = true;
+  requests.length = 0;
+  assert.equal(await maybeCompactHistory(campaign.id, { evicted: 20 }), false, "a cut summary is a failed fold, tried again later");
+  assert.ok(requests.some((body) => String(body.messages[0].content).includes("canonical campaign memory")), "the fold was asked for");
+  assert.deepEqual(getCampaignSummaryState(campaign.id), before, "the summary before it and its mark are as they were");
+  cutSummary = false;
+  assert.equal(await maybeCompactHistory(campaign.id, { evicted: 20 }), true);
+  assert.ok(getCampaignSummaryState(campaign.id).coveredCount > before.coveredCount, "a whole summary is kept and the mark moves on");
+  console.log("ok: a running summary cut at its reply cap is not kept, and the mark stays");
 }
 
 server.close();

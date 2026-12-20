@@ -1,26 +1,31 @@
 "use client";
 
+import { ShareCampaignProvider } from "@/components/share/share-context";
 import { romanceCueAllowed } from "@/lib/dm/director-logic";
-import { gmTurnCompanion, gmTurnDominated, initiativeCharacter, selectedCharacter, typedReactors as typedReactorsOf } from "@/lib/player-characters";
+import { readStored, writeStored } from "@/lib/safe-storage";
+import { heldDraft, holdDraft } from "@/app/campaigns/[campaignId]/composer-draft";
+import { borrowedCharacters, gmTurnCompanion, gmTurnDominated, initiativeCharacter, selectedCharacter, typedReactors as typedReactorsOf } from "@/lib/player-characters";
 import { useTableThemeControl, useThemePrefs } from "@/lib/theme-mode";
+import { readWrite } from "@/lib/load-state";
 import { EquipmentArtProvider } from "@/components/ui/EquipmentArtProvider";
 import { ThemeOrnaments } from "@/components/ThemeOrnaments";
 
 import { LevelUpMoment, LootMoment, MomentVeil, RestMoment, TravelBanner } from "@/app/campaigns/[campaignId]/Moments";
 import { CoordinationPanel } from "@/app/campaigns/[campaignId]/CoordinationPanel";
 import { CorrectionReasonChips } from "@/components/CorrectionReasonChips";
-import { haptic, useEffectsRoot, useTurnChime } from "@/lib/effects-mode";
+import { haptic, useEffectsRoot, useTurnChime, prefersReducedMotion } from "@/lib/effects-mode";
 import { levelForXp } from "@/lib/srd";
-import { hostOffers, transcribesVoice, useCapabilities } from "@/lib/use-capabilities";
+import { hostOffers, useCapabilities } from "@/lib/use-capabilities";
 import { fallenHero, heroJoinLevel } from "@/lib/characters/fallen-logic";
 import { SceneTitle } from "@/components/SceneTitle";
 import { askConcentrationSwap, isConcentrationQuestion } from "@/components/concentration-prompt";
 import { HandoutStage } from "@/components/HandoutStage";
 import { SafetyPause } from "@/app/campaigns/[campaignId]/SafetyPause";
 import { TableBreakBanner, type TableBreakControl } from "@/app/campaigns/[campaignId]/TableBreakBanner";
+import { RealmArrival } from "@/app/campaigns/[campaignId]/RealmArrival";
 import { SessionHoldBanner, type SessionControl } from "@/app/campaigns/[campaignId]/SessionHoldBanner";
 import { maySteerSessions } from "@/lib/dm/session-hold-logic";
-import { appConfirm } from "@/components/ui/ConfirmDialog";
+import { appConfirmWithCheck } from "@/components/ui/ConfirmDialog";
 import { mayResumeBreak } from "@/lib/dm/table-break-logic";
 import type { Speaker } from "@/lib/dm/speech";
 import type { MapLabel } from "@/lib/battlemap/scene";
@@ -58,12 +63,9 @@ import { Composer, type InputKind } from "@/app/campaigns/[campaignId]/Composer"
 import { composerGate } from "@/app/campaigns/[campaignId]/composerGate";
 import { DiceOverlay, type OverlayRoll } from "@/app/campaigns/[campaignId]/DiceOverlay";
 import { secretAudience } from "@/lib/dice/secret-audience";
-import {
-  requestMotionAccess,
-  supportsShake,
-  useShakeToRoll,
-  writeShakeToRoll,
-} from "@/lib/dice/shake-to-roll";
+import { diceChoiceLabel, dicePatchBody } from "@/lib/dice/dice-choice-words";
+import { sameDiceForAll } from "@/lib/dice/held-rolls";
+import { supportsShake, useShakeToRoll } from "@/lib/dice/shake-to-roll";
 import type { CampaignMessage } from "@/lib/db/messages";
 import {
   beatCadence,
@@ -83,7 +85,7 @@ import { AddonViewSwitch, boardViewKey, useBoardView, useBoardViewOptions } from
 import { AddonBoardView } from "@/app/campaigns/[campaignId]/AddonBoardView";
 import { SessionHeader } from "@/app/campaigns/[campaignId]/SessionHeader";
 import { PrepLayer } from "@/app/campaigns/[campaignId]/CampaignPrep";
-import { SessionBanner, bannerButtonClass } from "@/app/campaigns/[campaignId]/SessionBanner";
+import { SessionBanner, StreamInterruptedNotice, bannerButtonClass } from "@/app/campaigns/[campaignId]/SessionBanner";
 import { TestFightBanner } from "@/app/campaigns/[campaignId]/TestFightBanner";
 import { workshopHref } from "@/lib/workshop/links";
 import { aiRunsFoes as aiRunsFoesAt } from "@/lib/workshop/test-seats-logic";
@@ -92,8 +94,11 @@ import Link from "next/link";
 import { SidePanel } from "@/app/campaigns/[campaignId]/SidePanel";
 import { useChatChime } from "@/app/campaigns/[campaignId]/useChatChime";
 import { useTableAudio } from "@/app/campaigns/[campaignId]/useTableAudio";
+import { ScareFlash } from "@/components/ScareFlash";
 import type { SoundSteering } from "@/app/campaigns/[campaignId]/SoundPanel";
 import type { CampaignState } from "@/app/campaigns/[campaignId]/useCampaignStream";
+import { GmDeskProvider, type GmDesk } from "@/app/campaigns/[campaignId]/GmDesk";
+import { scaresOn } from "@/lib/dm/scare-logic";
 import { InitiativeRibbon, PartyRail, QuestGlance, RollToast, SceneBackdrop, TabletopChronicle } from "@/app/campaigns/[campaignId]/CinematicParts";
 import { sceneWithWords } from "@/app/campaigns/[campaignId]/ElsewhereBadge";
 import {
@@ -142,12 +147,13 @@ const tablePieces = {
   FallenHeroBanner: preloadable(() => import("@/app/campaigns/[campaignId]/CharacterGate").then((module) => module.FallenHeroBanner)),
   DiceLookDialog: preloadable(() => import("@/components/DiceLookEditor").then((module) => module.DiceLookDialog)),
   DiceTrayDialog: preloadable(() => import("@/app/campaigns/[campaignId]/DiceTrayDialog").then((module) => module.DiceTrayDialog)),
+  MyDiceDialog: preloadable(() => import("@/app/campaigns/[campaignId]/MyDiceDialog").then((module) => module.MyDiceDialog)),
   LoreCheckDialog: preloadable(() => import("@/app/campaigns/[campaignId]/LoreCheckDialog").then((module) => module.LoreCheckDialog)),
   RenarrateDialog: preloadable(() => import("@/app/campaigns/[campaignId]/RenarrateDialog").then((module) => module.RenarrateDialog)),
   LabelSheet: preloadable(() => import("@/app/campaigns/[campaignId]/LabelSheet").then((module) => module.LabelSheet)),
   ReportProblemDialog: preloadable(() => import("@/components/ReportProblemDialog").then((module) => module.ReportProblemDialog)),
 };
-const { HelpDialog, GuidedTour, CharacterGate, FallenHeroBanner, DiceLookDialog, DiceTrayDialog, LoreCheckDialog, RenarrateDialog, LabelSheet, ReportProblemDialog } = tablePieces;
+const { HelpDialog, GuidedTour, CharacterGate, FallenHeroBanner, DiceLookDialog, DiceTrayDialog, MyDiceDialog, LoreCheckDialog, RenarrateDialog, LabelSheet, ReportProblemDialog } = tablePieces;
 const { BattleMapPanel } = panels;
 
 // True from the first time `open` is true: a dialog mounts then and stays.
@@ -197,7 +203,7 @@ let dice3dCache: boolean | null = null;
 
 function readDice3d(): boolean {
   if (dice3dCache === null) {
-    dice3dCache = window.localStorage.getItem("odm:dice3d") !== "off";
+    dice3dCache = readStored("odm:dice3d") !== "off";
   }
   return dice3dCache;
 }
@@ -214,6 +220,9 @@ function subscribeDicePref(callback: () => void) {
 // No reaction waits on the GM: the same empty list each render, so the Hand's
 // memos that read it keep their cards.
 const NO_SENT_REACTIONS: string[] = [];
+// One empty list for everyone who holds nobody else's character, so the
+// memos that read it do not see a new one on every delta.
+const NO_BORROWED: ReturnType<typeof borrowedCharacters> = [];
 
 // The play table. Header, the story column, the docked context column and
 // the dialogs that float over all three. What lives here is the state the
@@ -230,6 +239,7 @@ export function SessionView({
   markFxPlayed = NOOP_IDS,
   markCameraDone = NOOP,
   markTitleCardShown = NOOP_ID,
+  markScareDone = NOOP_ID,
   playSting = NOOP_CUE,
   prep,
 }: {
@@ -245,6 +255,7 @@ export function SessionView({
   markFxPlayed?: (ids: string[]) => void;
   markCameraDone?: () => void;
   markTitleCardShown?: (id: string) => void;
+  markScareDone?: (id: string) => void;
   playSting?: (cue: string) => void;
   // The campaign's prep while the adventure runs (issue 530, page.tsx): for
   // whoever steers the story, the header's way there and back, and the
@@ -266,7 +277,7 @@ export function SessionView({
   const [prepWasOpen, setPrepWasOpen] = useState(prepOpen);
   if (prepWasOpen !== prepOpen) {
     setPrepWasOpen(prepOpen);
-    setPrepLeaving(!prepOpen && !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    setPrepLeaving(!prepOpen && !prefersReducedMotion());
   }
   useEffect(() => {
     if (!prepLeaving) return;
@@ -288,7 +299,26 @@ export function SessionView({
   const turnChime = useTurnChime();
   const { campaign, me, sheets, messages, pendingRolls, auditLog, levelUps, locations, dmStatus, caps } =
     state;
-  const [input, setInput] = useState("");
+  // The unsent line survives the builder opened over the table, which draws
+  // in the table's place and unmounts it (composer-draft.ts).
+  const [input, setInput] = useState(() => heldDraft(campaign?.id ?? "", me?.id ?? ""));
+  const draftCampaignId = campaign?.id ?? "";
+  const draftUserId = me?.id ?? "";
+  // In the apps the account arrives after the table's first render, so the
+  // box first reads no seat at all; once the seat is known an empty box takes
+  // the line held for it, before the effect below would hold the empty box
+  // in its place and lose it.
+  const draftSeat = `${draftCampaignId}\n${draftUserId}`;
+  const [readSeat, setReadSeat] = useState(draftSeat);
+  if (readSeat !== draftSeat) {
+    setReadSeat(draftSeat);
+    if (!input) {
+      setInput(heldDraft(draftCampaignId, draftUserId));
+    }
+  }
+  useEffect(() => {
+    holdDraft(draftCampaignId, draftUserId, input);
+  }, [draftCampaignId, draftUserId, input]);
   const [kind, setKind] = useState<InputKind>("do");
   // The DM has no character, so "do" would be a mode they can never use.
   const [seenDmSeat, setSeenDmSeat] = useState(false);
@@ -344,13 +374,15 @@ export function SessionView({
   // land, or in its turn when it is not thrown (issue 843).
   const [stagedRoll, setStagedRoll] = useState<OverlayRoll | null>(null);
   const toggleDice3d = useCallback(() => {
-    window.localStorage.setItem("odm:dice3d", dice3d ? "off" : "on");
+    writeStored("odm:dice3d", dice3d ? "off" : "on");
     window.dispatchEvent(new Event(DICE3D_EVENT));
   }, [dice3d]);
   const [diceLookOpen, setDiceLookOpen] = useState(false);
   const openDiceLook = useCallback(() => setDiceLookOpen(true), []);
   const [diceTrayOpen, setDiceTrayOpen] = useState(false);
   const openDiceTray = useCallback(() => setDiceTrayOpen(true), []);
+  const [myDiceOpen, setMyDiceOpen] = useState(false);
+  const openMyDice = useCallback(() => setMyDiceOpen(true), []);
   const [helpOpen, setHelpOpen] = useState(false);
   const openHelp = useCallback(() => setHelpOpen(true), []);
   // "Report a problem" (issue #459) is opened from Help, by the server's
@@ -365,45 +397,35 @@ export function SessionView({
   const diceTrayMounted = useOpenedOnce(diceTrayOpen);
   const tourMounted = useOpenedOnce(tour !== null);
 
-  // Shake to roll is a device preference; while it is on here, this
-  // member's rolls are held at the campaign so the phone can release them.
-  // Synced on arrival and when the switch moves, never on member updates,
-  // so two open devices cannot chase each other's flag.
+  // Who rolls this player's dice is their choice at this table (the dice
+  // picker, src/lib/dice/held-rolls.ts). Shake to roll is a device
+  // preference, and before there was a picker it was the way to ask for
+  // rolls to wait: so a device with it on gives digital dice to a player who
+  // has never chosen their dice here, as it always did. Asked on arrival and
+  // when the switch moves, never on member updates, so two open devices
+  // cannot chase each other, and never to undo a choice the player made.
   const shakeOn = useShakeToRoll();
   const [canShake] = useState(() => supportsShake());
-  const toggleShake = useCallback(() => {
-    if (shakeOn) {
-      writeShakeToRoll(false);
-      return;
-    }
-    void requestMotionAccess().then((granted) => writeShakeToRoll(granted));
-  }, [shakeOn]);
-  const shake = useMemo(
-    () => ({ supported: canShake, on: shakeOn, onToggle: toggleShake }),
-    [canShake, shakeOn, toggleShake],
-  );
-  const myHoldRolls =
-    state.members.find((member) => member.userId === me?.id)?.holdRolls ?? null;
-  const myHoldRollsRef = useRef<boolean | null>(null);
+  const myMember = state.members.find((member) => member.userId === me?.id) ?? null;
+  const neverChoseDice = myMember ? !myMember.diceRolls && !myMember.holdRolls && !myMember.useRealDice : null;
+  const neverChoseDiceRef = useRef<boolean | null>(null);
   useEffect(() => {
-    myHoldRollsRef.current = myHoldRolls;
-  }, [myHoldRolls]);
+    neverChoseDiceRef.current = neverChoseDice;
+  }, [neverChoseDice]);
   const campaignIdForShake = campaign?.id ?? null;
   useEffect(() => {
-    if (
-      !canShake ||
-      !campaignIdForShake ||
-      myHoldRollsRef.current === null ||
-      myHoldRollsRef.current === shakeOn
-    ) {
+    if (!canShake || !shakeOn || !campaignIdForShake || neverChoseDiceRef.current !== true) {
       return;
     }
     void fetch(`/api/campaigns/${campaignIdForShake}/members/me`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ holdRolls: shakeOn }),
+      body: JSON.stringify(dicePatchBody(sameDiceForAll("digital"))),
     }).catch(() => undefined);
   }, [canShake, shakeOn, campaignIdForShake]);
+  const myDiceMounted = useOpenedOnce(myDiceOpen);
+  // A member with a character of their own has dice to choose.
+  const rollsOwnDice = Boolean(myMember && state.sheets.some((sheet) => sheet.userId === myMember.userId && !sheet.isCompanion));
 
   const { narration, ambience } = useTableAudio(state);
   // Narration that was not read aloud, and the way to ask for it again
@@ -454,6 +476,8 @@ export function SessionView({
   const testWorkshopId = state.testFight?.workshopId ?? "";
   // The screen's own sentences speak the interface's language.
   const t = useT();
+  const myDiceLabel = diceChoiceLabel(t, myMember);
+  const myDice = useMemo(() => (rollsOwnDice ? { label: myDiceLabel, onOpen: openMyDice } : null), [rollsOwnDice, myDiceLabel, openMyDice]);
   const headerExit = useMemo(
     () =>
       testWorkshopId
@@ -507,7 +531,7 @@ export function SessionView({
   const [addonStageView, setAddonStageView] = useState<"board" | "story">("board");
   const restoreNativeView = useCallback(() => chooseBoardView(""), [chooseBoardView]);
   const [stageView, setStageView] = useState<"board" | "story">(() =>
-    typeof window !== "undefined" && window.localStorage.getItem("odm:stage-view") === "story" ? "story" : "board",
+    readStored("odm:stage-view") === "story" ? "story" : "board",
   );
   const toggleStage = useCallback(() => {
     if (sessionLayout) {
@@ -516,7 +540,7 @@ export function SessionView({
     }
     setStageView((current) => {
       const next = current === "board" ? "story" : "board";
-      window.localStorage.setItem("odm:stage-view", next);
+      writeStored("odm:stage-view", next);
       return next;
     });
   }, [sessionLayout]);
@@ -558,7 +582,38 @@ export function SessionView({
     initiativeCharacter(sheets, me?.id ?? "", turnCharacterId(state.encounter)) ??
     (gmCompanions ? gmTurnCompanion(sheets, turnCharacterId(state.encounter)) : null) ??
     heldHero;
-  const actingSheet = turnSheet ?? mySheet;
+  // Somebody else's character this player holds for a while (issue 997,
+  // src/lib/lent-character-logic.ts). In a fight its turn is theirs like
+  // any turn; outside one they say which of the two they are playing
+  // (PlayAsPicker). Until they do, a spotlight that names the borrowed hero
+  // and not their own already answers as the one it waits on.
+  const borrowed = useMemo(
+    () => (hostOffers(capabilities, "lentCharacters") ? borrowedCharacters(sheets, me?.id ?? "") : NO_BORROWED),
+    [capabilities, sheets, me?.id],
+  );
+  const [playAsChoice, setPlayAsChoice] = useState<string | null>(null);
+  const spotlitIds = campaign?.floor?.mode === "spotlight" ? campaign.floor.characterIds : undefined;
+  const spotlitBorrowed =
+    spotlitIds && !(mySheet && spotlitIds.includes(mySheet.id)) ? borrowed.find((sheet) => spotlitIds.includes(sheet.id)) : undefined;
+  const playAsSheet = borrowed.find((sheet) => sheet.id === playAsChoice) ?? spotlitBorrowed ?? null;
+  const actingSheet = turnSheet ?? playAsSheet ?? mySheet;
+  const playAsPicker = useMemo(
+    () =>
+      // While a fight holds the floor the turn says who acts.
+      borrowed.length && !turnSheet && campaign?.floor?.mode !== "initiative"
+        ? {
+            own: mySheet?.name ?? "",
+            borrowed: borrowed.map((sheet) => ({
+              id: sheet.id,
+              name: sheet.name,
+              owner: state.members.find((member) => member.userId === sheet.userId)?.username ?? "",
+            })),
+            value: playAsSheet?.id ?? null,
+            onChange: setPlayAsChoice,
+          }
+        : undefined,
+    [borrowed, turnSheet, campaign?.floor?.mode, mySheet?.name, state.members, playAsSheet?.id],
+  );
   // Speaking as, for a reaction typed in the box (issue 685): the box speaks
   // for the hero whose turn it is, so words for another of the person's
   // heroes (or a companion they command) went out as the wrong one. Offered
@@ -620,6 +675,26 @@ export function SessionView({
   const floor = useMemo(() => campaign?.floor ?? { mode: "open" as const }, [campaign?.floor]);
   const isDm = caps.role === "dm";
   const steersStory = caps.steersStory;
+  // The fight tracker's view of the table (GmDesk.tsx), for the seat that
+  // runs the fight only.
+  const boardTokens = state.battleMap?.tokens;
+  const gmDesk = useMemo<GmDesk | null>(
+    () =>
+      caps.adjudicates
+        ? {
+            sheets,
+            variantRules: {
+              supplies: campaign?.gameSettings?.variantRules?.supplies ?? false,
+              popScares: campaign?.settings ? scaresOn(campaign.settings, campaign.gameSettings?.safety?.boundaries) : false,
+            },
+            tableTimer: state.tableTimer,
+            curtain: state.curtain,
+            onBoard: new Set((boardTokens ?? []).map((token) => token.refId)),
+            genre: campaign?.gameSettings?.genre ?? null,
+          }
+        : null,
+    [caps.adjudicates, sheets, campaign, state.tableTimer, state.curtain, boardTokens],
+  );
   useTableThemeControl(campaign?.id ?? "", steersStory);
   // Who may change what the table hears, for the header's sound panel.
   const sound = useMemo<SoundSteering>(
@@ -721,8 +796,8 @@ export function SessionView({
   const enemyTurns = state.encounter?.enemyTurns === true;
   const gate = useMemo(
     () =>
-      composerGate(t, { floor, sheets, meUserId: meId, kind, myName, leadPrivate, openingNarrationPlaying, enemyTurns, playsTurn: gmPlaysTurn }),
-    [t, floor, sheets, meId, kind, myName, leadPrivate, openingNarrationPlaying, enemyTurns, gmPlaysTurn],
+      composerGate(t, { floor, sheets, meUserId: meId, kind, myName, leadPrivate, openingNarrationPlaying, enemyTurns, playsTurn: gmPlaysTurn, actingId: actingSheet?.id }),
+    [t, floor, sheets, meId, kind, myName, leadPrivate, openingNarrationPlaying, enemyTurns, gmPlaysTurn, actingSheet?.id],
   );
   // A mid-game joiner without a character is gated to creation first. The DM
   // runs no character, so the gate must never catch them.
@@ -789,29 +864,28 @@ export function SessionView({
   const relationshipsEnabled = campaign?.gameSettings?.relationships !== "off";
 
   const campaignId = campaign?.id;
+  // A raise that did not reach the table must not look like one that did
+  // (audit F8): the player believes the story has stopped. It says so in the
+  // composer's error line, by the button.
   const raiseXCard = useCallback(() => {
-    void fetch(`/api/campaigns/${campaignId}/safety/x-card`, { method: "POST" });
-  }, [campaignId]);
+    void readWrite(t, fetch(`/api/campaigns/${campaignId}/safety/x-card`, { method: "POST" }), t("The X-card was not raised.")).then((outcome) => {
+      if (outcome.error !== null) {
+        setError(outcome.error);
+      }
+    });
+  }, [campaignId, t]);
 
-  // The voice dock's props as one object with a stable identity, so the
-  // memoized header only re-renders when the call itself changes. Who is
-  // speaking is not here: the dock reads it from the live store.
-  const voiceSettings = campaign?.gameSettings?.voice;
-  const turnEnforcement = voiceSettings?.turnEnforcement ?? "soft";
-  const sayRangeRule = Boolean(voiceSettings?.rules?.sayRange);
-  // Nothing records or announces a transcript the server cannot write.
-  const transcribe = Boolean(voiceSettings?.transcribe) && transcribesVoice(capabilities);
   // End the session, or start the next (issue 586), for whoever steers the
   // story or the party lead, at a campaign in play on a host that has it.
   // A test fight is its author's prep, not a table that meets.
   const sessionHold = state.sessionHold;
   const sessionCampaignId = campaign?.id ?? "";
   const sendSession = useCallback(
-    async (action: "end" | "start") => {
+    async (action: "end" | "start", discordRecap?: boolean) => {
       const response = await fetch(`/api/campaigns/${sessionCampaignId}/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify(discordRecap === undefined ? { action } : { action, discordRecap }),
       }).catch(() => null);
       if (!response?.ok) {
         const body = (await response?.json().catch(() => null)) as { error?: string } | null;
@@ -820,16 +894,31 @@ export function SessionView({
     },
     [sessionCampaignId, t],
   );
+  const discordOffered = capabilities !== null && hostOffers(capabilities, "discordPosts");
   const endSession = useCallback(async () => {
-    const ok = await appConfirm(
+    // Asked only now, by whoever is ending the session: whether the campaign
+    // has a Discord channel, so the confirm can say a recap goes there and
+    // let this one session end without it (docs/sharing.md).
+    const discord = discordOffered
+      ? await fetch(`/api/campaigns/${sessionCampaignId}/discord`)
+          .then((response) => (response.ok ? (response.json() as Promise<{ connected?: boolean }>) : null))
+          .then((body) => Boolean(body?.connected))
+          .catch(() => false)
+      : false;
+    const { ok, checked } = await appConfirmWithCheck(
       t("Play stops for everyone where it stands, and waits for the next session. Nothing is lost: the story, every sheet, the board and any fight under way stay exactly as they are, and table talk stays open. To finish the campaign for good, use End the campaign in the settings instead."),
       // Nothing is lost, so the action is gold, not the ember of End the campaign.
-      { title: t("End the session", { context: "table.session.endTitle" }), actionLabel: t("End the session", { context: "table.session.endTitle" }), tone: "plain" },
+      {
+        title: t("End the session", { context: "table.session.endTitle" }),
+        actionLabel: t("End the session", { context: "table.session.endTitle" }),
+        tone: "plain",
+        ...(discord ? { check: { label: t("Post a recap of this session to our Discord"), checked: true } } : {}),
+      },
     );
     if (ok) {
-      await sendSession("end");
+      await sendSession("end", discord ? checked : undefined);
     }
-  }, [sendSession, t]);
+  }, [discordOffered, sendSession, sessionCampaignId, t]);
   const startSession = useCallback(() => sendSession("start"), [sendSession]);
   const maySteerSession = maySteerSessions({ steersStory, isLead });
   const offersSessions =
@@ -857,6 +946,8 @@ export function SessionView({
   // A player whose heroes have all fallen keeps the table and is offered a
   // new hero above the composer (src/lib/characters/fallen-logic.ts), once
   // the host has said its seat doors let them in; an older one refuses the seat.
+  // The level here is the fallen hero's own; the banner asks the door for the
+  // one the new hero joins at, which is the party's once it has passed that.
   const offersFallen = caps.needsCharacter && campaign?.status === "active" && capabilities !== null && hostOffers(capabilities, "fallenHeroes");
   const tableStartLevel = campaign?.startingLevel ?? 1;
   const fallen = useMemo(() => {
@@ -869,39 +960,6 @@ export function SessionView({
   }, [offersFallen, sheets, meId, tableStartLevel]);
   // The fallen hero cannot act: the box says what it is for until the new one joins.
   const fallenPlaceholder = fallen && kind !== "ooc" ? t("{name} has fallen. Use OOC for table talk until your new hero joins.", { name: fallen.name }) : null;
-  const floorUserIds =
-    floor.mode === "spotlight" || floor.mode === "initiative" ? floor.userIds : EMPTY_IDS;
-  const voice = useMemo(
-    () => ({
-      campaignId: campaignId ?? "",
-      meUserId: meId,
-      roster: state.voiceRoster,
-      floorMode: floor.mode,
-      floorUserIds,
-      turnEnforcement,
-      adjudicates: caps.adjudicates,
-      steersStory,
-      sayRangeRule,
-      transcribe,
-      audibilityVersion: state.voiceAudibilityVersion,
-      meshSignal: state.voiceMeshSignal,
-    }),
-    [
-      campaignId,
-      meId,
-      state.voiceRoster,
-      floor.mode,
-      floorUserIds,
-      turnEnforcement,
-      caps.adjudicates,
-      steersStory,
-      sayRangeRule,
-      transcribe,
-      state.voiceAudibilityVersion,
-      state.voiceMeshSignal,
-    ],
-  );
-
   const releaseFloor = useCallback(async () => {
     // The floor this screen showed (floor-expect-logic.ts): a release that
     // lands after the floor moved would skip the next turn instead.
@@ -1307,6 +1365,7 @@ export function SessionView({
     coordinating: Boolean(state.coordination),
     isLead,
     leadUserId: campaign.leadUserId,
+    ownerUserId: campaign.ownerUserId,
     canTransferLead: isLead || campaign.ownerUserId === me.id,
     // The same pair the PATCH route lets end it: the owner, or the DM proper.
     canEndCampaign:
@@ -1362,6 +1421,8 @@ export function SessionView({
     factionsVersion: state.factionsVersion,
     worldVersion: state.worldVersion,
     loreVersion: state.loreVersion,
+    realmsVersion: state.realmsVersion,
+    regionVersions: state.regionVersions,
     shopsVersion: state.shopsVersion,
     marketRequest,
     questsRequest,
@@ -1373,10 +1434,16 @@ export function SessionView({
     beats: state.beats,
     tabletopChronicle: chronicleDesk ?? undefined,
     stageBoard: fightStaged && !battlePane && !boardInPanel,
+    tableTimer: state.tableTimer,
+    curtain: Boolean(state.curtain),
   } satisfies Omit<SidePanelRouterProps, "tab" | "visible" | "onOpenTab">;
+  // Every share card at this table names the campaign it came from.
+  const shareWhere = { campaignId: campaign.id, campaignName: campaign.title };
 
   return (
+    <ShareCampaignProvider value={shareWhere}>
     <EquipmentArtProvider genre={campaign.genre}>
+    <GmDeskProvider value={gmDesk}>
     <main className="theme-table cine-stage flex h-dvh flex-col" data-session-view={sessionLayout ? shownStageView : undefined} data-side-board={boardInPanel ? "" : undefined}
       data-prep={prepOpen ? "" : undefined}
       data-addon-theme={sessionTheme ? "" : undefined}
@@ -1397,12 +1464,11 @@ export function SessionView({
         title={campaign.title}
         scene={sceneWithWords(campaign.scene, campaign.party, sheets)}
         user={me}
-        voice={voice}
         dice3d={dice3d}
         onToggleDice3d={toggleDice3d}
         onCustomizeDice={openDiceLook}
         onRollDice={openDiceTray}
-        shake={shake}
+        myDice={myDice}
         ttsEnabled={Boolean(campaign.gameSettings?.ttsEnabled)}
         narration={narration}
         ambienceEnabled={Boolean(campaign.gameSettings?.ambienceEnabled)}
@@ -1417,6 +1483,7 @@ export function SessionView({
         exit={headerExit}
         ribbon={headerRibbon}
       />
+      <StreamInterruptedNotice interrupted={state.streamInterrupted} className="px-3 py-1" />
 
       {/* The table itself. While prep is open it stays laid out under it,
           inert, so nothing in it is torn down or loses its place. */}
@@ -1473,6 +1540,8 @@ export function SessionView({
                           turnBudget={stageTurnBudget}
                           canDirect={caps.adjudicates}
                           canFocusPing={steersStory}
+                          tableTimer={state.tableTimer}
+                          curtain={Boolean(state.curtain)}
                           ping={state.mapPing ?? null}
                           fx={state.fx}
                           onFxPlayed={markFxPlayed}
@@ -1564,6 +1633,7 @@ export function SessionView({
                   ) : null}
                   <Composer
                     handSlot={handOnBoard ? handSlot : null}
+                    sceneStamp={messages[messages.length - 1]?.id ?? ""}
                     campaignId={campaign.id}
                     genre={campaign.gameSettings?.genre ?? null}
                     trackAmmo={campaign.gameSettings?.variantRules?.ammunition ?? false}
@@ -1619,6 +1689,7 @@ export function SessionView({
                     onSnoozeStory={snoozeStory}
                     onSubmit={submit}
                     speakingAs={reactAsPicker}
+                    playAs={playAsPicker}
                     reactionsSent={reactionsSent}
                     onReactionSent={markReactionSent}
                   />
@@ -1679,6 +1750,8 @@ export function SessionView({
 
       <DiceOverlay rolls={state.recentRolls} enabled={dice3d} onStage={setStagedRoll} />
       <SceneTitle card={state.titleCard} onShown={markTitleCardShown} />
+      <RealmArrival campaignId={campaign.id} locations={state.locations} realmsVersion={state.realmsVersion} />
+      <ScareFlash scare={state.scare} onDone={markScareDone} onSting={playSting} blocked={state.safetyPause !== null} />
       <TableBreakBanner tableBreak={tableBreak} meUserId={me.id} mayResume={mayResumeTable} onResume={resumeTable} />
       <SessionHoldBanner
         hold={campaign.status === "active" ? sessionHold : null}
@@ -1704,6 +1777,15 @@ export function SessionView({
         <LabelSheet campaignId={campaign.id} label={openedLabel} onClose={() => setOpenedLabel(null)} />
       ) : null}
       {diceLookMounted ? <DiceLookDialog open={diceLookOpen} onOpenChange={setDiceLookOpen} /> : null}
+      {myDiceMounted && myMember ? (
+        <MyDiceDialog
+          open={myDiceOpen}
+          onOpenChange={setMyDiceOpen}
+          campaignId={campaign.id}
+          member={myMember}
+          realDiceAllowed={campaign.gameSettings?.dicePolicy === "real_allowed"}
+        />
+      ) : null}
       {diceTrayMounted ? (
       <DiceTrayDialog
         open={diceTrayOpen}
@@ -1807,6 +1889,8 @@ export function SessionView({
         )
       ) : null}
     </main>
+    </GmDeskProvider>
     </EquipmentArtProvider>
+    </ShareCampaignProvider>
   );
 }

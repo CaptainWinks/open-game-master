@@ -19,6 +19,7 @@ import { patchSheetAudited } from "@/lib/dm/audited-patch";
 import { effectiveMaxHp, removeConditions, type ConditionMetaMap } from "@/lib/dm/condition-logic";
 import { withoutSourceOf } from "@/lib/dm/affliction-instances-logic";
 import { settleOnDamage } from "@/lib/dm/spell-effects";
+import { dieParts, dieSaid, diseaseUsed, effectUsed, saveSaid, sheetTarget } from "@/lib/roll-parts";
 import { applyPcDamage } from "@/lib/dm/pc-damage";
 import { handleSetCondition } from "@/lib/dm/set-condition";
 import { exhaustionPatch } from "@/lib/dm/vitals-logic";
@@ -219,13 +220,13 @@ export function infectWorkshopDisease(
   }
   if (input.save !== false) {
     const dc = input.saveDc ?? spec.infect.dc;
-    const save = characterSave(campaign, sheet, { ability: spec.infect.ability, dc, detail: `${sheet.name}: ${spec.infect.ability.toUpperCase()} save vs ${own.name}`, against: "disease", advantage: holds(sheet, "recuperated") });
+    const save = characterSave(campaign, sheet, { ability: spec.infect.ability, dc, said: saveSaid("vs", diseaseUsed({ name: own.name }), { named: true }), against: "disease", advantage: holds(sheet, "recuperated") });
     if (save.success) {
       return { ok: true, resisted: true, note: `${sheet.name} resists ${own.name} (${spec.infect.ability.toUpperCase()} save ${save.total} vs DC ${dc}).` };
     }
   }
   const clock = getClock(campaign.id);
-  const amount = /^\d+$/.test(spec.onset.dice) ? Number(spec.onset.dice) : publicDie(campaign, sheet, spec.onset.dice, `${own.name}: ${spec.onset.unit} until symptoms`);
+  const amount = /^\d+$/.test(spec.onset.dice) ? Number(spec.onset.dice) : publicDie(campaign, sheet, spec.onset.dice, dieParts(dieSaid(spec.onset.unit === "days" ? "symptoms_days" : "symptoms_hours", { from: diseaseUsed({ name: own.name }) })));
   const minutes = amount * (spec.onset.unit === "days" ? MINUTES_PER_DAY : 60);
   let record: Affliction = { kind: "disease", id: own.id, conditions: [], onsetAt: clock.instant + minutes, disease: { name: own.name, spec } };
   if (input.symptomsNow || minutes <= 0) {
@@ -251,7 +252,7 @@ function workshopDiseaseAfterRest(campaign: Campaign, sheet: CharacterSheet, ent
   if (!rest) {
     return entry;
   }
-  const save = characterSave(campaign, sheet, { ability: rest.ability, dc: rest.dc, detail: `${sheet.name}: ${rest.ability.toUpperCase()} save vs ${held.name} after a long rest`, against: "disease", advantage: holds(sheet, "recuperated") });
+  const save = characterSave(campaign, sheet, { ability: rest.ability, dc: rest.dc, said: saveSaid("after_rest", diseaseUsed({ name: held.name }), { named: true }), against: "disease", advantage: holds(sheet, "recuperated") });
   if (save.success) {
     if (rest.onSuccess === "improve") {
       const level = (sheet.exhaustion ?? 0) - 1;
@@ -298,13 +299,13 @@ export function infectDisease(
   }
   if (input.save !== false) {
     const dc = input.saveDc ?? disease.infectDc;
-    const save = characterSave(campaign, sheet, { ability: "con", dc, detail: `${sheet.name}: CON save vs ${disease.name}`, against: "disease", advantage: holds(sheet, "recuperated") });
+    const save = characterSave(campaign, sheet, { ability: "con", dc, said: saveSaid("vs", diseaseUsed(disease), { named: true }), against: "disease", advantage: holds(sheet, "recuperated") });
     if (save.success) {
       return { ok: true, resisted: true, note: `${sheet.name} resists ${disease.name} (CON save ${save.total} vs DC ${dc}).` };
     }
   }
   const clock = getClock(campaign.id);
-  const amount = disease.onset.dice === "1" ? 1 : publicDie(campaign, sheet, disease.onset.dice, `${disease.name}: ${disease.onset.unit} until symptoms`);
+  const amount = disease.onset.dice === "1" ? 1 : publicDie(campaign, sheet, disease.onset.dice, dieParts(dieSaid(disease.onset.unit === "days" ? "symptoms_days" : "symptoms_hours", { from: diseaseUsed(disease) })));
   const minutes = amount * (disease.onset.unit === "days" ? MINUTES_PER_DAY : 60);
   let record: Affliction = { kind: "disease", id: disease.id, conditions: [], onsetAt: clock.instant + minutes };
   if (input.symptomsNow) {
@@ -362,12 +363,12 @@ export function inflictMadness(
 ): Record<string, unknown> {
   if (input.saveDc) {
     const ability = input.saveAbility ?? "wis";
-    const save = characterSave(campaign, sheet, { ability, dc: input.saveDc, detail: `${sheet.name}: ${ability.toUpperCase()} save against madness` });
+    const save = characterSave(campaign, sheet, { ability, dc: input.saveDc, said: saveSaid("against", effectUsed("madness"), { named: true }) });
     if (save.success) {
       return { ok: true, resisted: true, note: `${sheet.name} keeps their mind (${ability.toUpperCase()} save ${save.total} vs DC ${input.saveDc}).` };
     }
   }
-  const roll = publicDie(campaign, sheet, "1d100", `${sheet.name}: ${kind}-term madness`);
+  const roll = publicDie(campaign, sheet, "1d100", dieParts(dieSaid(kind === "short" ? "madness_short" : kind === "long" ? "madness_long" : "madness_indefinite"), sheetTarget(sheet)));
   const list = liveAfflictions(campaign.id, sheet);
   const clock = getClock(campaign.id);
   if (kind === "indefinite") {
@@ -380,11 +381,11 @@ export function inflictMadness(
   let conditions = effect.conditions;
   if (!conditions.length) {
     // Long-term 56 to 65: blinded (25%) or deafened (75%).
-    conditions = [publicDie(campaign, sheet, "1d4", `${sheet.name}: blinded on a 1, deafened otherwise`) === 1 ? "blinded" : "deafened"];
+    conditions = [publicDie(campaign, sheet, "1d4", dieParts(dieSaid("blinded_or_deafened"), sheetTarget(sheet))) === 1 ? "blinded" : "deafened"];
   }
   const duration = kind === "short"
-    ? publicDie(campaign, sheet, "1d10", `${sheet.name}: minutes of short-term madness`)
-    : publicDie(campaign, sheet, "1d10", `${sheet.name}: tens of hours of long-term madness`) * 10 * 60;
+    ? publicDie(campaign, sheet, "1d10", dieParts(dieSaid("madness_minutes"), sheetTarget(sheet)))
+    : publicDie(campaign, sheet, "1d10", dieParts(dieSaid("madness_hours"), sheetTarget(sheet))) * 10 * 60;
   const held: string[] = [];
   for (const condition of conditions) {
     // A short madness counts down on the condition itself; a long one (up to
@@ -517,9 +518,9 @@ export function afflictionsAfterLongRest(campaign: Campaign, turnId: string, res
       }
       if (entry.id === "cackle_fever") {
         const dc = entry.dc ?? 13;
-        const save = characterSave(campaign, sheet, { ability: "con", dc, detail: `${sheet.name}: CON save vs cackle fever after a long rest`, against: "disease", advantage: recuperated });
+        const save = characterSave(campaign, sheet, { ability: "con", dc, said: saveSaid("after_rest", effectUsed("cackle_fever"), { named: true }), against: "disease", advantage: recuperated });
         if (save.success) {
-          const drop = publicDie(campaign, sheet, "1d6", `${sheet.name}: cackle fever's DC drops`);
+          const drop = publicDie(campaign, sheet, "1d6", dieParts(dieSaid("cackle_dc"), sheetTarget(sheet)));
           if (dc - drop <= 0) {
             dropConditions(campaign.id, sheet.id, entry.conditions, DISEASES.cackle_fever.name);
             lines.push(`${sheet.name} recovers from cackle fever.`);
@@ -539,7 +540,7 @@ export function afflictionsAfterLongRest(campaign: Campaign, turnId: string, res
         continue;
       }
       if (entry.id === "sewer_plague") {
-        const save = characterSave(campaign, sheet, { ability: "con", dc: 11, detail: `${sheet.name}: CON save vs sewer plague after a long rest`, against: "disease", advantage: recuperated });
+        const save = characterSave(campaign, sheet, { ability: "con", dc: 11, said: saveSaid("after_rest", effectUsed("sewer_plague"), { named: true }), against: "disease", advantage: recuperated });
         const level = sheet.exhaustion ?? 0;
         if (save.success) {
           setExhaustion(campaign.id, sheet, level - 1, "sewer plague eased after a long rest");
@@ -622,7 +623,7 @@ export function afflictionStress(campaign: Campaign, turnId: string, sheetId: st
     const hurt = sheet;
     const settled = settleOnDamage(hurt.conditions, hurt.conditionMeta as ConditionMetaMap, (entry, name) => {
       const { ability, dc, advantage } = entry.saveOnDamage ?? { ability: "wis" as const, dc: 10 };
-      const save = characterSave(campaign, getSheetById(sheetId) ?? hurt, { ability, dc, advantage, detail: `${hurt.name}: ${ability.toUpperCase()} save against ${entry.spell ?? name} (hurt)` });
+      const save = characterSave(campaign, getSheetById(sheetId) ?? hurt, { ability, dc, advantage, said: saveSaid("against", entry.spell ?? name, { named: true, notes: ["hurt"] }) });
       lines.push(save.success ? `${hurt.name} is hurt and shakes off ${entry.spell ?? name}.` : `${hurt.name} is hurt but stays ${name}.`);
       return save.success;
     });
@@ -642,11 +643,11 @@ export function afflictionStress(campaign: Campaign, turnId: string, sheetId: st
   const fever = diseaseOf(campaign.id, sheet, "cackle_fever");
   if (fever && !holds(sheet, "incapacitated")) {
     const dc = fever.dc ?? 13;
-    const save = characterSave(campaign, sheet, { ability: "con", dc, detail: `${sheet.name}: CON save vs cackle fever's laughter`, against: "disease" });
+    const save = characterSave(campaign, sheet, { ability: "con", dc, said: saveSaid("vs", effectUsed("cackle_laughter"), { named: true }), against: "disease" });
     if (!save.success) {
       inLaughter = true;
       try {
-        const psychic = publicDie(campaign, sheet, "1d10", `${sheet.name}: cackle fever's mad laughter`);
+        const psychic = publicDie(campaign, sheet, "1d10", dieParts(dieSaid("cackle_mad_laughter"), sheetTarget(sheet)));
         applyPcDamage(campaign, turnId, getSheetById(sheet.id) ?? sheet, { amount: psychic, type: "psychic", reason: "cackle fever's mad laughter" });
         afflictCondition(campaign, turnId, sheet.id, "incapacitated", { rounds: 10, saveAbility: "con", saveDc: dc, source: "cackle fever" });
         lines.push(`${sheet.name} is seized by mad laughter (cackle fever, ${cause}): ${psychic} psychic damage and incapacitated for a minute, a CON save at the end of each turn ends it.`);
@@ -656,7 +657,7 @@ export function afflictionStress(campaign: Campaign, turnId: string, sheetId: st
     }
   }
   if (cause === "damage" && holds(sheet, "madness: confusion on damage")) {
-    const save = characterSave(campaign, getSheetById(sheet.id) ?? sheet, { ability: "wis", dc: 15, detail: `${sheet.name}: WIS save against madness's confusion` });
+    const save = characterSave(campaign, getSheetById(sheet.id) ?? sheet, { ability: "wis", dc: 15, said: saveSaid("against", effectUsed("madness_confusion"), { named: true }) });
     if (!save.success && afflictCondition(campaign, turnId, sheet.id, "confused", { rounds: 10, source: "long-term madness" })) {
       lines.push(`${sheet.name}'s madness takes hold: confused for 1 minute.`);
     }

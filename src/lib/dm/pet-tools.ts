@@ -6,7 +6,7 @@ import type { Campaign } from "@/lib/db/campaigns";
 import { getActiveEncounter } from "@/lib/db/encounters";
 import { getSheetById, patchSheet } from "@/lib/db/sheets";
 import { recordRoll } from "@/lib/dm/roll-record";
-import { rollAgainst } from "@/lib/roll-labels";
+import { actionParts, actionUsed, conditionUsed, foeTarget, saveSaid } from "@/lib/roll-parts";
 import type { DmTurn } from "@/lib/db/dm-turns";
 import { d20Expression, rollExpression } from "@/lib/dice";
 import { publishPersisted } from "@/lib/events";
@@ -43,6 +43,7 @@ import { petResistLine, petUnderwaterSwing } from "@/lib/dm/pet-underwater";
 import { petAttackBoard, spendMarksAgainst } from "@/lib/dm/pet-attack-board";
 import { fallFromPet, ridesPet } from "@/lib/dm/pet-mount";
 import { dismissFamiliar, pocketed } from "@/lib/dm/pet-pocket";
+import { notePetFight } from "@/lib/db/sanctuary";
 
 // The creatures bound to a character: familiars (Find Familiar, Pact of the
 // Chain), the Beast Master's companion, the Drakewarden's drake, and story
@@ -422,7 +423,7 @@ export function handlePetAttack(
     characterId: sheet.id,
     requestedBy: "dm",
     kind: "attack",
-    detail: rollAgainst(attack.name, enemy.displayName),
+    parts: actionParts(attack, foeTarget(enemy)),
     result: hitOutcome,
     attacker: { kind: "pet", id: sheet.id, name: pet.name },
     turn,
@@ -435,6 +436,8 @@ export function handlePetAttack(
   commandPet(campaign, sheet.id, pet.name);
   // What the roll used up on the target (pet-attack-board.ts).
   spendMarksAgainst(enemy);
+  // A fight it joined, kept in its player's sanctuary (src/lib/db/sanctuary.ts).
+  notePetFight({ campaignId: campaign.id, ownerSheetId: sheet.id, petName: pet.name, encounterId: encounter.id });
 
   // The enemy's real AC today: a spell or an effect on it counts, and its cover.
   const vsAc = enemyAcWithEffects(campaign.id, enemy) + board.cover;
@@ -471,7 +474,7 @@ export function handlePetAttack(
     characterId: sheet.id,
     requestedBy: "dm",
     kind: "damage",
-    detail: rollAgainst(`${attack.name}${crit ? " (CRIT)" : ""}`, enemy.displayName),
+    parts: actionParts(attack, foeTarget(enemy), crit && "crit"),
     result: damageOutcome,
     attacker: { kind: "pet", id: sheet.id, name: pet.name },
     turn,
@@ -500,6 +503,9 @@ export function handlePetAttack(
     magical,
   });
   publishEncounter(campaign.id);
+  if (applied.dead) {
+    notePetFight({ campaignId: campaign.id, ownerSheetId: sheet.id, petName: pet.name, encounterId: encounter.id, felled: { id: enemy.id, name: enemy.displayName } });
+  }
   // What the hit carries besides its damage: an imp's poison, a quasit's.
   const onHit = attack.onHit && !applied.dead
     ? landNaturalOnHit(campaign, {
@@ -507,6 +513,7 @@ export function handlePetAttack(
         attacker: { kind: "pet", sheetId: sheet.id, name: pet.name },
         holderId: null,
         attack: `${pet.name}'s ${attack.name}`,
+        used: actionUsed(attack, `${pet.name}'s ${attack.name}`),
         enemyId: enemy.id,
         onHit: attack.onHit,
       })
@@ -608,7 +615,7 @@ export function hurtPet(
   // character's is (spell-effects.ts settleOnDamage), the save its own.
   const settled = dealt > 0 && current.conditions?.length
     ? settleOnDamage(current.conditions, (current.conditionMeta ?? {}) as ConditionMetaMap, (entry, name) =>
-        Boolean(entry.saveOnDamage) && rollPetSave(campaign, null, sheet, current, { ability: entry.saveOnDamage!.ability, dc: entry.saveOnDamage!.dc, magical: Boolean(entry.spell), source: name, advantage: entry.saveOnDamage!.advantage, detail: `${current.name}: ${entry.saveOnDamage!.ability.toUpperCase()} save to end ${name}, hurt` }).success)
+        Boolean(entry.saveOnDamage) && rollPetSave(campaign, null, sheet, current, { ability: entry.saveOnDamage!.ability, dc: entry.saveOnDamage!.dc, magical: Boolean(entry.spell), said: saveSaid("end_hurt", conditionUsed(name)), advantage: entry.saveOnDamage!.advantage }).success)
     : null;
   const ended = settled?.changed ? (current.conditions ?? []).filter((name) => !settled.conditions.includes(name)) : [];
   const pets = sheet.pets.map((entry, index) => (index === at ? { ...entry, hp, ...(settled?.changed ? { conditions: settled.conditions, conditionMeta: settled.meta } : {}) } : entry));

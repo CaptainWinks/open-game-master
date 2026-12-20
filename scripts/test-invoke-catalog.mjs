@@ -76,6 +76,7 @@ const TOOL_SOURCES = [
   "src/lib/dm/ambience-tools.ts",
   "src/lib/dm/mount-tools.ts",
   "src/lib/dm/gear-tool.ts",
+  "src/lib/dm/board-secrets.ts",
   "src/lib/dm/resource-tools.ts",
   "src/lib/dm/resource-tool-defs.ts",
   "src/lib/dm/companion-tools.ts",
@@ -542,6 +543,10 @@ const FOR_A_PERSON_ONLY = {
   add_companion: ["background", "skills"],
   // The console's Kind picker; the storyteller names the kind in variant.
   cast_buff: ["kind"],
+  // A pop scare a person ticks and gives its sound. A model is shown neither:
+  // the server makes its scare from a picture and a startling sting, so the
+  // fields cost a local model's window nothing (src/lib/dm/scare-logic.ts).
+  generate_image: ["scare", "sting"],
 };
 
 // A tool that takes a declaration's parts as a list (pc_attack's attacks,
@@ -814,7 +819,15 @@ const OMITTED_ON_PURPOSE = {
   // person running the table knows it.
   take_action: ["mount", "scene", "distanceFt"],
   enemy_attack: ["advantageSource", "targetMount"],
-  request_roll: ["advantageSource"],
+  // A pet's own check (issue 1219): a person at the console rolls it as
+  // "Something else" with the pet's d20 and bonus, read off its block; the
+  // model names the pet and the server reads the block for it.
+  request_roll: ["advantageSource", "seenIn", "petName"],
+  // The light on what a check by sight looks at, where it is not the light
+  // the roller stands in (src/lib/dm/place-light.ts rollerLight). Only the
+  // model is held to naming the sense in the dark; a person at the console
+  // rules the light as they see the scene, and sets the sense to match.
+  group_check: ["seenIn"],
   // What a companion holds to is set by the class and alignment the form
   // does offer; the model alone may replace it, as a list of objects no form
   // field takes (issue 503). A hidden employer is a storyteller secret the

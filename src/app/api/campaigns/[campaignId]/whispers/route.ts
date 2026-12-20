@@ -9,9 +9,11 @@ import {
   listInboxWhispers,
   listWhispersForUser,
 } from "@/lib/db/dm-whispers";
-import { getSheetForUser, ownLivingSheet } from "@/lib/db/sheets";
+import { getSheetById, getSheetForUser, ownLivingSheet } from "@/lib/db/sheets";
+import { borrows } from "@/lib/lent-character-logic";
 import { requestDmTurn } from "@/lib/dm/loop";
 import { publishEphemeral } from "@/lib/events";
+import { requestT } from "@/lib/request-locale";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -63,30 +65,35 @@ export async function POST(
   if (isErrorResponse(context)) {
     return context;
   }
+  const t = requestT(request);
 
   const { campaign, user } = context;
   if (campaign.status !== "active") {
-    return Response.json({ error: "The adventure has not started yet." }, { status: 400 });
+    return Response.json({ error: t("The adventure has not started yet.") }, { status: 400 });
   }
 
   const raw = await request.json().catch(() => ({}));
   const parsed = playerWhisperSchema.safeParse(raw);
   if (!parsed.success) {
-    return Response.json({ error: "Invalid message." }, { status: 400 });
+    return Response.json({ error: t("Invalid message.") }, { status: 400 });
   }
 
   const named = parsed.data.characterId;
-  const sheet = named ? ownLivingSheet(campaignId, user.id, named) : getSheetForUser(campaignId, user.id);
+  // A hero this player stands in for whispers as their own does: the GM's
+  // answer comes back to whoever plays them (src/lib/dm/whispers.ts).
+  const lent = named ? getSheetById(named) : null;
+  const borrowed = lent && lent.campaignId === campaignId && borrows(lent, user.id) && lent.deathSaves?.dead !== true ? lent : null;
+  const sheet = named ? (ownLivingSheet(campaignId, user.id, named) ?? borrowed) : getSheetForUser(campaignId, user.id);
   if (named && !sheet) {
-    return Response.json({ error: "That is not one of your characters at this table." }, { status: 404 });
+    return Response.json({ error: t("That is not one of your characters at this table.") }, { status: 404 });
   }
   if (!sheet) {
-    return Response.json({ error: "You need a character to whisper to the GM." }, { status: 400 });
+    return Response.json({ error: t("You need a character to whisper to the GM.") }, { status: 400 });
   }
 
   if (countPendingPlayerWhispers(campaignId, user.id) >= PENDING_PLAYER_WHISPER_CAP) {
     return Response.json(
-      { error: "The GM has not answered your last private messages yet." },
+      { error: t("The GM has not answered your last private messages yet.") },
       { status: 429 },
     );
   }

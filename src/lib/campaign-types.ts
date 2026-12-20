@@ -1,3 +1,4 @@
+import type { DiceChoices } from "@/lib/dice/held-rolls";
 import type { NextSession } from "@/lib/dm/session-hold-logic";
 import type { CampaignKind } from "@/lib/workshop/kind";
 import { OFFER_NOTE_PREFIX } from "@/lib/dm/proposal-logic";
@@ -18,6 +19,11 @@ export type SessionUser = {
 };
 
 export type CampaignStatus = "lobby" | "active" | "ended";
+
+// How long a campaign's premise may be. The routes that take it and the
+// cover painter that reads it share the number (audit F14): the painter cut
+// at 300 of the 500 the creator took, so a premise's ending was never painted.
+export const CAMPAIGN_DESCRIPTION_MAX = 500;
 
 export const CAMPAIGN_DIFFICULTIES = ["easy", "normal", "hard", "deadly"] as const;
 export type CampaignDifficulty = (typeof CAMPAIGN_DIFFICULTIES)[number];
@@ -128,9 +134,31 @@ export const RECAP_PREFIX = "Previously: ";
 
 // The table note Begin posts. The table reads only this; the instruction
 // that asks the AI DM for the opening scene travels with it in the prompt
-// alone (src/lib/dm/prompt.ts), where the table never sees it.
+// alone (src/lib/dm/prompt.ts), where the table never sees it. The cue holds
+// the opening to where the table put the party (issue 1319): a premise that
+// started them "before the workshop in the old lighthouse" was opened inside
+// it, the keeper already having let them in, because the first move_party
+// filed the place by the only noun the premise named, "Werkstatt im alten
+// Leuchthaus", and the narration followed the place on record. No example
+// name: given one in a draft of this cue, gpt-oss-20b filed "Outside the Old
+// Mill" as the lighthouse workshop's place.
 export const ADVENTURE_BEGINS_NOTE = "The party is assembled and the adventure begins.";
-export const OPENING_SCENE_CUE = "Introduce the opening scene, set the premise, and give the party their first decision.";
+// A job the premise gives the party goes on the quest log even when the
+// arc's planner left it off (issue 1318). Said as a job the premise already
+// gives, so it does not undo "taking the job is theirs to choose" for one
+// offered in the scene.
+export const OPENING_SCENE_BASE_CUE =
+  "Introduce the opening scene, set the premise, and give the party their first decision. Open where the premise puts the party, or the current scene where the premise does not say, and take no step for them: going in, taking the job or following someone is theirs to choose. A place you file now is the spot where they stand: before a building is outside it, not inside.";
+export const OPENING_JOB_CUE = "A job the premise already gives them goes on the quest log: add it with set_quest unless the quest log already holds it.";
+export const OPENING_SCENE_CUE = `${OPENING_SCENE_BASE_CUE} ${OPENING_JOB_CUE}`;
+// The cue as the opening turn reads it. A log that already holds an open
+// quest (the arc's planner wrote the premise's job as its first thread) is
+// not asked about one: asked, gpt-oss-20b restated the planner's quest with
+// set_quest all the same and replaced its objective with lines of dots (live
+// table of 2026-12-12), and the call cost the opening a model round.
+export function openingSceneCue(logHoldsQuest: boolean): string {
+  return logHoldsQuest ? OPENING_SCENE_BASE_CUE : OPENING_SCENE_CUE;
+}
 
 // Marks the system message a halted DM turn writes. The client pairs it with
 // the message's dmTurnId to offer the lead a retry of that exact turn.
@@ -199,8 +227,13 @@ export type CampaignMember = {
   role: "owner" | "player";
   ready: boolean;
   useRealDice: boolean;
-  // Every roll waits for this player to release it (shake to roll).
+  // The player rolls some of their dice on screen (digital dice): those
+  // rolls wait for them to release.
   holdRolls: boolean;
+  // Who throws each kind of their rolls, once chosen with the dice picker
+  // (src/lib/dice/held-rolls.ts). Absent until then, and from an older host:
+  // the two flags above say it for every kind alike.
+  diceRolls?: DiceChoices;
   // Muted by the party lead: reads along, cannot act, ask or side-chat.
   muted: boolean;
   // With several characters per player, the one they are running.

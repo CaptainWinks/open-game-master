@@ -17,6 +17,7 @@
 // authored line ("extra damage on an attack, temporary hit points on a
 // check, or an ally bonus on a save") is read through it.
 
+import { effectUsed, featureParts, foeTarget, ownDieParts, saveSaid } from "@/lib/roll-parts";
 import type { Campaign } from "@/lib/db/campaigns";
 import type { DmTurn } from "@/lib/db/dm-turns";
 import { getBattleMapForEncounter } from "@/lib/db/battle-maps";
@@ -30,8 +31,7 @@ import { applyEnemyDamage, publishEncounter } from "@/lib/dm/enemy-damage";
 import { withinFeet } from "@/lib/dm/authored-saves";
 import { rollEnemySave } from "@/lib/dm/forced-save";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
-import { castersDamage, rollCard } from "@/lib/dm/roll-card";
-import { rollAgainst } from "@/lib/roll-labels";
+import { castersWordedDamage, wordedCard } from "@/lib/dm/roll-card";
 
 // `rolled`: what the die showed on the attack roll that spent it (withMoteRoll).
 export type HeldMote = { bardId: string; die: string; sides: number; rolled?: number };
@@ -56,7 +56,7 @@ export function moteOf(sheet: Pick<CharacterSheet, "conditionMeta">, spent: stri
 // when the expression did not keep it apart.
 function dieValue(campaign: Campaign, sheetId: string, outcome: RollResult | null, mote: HeldMote): number {
   const term = outcome?.terms.find((entry) => entry.kind === "dice" && entry.sides === mote.sides);
-  return term && term.kind === "dice" ? term.subtotal : rollCard(campaign, null, sheetId, "custom", "Mote of Potential", `1${mote.die}`, null).total;
+  return term && term.kind === "dice" ? term.subtotal : wordedCard(campaign, null, sheetId, "custom", ownDieParts("Mote of Potential"), `1${mote.die}`, null).total;
 }
 
 // After a saving throw that spent a mote die: its temporary hit points.
@@ -122,14 +122,14 @@ export function moteBurst(campaign: Campaign, turn: DmTurn, mote: HeldMote | nul
   for (const enemy of caught) {
     const save = rollEnemySave(campaign.id, enemy, "con", dc, {
       magical: true,
-      record: { turn, detail: `${enemy.displayName}: CON save against the mote's burst` },
+      record: { turn, save: saveSaid("against", effectUsed("motes_burst")) },
     });
     if (save.success) {
       lines.push(`${enemy.displayName} shrugs it off (CON ${save.total} vs DC ${dc})`);
       continue;
     }
     // The mote is the bard's: the burst is theirs.
-    amount ??= castersDamage(campaign, turn, bard, rollAgainst("Mote of Potential", enemy.displayName), "Mote of Potential", enemy.displayName, { dice: `1${mote.die}`, type: "thunder" }).total;
+    amount ??= castersWordedDamage(campaign, turn, bard, featureParts("Mote of Potential", foeTarget(enemy)), "Mote of Potential", { dice: `1${mote.die}`, type: "thunder" }).total;
     const dealt = Math.max(1, amount);
     applyEnemyDamage(campaign, turn, encounter, getEnemy(enemy.id) ?? enemy, dealt, sheets, sheetsById, "thunder", { magical: true });
     lines.push(`${enemy.displayName} takes ${dealt} thunder damage`);

@@ -2,9 +2,11 @@
 
 import { Check, Loader2, X, Zap } from "lucide-react";
 import { useRef, useState } from "react";
-import { registerOutput, releaseOutput } from "@/lib/audio-devices";
+import { playSampleClip, sampleFailureText, type SampleClip } from "@/lib/sample-clip";
+import type { SampleFailure } from "@/lib/sample-clip-logic";
 import { ui } from "@/lib/ui";
 import { PageSection } from "@/components/PageShell";
+import { BuiltinKokoro } from "@/app/admin/BuiltinKokoro";
 import { BuiltinSpeechCard } from "@/app/admin/BuiltinSpeechCard";
 import { ModelChoiceField } from "@/app/admin/ModelChoice";
 import { blanks, SPEECH_MODELS, fromEnv } from "@/app/admin/model-blanks";
@@ -20,6 +22,7 @@ import {
   inheritedHint,
 } from "@/app/admin/AdminSettingsFields";
 import { useT } from "@/lib/locale";
+import { hostOffers, useCapabilities } from "@/lib/use-capabilities";
 
 // Narration and speech-to-text. Named "Speech" so it is not confused with the
 // Voice chat section, which is a different feature.
@@ -72,20 +75,23 @@ export function AdminSpeechSection({
   onApiKey: (value: string) => void;
 }) {
   const t = useT();
+  const offersBuiltin = hostOffers(useCapabilities(), "builtinKokoro");
   const BLANK = blanks(t);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<TestResult | null>(null);
+  // The server spoke the line but this page could not play it.
+  const [playback, setPlayback] = useState<SampleFailure | null>(null);
   // The paid dictation fallback is drawn once opened, so its picker does not
   // ask OpenAI with the saved key for an admin who never uses it.
   const [openAiDictation, setOpenAiDictation] = useState(false);
   // What the narration server listed last, which says whether a blank model
   // runs its only one.
   const [narrationListing, setNarrationListing] = useState<ModelChoices | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const sampleRef = useRef<SampleClip | null>(null);
 
   // What "Auto" means on this server right now.
   const envProvider: Exclude<Provider, ""> =
-    env.ttsProvider === "openai" || env.ttsProvider === "off" ? env.ttsProvider : "kokoro";
+    env.ttsProvider === "builtin" || env.ttsProvider === "openai" || env.ttsProvider === "off" ? env.ttsProvider : "kokoro";
   const provider = speech.ttsProvider || envProvider;
   const set = (patch: Partial<Speech>) => {
     setResult(null);
@@ -109,7 +115,9 @@ export function AdminSpeechSection({
   async function test() {
     setTesting(true);
     setResult(null);
-    audioRef.current?.pause();
+    setPlayback(null);
+    sampleRef.current?.stop();
+    sampleRef.current = null;
     try {
       const response = await fetch("/api/admin/tts-test", {
         method: "POST",
@@ -124,16 +132,12 @@ export function AdminSpeechSection({
         }),
       });
       const data = (await response.json().catch(() => null)) as TestResult | null;
-      setResult(data ?? { ok: false, error: t("The test request failed without an answer.") });
       if (data?.ok && data.audio) {
-        if (audioRef.current) {
-          releaseOutput(audioRef.current);
-        }
-        const audio = registerOutput(new Audio(data.audio));
-        audioRef.current = audio;
-        audio.onended = () => releaseOutput(audio);
-        void audio.play().catch(() => {});
+        const played = await playSampleClip(data.audio);
+        sampleRef.current = played.clip;
+        setPlayback(played.failure);
       }
+      setResult(data ?? { ok: false, error: t("The test request failed without an answer.") });
     } catch {
       setResult({ ok: false, error: t("Could not reach this server.") });
     } finally {
@@ -156,7 +160,7 @@ export function AdminSpeechSection({
             {
               value: "",
               label: t("Auto ({kind})", {
-                kind:
+                kind: envProvider === "builtin" ? t("Built-in Kokoro") :
                   envProvider === "openai"
                     ? t("OpenAI-compatible")
                     : envProvider === "off"
@@ -164,6 +168,7 @@ export function AdminSpeechSection({
                       : t("Kokoro"),
               }),
             },
+            ...(offersBuiltin || speech.ttsProvider === "builtin" ? [{ value: "builtin" as const, label: t("Built-in Kokoro (English)") }] : []),
             { value: "kokoro", label: t("Kokoro-FastAPI (local)") },
             { value: "openai", label: t("OpenAI-compatible server") },
             { value: "off", label: t("Off: no narration on this server") },
@@ -231,6 +236,7 @@ export function AdminSpeechSection({
           <Field
             label={t("Default voice")}
             hint={
+              provider === "builtin" ? t("An English Kokoro voice or blend. Unknown voices use Heart.") :
               provider === "openai"
                 ? t("Used for the test, and whenever a campaign asks for a voice this server does not have. Blank = {blank}.", { blank: official ? t("alloy") : t("the first voice the server lists") })
                 : t("Used for the test. Blank = af_heart. Campaigns pick their own from the server's list, or type one.")
@@ -246,6 +252,7 @@ export function AdminSpeechSection({
           </Field>
         )}
       </div>
+      {provider === "builtin" ? <BuiltinKokoro /> : null}
       {narrationNeedsModel ? (
         <p role="status" className="mt-3 text-xs text-amber-300" data-needs-model>
           {t("No narration model is picked, so nothing is read aloud until you pick one.")}
@@ -254,6 +261,7 @@ export function AdminSpeechSection({
       <p className="mt-3 text-xs leading-5 text-stone-400">
         {provider === "off"
           ? t("No passage is read aloud and no text is sent anywhere. Campaigns that have Narration on are told it is off here.")
+          : provider === "builtin" ? t("Narration runs on this host's CPU. No passage text is sent to a speech service.")
           : provider === "kokoro"
             ? t("Each passage is sent as text to the Kokoro server at {host} and comes back as audio. It is not sent to the text model's server or anywhere else.", { host: host(kokoroAt) })
             : t("Each passage is sent as text to {host} and comes back as audio{billed}. It is not sent to the text model's server or anywhere else.", { host: host(openaiAt), billed: official ? t(", billed to the API key") : "" })}
@@ -281,7 +289,13 @@ export function AdminSpeechSection({
                 ? t(" The server lists {count} voices for campaigns to pick from.", { count: result.voices })
                 : t(" The server lists no voices of its own, so campaigns type one.")}
             </p>
-          ) : result ? (
+          ) : null}
+          {result?.ok && playback ? (
+            <p role="alert" className="motion-shake mt-2 flex items-start gap-1 text-sm text-red-400" data-sample-unheard>
+              <X className="mt-0.5 size-4 shrink-0" /> {sampleFailureText(t, playback)}
+            </p>
+          ) : null}
+          {result && !result.ok ? (
             <p role="alert" className="motion-shake mt-2 flex items-start gap-1 text-sm text-red-400">
               <X className="mt-0.5 size-4 shrink-0" /> {result.error || t("The speech server did not answer.")}
             </p>

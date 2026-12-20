@@ -6,6 +6,7 @@ import {
   getEnemy,
   insertEnemy,
   listEnemies,
+  patchEnemyConditions,
   patchEnemyHp,
   renameEnemy,
   saveEncounter,
@@ -30,7 +31,8 @@ import { publishEncounter } from "@/lib/dm/enemy-damage";
 import { publishBattleMapUpdate } from "@/lib/dm/map-tools";
 import type { SettingRef } from "@/lib/worlds/preset";
 import type { CharacterSheet } from "@/lib/schemas/sheet";
-import { dmRoll } from "@/lib/dm/roll-card";
+import { wordedDmRoll } from "@/lib/dm/roll-card";
+import { initiativeParts, nameTarget } from "@/lib/roll-parts";
 import { argumentsRefusal, type ToolResult } from "@/lib/dm/tool-errors";
 import { textKey } from "@/lib/language/text-logic";
 import { fieldSheetFoes, sheetFoesByName, type SheetFoe, type SheetFoeEntry } from "@/lib/dm/sheet-foes";
@@ -41,6 +43,7 @@ import { initLegendaryPools } from "@/lib/dm/legendary-tools";
 import { isDefeated } from "@/lib/dm/knockout";
 import { linkPairs, mountSizeProblem, onOwnToken, takingOwnTurn } from "@/lib/dm/enemy-riders";
 import { latestAppearance, lastAppearanceOfNpc } from "@/lib/db/foe-history";
+import { paintFightingCast } from "@/lib/dm/fight-portraits";
 
 // Enemy spawning shared by start_encounter and the mid-combat add_enemies
 // tool, so reinforcements and summons are real server-tracked combatants
@@ -69,6 +72,10 @@ export const enemyRequestSchema = z.object({
   // no turn of its own. Anything but a plain yes is the default, a mount that
   // acts as it wishes.
   controlled: z.preprocess((value) => (value === true || value === "true" ? true : undefined), z.boolean().optional()),
+  // Lurking unseen: its token goes down hidden, so the table is never shown
+  // it before the GM reveals it (board-secrets.ts). Hiding it after the
+  // spawn was too late: the fight had already named it to every seat.
+  hidden: z.preprocess((value) => (value === true || value === "true" ? true : undefined), z.boolean().optional()),
 });
 export type EnemyRequest = z.infer<typeof enemyRequestSchema>;
 
@@ -92,11 +99,16 @@ export type ResolvedEnemyRequest = {
   // An SRD race id and a gender for the face, "" or absent for unspecified.
   race?: string;
   gender?: Gender;
+  // Come back from a fight where the table saw what it really is
+  // (reveal_enemy): it arrives without its disguise.
+  revealed?: true;
   // The entry this creature carries as its mount (issue 1055): made as a row
   // of its own beside its rider's, which is linked to it once both exist.
   carries?: ResolvedEnemyRequest;
   // That rider steers it: a controlled mount, with no turn of its own.
   led?: true;
+  // Its token goes down hidden from the players (enemyRequestSchema).
+  hidden?: true;
 };
 
 // The rider whose initiative each row takes, by index: a controlled mount
@@ -140,11 +152,13 @@ export function groupInitiatives(campaignId: string, rows: ResolvedEnemyRequest[
       return held;
     }
     const size = entry.group === undefined ? 1 : rows.filter((row) => row.group === entry.group).length;
-    const label = size > 1 ? `${entry.name} (${size}): initiative` : `${names[index]}: initiative`;
+    // A group is named as its kind is, with how many roll as one; a creature
+    // alone by the name it will fight under. Neither has an id yet.
+    const said = size > 1 ? initiativeParts(nameTarget("enemy", entry.name), size) : initiativeParts(nameTarget("enemy", names[index]));
     // One roll for the whole group, so a face forced on any of them is the
     // group's (src/lib/dice-script-logic.ts).
     const who = entry.group === undefined ? names[index] : names.filter((_, at) => rows[at].group === entry.group);
-    const total = dmRoll(campaignId, null, "initiative", label, d20Expression(entry.stats.dexMod), { roller: "enemy", kind: "initiative", who }).total;
+    const total = wordedDmRoll(campaignId, null, "initiative", said, d20Expression(entry.stats.dexMod), { roller: "enemy", kind: "initiative", who }).total;
     if (entry.group !== undefined) {
       rolled.set(entry.group, total);
     }
@@ -175,7 +189,7 @@ export function resolveEnemyRequests(
   // identical creatures), one size larger than its rider at least.
   const trouble: { size: string | null; unknown: string | null } = { size: null, unknown: null };
   const field = (rider: ResolvedEnemyRequest, request: EnemyRequest, group: number) => {
-    resolved.push(rider);
+    resolved.push(request.hidden ? { ...rider, hidden: true } : rider);
     if (!request.mount) {
       return;
     }
@@ -189,7 +203,8 @@ export function resolveEnemyRequests(
     resolved.push({ slug: block.slug, name, stats: block.stats, group: requests.length + group, carries: rider, ...(request.controlled ? { led: true as const } : {}) });
   };
   const authorList = Array.isArray(authors) ? authors : authors ? [authors] : [];
-  const cast = campaignId ? listNpcs(campaignId).filter((npc) => npc.statBlock) : [];
+  const everyone = campaignId ? listNpcs(campaignId) : [];
+  const cast = everyone.filter((npc) => npc.statBlock);
   // A companion who left the party and comes back against it, or one that
   // turned on it, fights as themselves: once, whatever the count.
   const sheetFoes = campaignId ? sheetFoesByName(campaignId) : new Map<string, SheetFoeEntry>();
@@ -251,6 +266,35 @@ export function resolveEnemyRequests(
       continue;
     }
     const look = toldLook(request);
+    // One enemy fielded under a Cast member's own name is that person, stat
+    // block in the Cast or not. The AI GM's set_npc writes no stat block, so
+    // the villain it registered and then fielded as {monster:"cultist",
+    // name:"Sister Anne"} was a stranger to her own Cast record: no face of
+    // hers in the fight. Her look is the Cast's from then on, as it is for
+    // one with a stat block (toldLook). A count above one is a group under a
+    // shared label, never one person.
+    const named = campaignId && count === 1 ? castMemberNamed(everyone, request.name ?? request.monster) : null;
+    // Where they were last seen fighting. One who died there is not brought
+    // back by a name: a creature under a dead person's name is a creature
+    // of its own, as it was before names linked anybody (a fight a name
+    // used to start is never refused for it).
+    const last = named && campaignId ? lastAppearanceOfNpc(campaignId, named.id) : null;
+    const lastRow = last ? (latestAppearance(last.id) ?? last) : null;
+    if (named && lastRow?.status !== "dead") {
+      // One person, as above: once in a call, and back from their last
+      // fight as it left them (so one already standing here is refused as
+      // a Cast member with a stat block is, foe-return.ts).
+      if (!resolved.some((entry) => entry.npcId === named.id)) {
+        field({
+          slug: match?.slug ?? "custom",
+          name: displayName,
+          stats,
+          npcId: named.id,
+          ...(lastRow ? { returning: lastRow.id } : {}),
+        }, request, group);
+      }
+      continue;
+    }
     for (let index = 0; index < count; index += 1) {
       field({ slug: match?.slug ?? "custom", name: displayName, stats, group, ...look }, request, group);
     }
@@ -262,6 +306,20 @@ export function resolveEnemyRequests(
     return { badMount: trouble.size };
   }
   return { resolved };
+}
+
+// The Cast member an enemy's name is, or null. A person put away (archived)
+// is not brought back by a name alone, a companion's own row fights as its
+// sheet (sheet-foes.ts), and a name two of them answer to (one by name, one
+// by an alias) is nobody's.
+function castMemberNamed<Member extends { id: string; name: string; aliases: string[]; archived: boolean; companionSheetId: string }>(cast: readonly Member[], name: string): Member | null {
+  const wanted = textKey(name);
+  if (!wanted) {
+    return null;
+  }
+  const matches = cast.filter((npc) => !npc.archived && !npc.companionSheetId && (textKey(npc.name) === wanted || npc.aliases.some((alias) => textKey(alias) === wanted)));
+  const [only, ...others] = matches;
+  return only && !others.length ? only : null;
 }
 
 // A creature from an earlier fight, fighting as that row had it: its block,
@@ -279,7 +337,28 @@ function carriedEntry(row: EncounterEnemy): ResolvedEnemyRequest {
     ...(row.npcId ? { npcId: row.npcId } : {}),
     ...(row.race ? { race: row.race } : {}),
     ...(gender ? { gender } : {}),
+    ...(row.revealed ? { revealed: true as const } : {}),
   };
+}
+
+// What a spawn's result says of one that went down hidden: the model's
+// words are its own (the table's events are kept from naming it, the
+// narration is not), so it is told to keep the creature out of them, and
+// how it comes out (board-secrets.ts). Said here, where a hidden foe is,
+// rather than on the field, which every call carries.
+export const UNSEEN_SPAWN_NOTE = "Hidden from the players: off their board and order. Do not name it until it is shown: its attack gives it away, a check_notice against it can spot it, or clear_condition hidden.";
+
+// Foes that came in hidden hold the hidden condition (the Hide action's,
+// combat-actions.ts): the rules read them as unseen (advantage on the first
+// swing) and their own attack gives them away (enemy-attack.ts), which puts
+// the figure on the players' board (src/lib/db/hide-watch.ts). Written
+// before their tokens are, which go down hidden themselves.
+export function enterHidden(enemies: readonly EncounterEnemy[], ids: ReadonlySet<string>) {
+  for (const enemy of enemies) {
+    if (ids.has(enemy.id) && !enemy.conditions.some((entry) => entry.trim().toLowerCase() === "hidden")) {
+      patchEnemyConditions(enemy.id, [...enemy.conditions, "hidden"]);
+    }
+  }
 }
 
 type ToolDef = {
@@ -323,6 +402,7 @@ export const addEnemiesTool: ToolDef = {
               gender: { type: "string", enum: [...GENDERS] },
               mount: { type: "string" },
               controlled: { type: "boolean" },
+              hidden: { type: "boolean" },
             },
             required: ["monster"],
           },
@@ -450,9 +530,9 @@ export function handleAddEnemies(
 
   // A creature that fled this same fight takes the field again on its own
   // row; the rest arrive on rows of their own.
-  const rejoining = rows.flatMap((_entry, index) => {
+  const rejoining = rows.flatMap((entry, index) => {
     const carry = arrivals.carries[index];
-    return carry?.rejoin ? [{ id: carry.rejoin, carry }] : [];
+    return carry?.rejoin ? [{ id: carry.rejoin, carry, hidden: entry.hidden }] : [];
   });
   const arriving = rows.flatMap((entry, index) => (arrivals.carries[index]?.rejoin ? [] : [{ entry, carry: arrivals.carries[index] }]));
   // Numbered with the enemies already in the fight, as one run per kind
@@ -503,6 +583,7 @@ export function handleAddEnemies(
       ...(arrival.entry.npcId ? { npcId: arrival.entry.npcId } : {}),
       race: arrival.entry.race,
       gender: arrival.entry.gender,
+      revealed: arrival.entry.revealed,
       ...(arrival.carry ? { arrives: arrival.carry.arrives } : {}),
     }),
   );
@@ -536,6 +617,12 @@ export function handleAddEnemies(
     encounter.turnIndex = spliced.turnIndex;
   }
   saveEncounter(encounter);
+  // Those asked for unseen go down hidden (enemyRequestSchema hidden).
+  const unseenIds = new Set([
+    ...made.flatMap((enemy, index) => (arriving[index].entry.hidden ? [enemy.id] : [])),
+    ...rejoining.flatMap((entry) => (entry.hidden ? [entry.id] : [])),
+  ]);
+  enterHidden([...inserted, ...back], unseenIds);
 
   // Tokens: cluster near existing enemies, or enter far from the party.
   const map = getBattleMapForEncounter(encounter.id);
@@ -573,6 +660,7 @@ export function handleAddEnemies(
           name: enemy.displayName,
           x: spot.x,
           y: spot.y,
+          hidden: unseenIds.has(enemy.id),
         });
       }
     });
@@ -580,6 +668,8 @@ export function handleAddEnemies(
   }
   const fielded = foes.length ? fieldSheetFoes(campaign, foes) : [];
   publishEncounter(campaign.id);
+  // A Cast member arrived with no face is painted one (fight-portraits.ts).
+  paintFightingCast(campaign, inserted);
 
   return {
     ok: true,
@@ -592,6 +682,7 @@ export function handleAddEnemies(
           ac: enemy.ac,
           hp: `${enemy.currentHp}/${enemy.maxHp}`,
           ...(carry ? { returning: carry.line } : {}),
+          ...(unseenIds.has(enemy.id) ? { hidden: UNSEEN_SPAWN_NOTE } : {}),
           ...pairLine(inserted, enemy),
         };
       }),

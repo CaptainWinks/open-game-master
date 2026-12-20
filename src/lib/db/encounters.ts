@@ -13,6 +13,7 @@ import { endUnsensed } from "@/lib/dm/ar-ws-senses-logic";
 import { endedByRegain } from "@/lib/dm/condition-logic";
 import { noteDominationShift } from "@/lib/db/side-watch";
 import { noteGrounding } from "@/lib/db/flight-watch";
+import { noteHiding } from "@/lib/db/hide-watch";
 import { noteCreatureIncapacity, noteFallUnconscious } from "@/lib/db/incapacity-watch";
 import { publishPersisted } from "@/lib/events";
 import { isKnockedOut } from "@/lib/dm/knockout";
@@ -137,6 +138,10 @@ export type Encounter = {
   // (src/lib/dm/foe-return.ts, issue #667). Null while it runs, and on a
   // fight that ended before it was kept.
   endedInstant: number | null;
+  // When the turn under way began, in ms (saveEncounter keeps it): what a
+  // turn timer counts from. Absent on a fight no save has touched since the
+  // column came.
+  turnSince?: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -177,6 +182,12 @@ export type EncounterEnemy = {
   // src/lib/actor-sex-logic.ts foeLook; a Cast NPC's are the Cast's.
   race?: string;
   gender?: Gender;
+  // The table has seen what this creature really is (reveal_enemy,
+  // src/lib/dm/reveal-tools.ts): in a genre that draws a disguised monster
+  // as a person, its token is the creature it fights as from here on. Kept
+  // on the row, so a new name, damage and a later fight do not put the mask
+  // back. Absent while the disguise holds.
+  revealed?: true;
   // The enemy row this one rides, as its mount (issue 1055): the pair stands
   // on this rider's token and the mount's own turn moves it
   // (src/lib/dm/enemy-riders.ts). Empty on foot.
@@ -220,6 +231,7 @@ type EncounterRow = {
   legendary_json: string | null;
   summary_json: string | null;
   ended_instant?: number | null;
+  turn_since?: number | null;
   created_at: string;
   updated_at: string;
 };
@@ -246,6 +258,7 @@ type EnemyRow = {
   carried_from?: string | null;
   race?: string | null;
   gender?: string | null;
+  revealed?: number | null;
   rides_enemy_id?: string | null;
   led_by_enemy_id?: string | null;
   created_at: string;
@@ -321,6 +334,7 @@ function mapEncounter(row: EncounterRow): Encounter {
     summary: row.summary,
     summaryCard: parseJson<EncounterSummary | null>(row.summary_json ?? "null", null),
     endedInstant: typeof row.ended_instant === "number" ? row.ended_instant : null,
+    ...(typeof row.turn_since === "number" ? { turnSince: row.turn_since } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -367,6 +381,7 @@ function mapEnemy(row: EnemyRow): EncounterEnemy {
     ...(row.carried_from ? { carriedFrom: row.carried_from } : {}),
     ...(row.race ? { race: row.race } : {}),
     ...(storedGender(row.gender) ? { gender: storedGender(row.gender) } : {}),
+    ...(row.revealed ? { revealed: true as const } : {}),
     ...(row.rides_enemy_id ? { ridesEnemyId: row.rides_enemy_id, ...pairSizeOf(row.rides_enemy_id) } : {}),
     ...(row.led_by_enemy_id === SLOT_OWED ? { slotOwed: true as const } : row.led_by_enemy_id ? { ledBy: row.led_by_enemy_id } : {}),
     createdAt: row.created_at,
@@ -476,14 +491,28 @@ export function getActiveBoard(campaignId: string): Encounter | null {
   return getActiveEncounter(campaignId) ?? getActiveScene(campaignId);
 }
 
+// The turn a turn timer runs for: the turn under way, and the enemies' pass
+// held before it as a turn of its own (enemies-due.ts), so the player's time
+// starts when the GM hands the turn on, not while the monsters act. Empty
+// while the order is still collected.
+export function timedTurnKey(encounter: Pick<Encounter, "round" | "order" | "turnIndex" | "orderReady" | "legendary">): string {
+  if (!encounter.orderReady) {
+    return "";
+  }
+  return `${turnKey(encounter)}${encounter.legendary.due?.length ? ":enemies" : ""}`;
+}
+
 export function saveEncounter(encounter: Encounter) {
   // The fight as the GM turn found it, kept for its revert (issue 685).
   keepRow("encounters", encounter.id);
+  const key = timedTurnKey(encounter);
   getDatabase()
     .prepare(
       `UPDATE encounters SET status = ?, round = ?, turn_index = ?, order_ready = ?,
        order_json = ?, waiting_seq = ?, turn_budget_json = ?, surprised_ids_json = ?,
-       reactions_used_json = ?, ammo_spent_json = ?, legendary_json = ?, outcome = ?, updated_at = ? WHERE id = ?`,
+       reactions_used_json = ?, ammo_spent_json = ?, legendary_json = ?, outcome = ?, updated_at = ?,
+       turn_since = CASE WHEN turn_key IS ? AND turn_since IS NOT NULL THEN turn_since ELSE ? END,
+       turn_key = ? WHERE id = ?`,
     )
     .run(
       encounter.status,
@@ -499,6 +528,9 @@ export function saveEncounter(encounter: Encounter) {
       JSON.stringify(encounter.legendary),
       encounter.outcome,
       nowIso(),
+      key,
+      Date.now(),
+      key,
       encounter.id,
     );
 }
@@ -560,6 +592,8 @@ export function insertEnemy(input: {
   // it; a Cast NPC's look is the Cast's, read live, so theirs stays "".
   race?: string;
   gender?: Gender;
+  // Already seen for what it is in an earlier fight (reveal_enemy).
+  revealed?: boolean;
   // A creature come back from an earlier fight as it left them
   // (src/lib/dm/foe-return.ts): its hit points, its conditions, the XP the
   // earlier fight did not already pay, and the row it came from. Absent, it
@@ -586,8 +620,8 @@ export function insertEnemy(input: {
       `INSERT INTO encounter_enemies (
         id, encounter_id, campaign_id, slug, display_name, max_hp, current_hp,
         ac, initiative, status, cr, xp, stat_json, conditions_json, condition_meta_json,
-        npc_id, carried_from, race, gender, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'alive', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        npc_id, carried_from, race, gender, revealed, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'alive', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -608,6 +642,7 @@ export function insertEnemy(input: {
       arrives?.carriedFrom ?? "",
       input.race ?? "",
       input.gender || (input.npcId ? "" : pickedGender(id)),
+      input.revealed ? 1 : 0,
       now,
       now,
     );
@@ -812,6 +847,9 @@ export function patchEnemyConditions(
   noteDominationShift(after?.campaignId ?? before?.campaignId ?? "", before, after);
   // A flyer knocked prone or held to a speed of 0 falls (flight-watch.ts).
   noteGrounding(after?.campaignId ?? before?.campaignId ?? "", before, after);
+  // A creature that hid leaves the players' board; one found or striking
+  // from hiding is on it again (hide-watch.ts).
+  noteHiding(enemyId, before?.conditions, after?.conditions);
   // Taken out of action by whatever wrote it: its concentration and grapples
   // end (incapacity-watch.ts).
   noteCreatureIncapacity(enemyId, before, after);
@@ -835,6 +873,15 @@ export function setEnemyLook(enemyId: string, look: { gender?: Gender; race?: st
   getDatabase()
     .prepare(`UPDATE encounter_enemies SET gender = COALESCE(?, gender), race = COALESCE(?, race), updated_at = ? WHERE id = ?`)
     .run(look.gender ?? null, look.race ?? null, nowIso(), enemyId);
+}
+
+// Whether the table has seen what a disguised creature really is
+// (reveal_enemy, src/lib/dm/reveal-tools.ts); false puts the mask back.
+export function setEnemyRevealed(enemyId: string, revealed: boolean) {
+  keepRow("encounter_enemies", enemyId);
+  getDatabase()
+    .prepare(`UPDATE encounter_enemies SET revealed = ?, updated_at = ? WHERE id = ?`)
+    .run(revealed ? 1 : 0, nowIso(), enemyId);
 }
 
 // Puts this enemy on a mount, another row of its fight, or takes it off

@@ -16,6 +16,7 @@ const CreateCampaignDialog = lazy(() =>
   import("@/app/CreateCampaignDialog").then((module) => ({ default: module.CreateCampaignDialog })),
 );
 import { AccountMenu, AppBrand, AppHomeButton } from "@/components/AccountMenu";
+import { CommunityIcons } from "@/components/CommunityLinks";
 import { DeletionBanner } from "@/components/DeletionBanner";
 import { NotificationBell } from "@/components/NotificationBell";
 import { HowToPlayDialog } from "@/components/HowToPlayDialog";
@@ -238,6 +239,7 @@ export function Dashboard({ user, onLogout }: { user: SessionUser; onLogout: () 
               <span className="ts-wordmark">Open Game Master</span>
             </AppBrand>
             <div className="ts-cluster">
+              <CommunityIcons />
               <AppHomeButton />
               <NotificationBell />
               <Tooltip content={t("What this app is and how a table works")} side="bottom">
@@ -306,8 +308,8 @@ export function Dashboard({ user, onLogout }: { user: SessionUser; onLogout: () 
         </section>
 
         <Suspense fallback={null}>
-          {createSeen ? <CreateCampaignDialog open={createOpen} onOpenChange={closesToApp(setCreateOpen)} onCreated={onCreated} /> : null}
-          {soloSeen ? <CreateCampaignDialog solo open={soloOpen} onOpenChange={closesToApp(setSoloOpen)} onCreated={onCreated} /> : null}
+          {createSeen ? <CreateCampaignDialog isAdmin={user.isAdmin} open={createOpen} onOpenChange={closesToApp(setCreateOpen)} onCreated={onCreated} /> : null}
+          {soloSeen ? <CreateCampaignDialog solo isAdmin={user.isAdmin} open={soloOpen} onOpenChange={closesToApp(setSoloOpen)} onCreated={onCreated} /> : null}
         </Suspense>
         <StarterDialog open={starterOpen} onOpenChange={closesToApp(setStarterOpen)} onCreated={onCreated} />
         <HowToPlayDialog open={howToOpen} onOpenChange={setHowToOpen} />

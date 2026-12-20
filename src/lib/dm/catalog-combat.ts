@@ -73,11 +73,17 @@ export const COMBAT_ADJUDICATIONS: CatalogEntry[] = [
         kind: "longtext",
         required: true,
         placeholder: "goblin x4\nhobgoblin",
-        help: "One per line, name or SRD slug, optional xN for a count. Stat blocks come from the content pack. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2). A humanoid's race and gender pick their face (bandit race elf gender female x4). A mount comes in as an enemy of its own under its rider (goblin riding wolf x3): it takes its own turn and its move carries them both. A mount its rider steers takes no turn and makes no attacks (knight riding warhorse controlled).",
-        // An older host reads "race elf" as part of the monster's name.
+        help: "One per line, name or SRD slug, optional xN for a count. Stat blocks come from the content pack. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2). A humanoid's race and gender pick their face (bandit race elf gender female x4). A mount comes in as an enemy of its own under its rider (goblin riding wolf x3): it takes its own turn and its move carries them both. A mount its rider steers takes no turn and makes no attacks (knight riding warhorse controlled). End a line with hidden to keep them off the players' map until you reveal them (goblin x2 hidden).",
+        // An older host reads "hidden" as part of the monster's name, and
+        // one older still reads "race elf" so too: each form keeps the gate
+        // below it (fieldForHost).
         host: {
-          feature: "npcRace",
-          older: { label: "Enemies", help: "One per line, name or SRD slug, optional xN for a count. Stat blocks come from the content pack. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2)." },
+          feature: "mapSecrets",
+          older: {
+            label: "Enemies",
+            help: "One per line, name or SRD slug, optional xN for a count. Stat blocks come from the content pack. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2). A humanoid's race and gender pick their face (bandit race elf gender female x4). A mount comes in as an enemy of its own under its rider (goblin riding wolf x3): it takes its own turn and its move carries them both. A mount its rider steers takes no turn and makes no attacks (knight riding warhorse controlled).",
+            host: { feature: "npcRace", older: { label: "Enemies", help: "One per line, name or SRD slug, optional xN for a count. Stat blocks come from the content pack. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2)." } },
+          },
         },
       },
       { name: "summary", label: "Opening", kind: "text" },
@@ -182,10 +188,14 @@ export const COMBAT_ADJUDICATIONS: CatalogEntry[] = [
         kind: "longtext",
         required: true,
         placeholder: "wolf x2",
-        help: "One per line, name or SRD slug, optional xN for a count. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2). A humanoid's race and gender pick their face (bandit race elf gender female x4). A mount comes in as an enemy of its own under its rider (goblin riding wolf x3): it takes its own turn and its move carries them both. A mount its rider steers takes no turn and makes no attacks (knight riding warhorse controlled).",
+        help: "One per line, name or SRD slug, optional xN for a count. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2). A humanoid's race and gender pick their face (bandit race elf gender female x4). A mount comes in as an enemy of its own under its rider (goblin riding wolf x3): it takes its own turn and its move carries them both. A mount its rider steers takes no turn and makes no attacks (knight riding warhorse controlled). End a line with hidden to keep them off the players' map until you reveal them (goblin x2 hidden).",
         host: {
-          feature: "npcRace",
-          older: { label: "Enemies", help: "One per line, name or SRD slug, optional xN for a count. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2)." },
+          feature: "mapSecrets",
+          older: {
+            label: "Enemies",
+            help: "One per line, name or SRD slug, optional xN for a count. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2). A humanoid's race and gender pick their face (bandit race elf gender female x4). A mount comes in as an enemy of its own under its rider (goblin riding wolf x3): it takes its own turn and its move carries them both. A mount its rider steers takes no turn and makes no attacks (knight riding warhorse controlled).",
+            host: { feature: "npcRace", older: { label: "Enemies", help: "One per line, name or SRD slug, optional xN for a count. A foe of your own making takes its challenge rating (Sludge Wraith cr 2), a renamed one its name (bandit as Raider). A foe still about from the last fight comes back as it was left when named as the tracker showed it (Raider 2)." } },
+          },
         },
       },
       REASON,
@@ -202,7 +212,7 @@ export const COMBAT_ADJUDICATIONS: CatalogEntry[] = [
       { name: "targetEnemyId", label: "Target", kind: "enemy", required: true },
       { name: "weapon", label: "Weapon", kind: "text", help: "From their equipment. Blank uses the best weapon they carry." },
       { name: "improvised", label: "Improvised weapon", kind: "boolean", help: "An object they picked up that is no weapon on their sheet (a chair, a bottle), named in Weapon." },
-      { name: "spell", label: "Attack spell", kind: "text", help: "An attack-roll spell instead of a weapon, such as Fire Bolt. It takes the whole action." },
+      { name: "spell", label: "Attack spell", kind: "text", help: "An attack-roll spell instead of a weapon, such as Fire Bolt. It takes the whole action. A spell cast through a weapon, such as Booming Blade, swings the weapon above." },
       { name: "damage", label: "Spell damage", kind: "dice", placeholder: "1d10", help: "Only for a spell the content pack does not know." },
       damageTypeField("damageType", "Spell damage type"),
       { name: "level", label: "Spell slot level", kind: "number", min: 1, max: 9, help: "An attack spell of 1st level or higher: the slot cast from. Empty uses the spell's own level." },
@@ -398,6 +408,17 @@ export const COMBAT_ADJUDICATIONS: CatalogEntry[] = [
       { name: "enemyId", label: "Enemy", kind: "enemy", required: true },
       { name: "teleport", label: "Teleports away", kind: "boolean", help: "Misty Step, Dimension Door, a trait that teleports it: nobody gets an opportunity attack as it goes." },
       REASON,
+    ],
+  },
+  {
+    name: "reveal_enemy",
+    label: "Reveal a disguised enemy",
+    category: "combat",
+    summary: "The table sees what a disguised enemy really is: its token becomes the creature it fights as.",
+    needsEncounter: true,
+    fields: [
+      { name: "enemyId", label: "Enemy", kind: "enemy", required: true },
+      { name: "disguised", label: "Put its disguise back", kind: "boolean", help: "Undoes a reveal: it changed back, or the wrong enemy was picked. Unticked reveals it." },
     ],
   },
   {

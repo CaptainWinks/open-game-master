@@ -8,6 +8,7 @@
 import { workshopClassName } from "@/lib/classes/workshop-registry";
 import { contentName } from "@/lib/content/names";
 import type { Locale } from "@/lib/messages-logic";
+import { translate } from "@/lib/i18n/translate";
 
 export type ClassWordsSource = {
   class: string;
@@ -82,7 +83,14 @@ export function classDisplayNameFor(id: string, locale: Locale = "en"): string {
       return official;
     }
   }
-  return idAsName(id);
+  const plain = idAsName(id);
+  // Chinese, Turkish and Russian also read the catalog for a class the maps
+  // do not name; the other languages keep the id as a name they showed before.
+  if (locale === "zh" || locale === "tr" || locale === "ru") {
+    const official = contentName("classes", plain, locale);
+    return official === plain ? translate(locale, plain) : official;
+  }
+  return plain;
 }
 
 // A species' name: the homebrew name the server derived, else its id as a name.
@@ -96,7 +104,7 @@ export function speciesName(source: { race: string; raceLabel?: string | null })
 // capitalized id the plain reading gives.
 export function speciesNameFor(source: { race: string; raceLabel?: string | null }, locale: Locale = "en"): string {
   const plain = speciesName(source);
-  if (locale !== "fr") {
+  if (locale !== "fr" && locale !== "tr" && locale !== "ru") {
     return plain;
   }
   const ref = source.raceLabel || spaced(source.race);

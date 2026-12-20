@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isValidExpression } from "@/lib/dice";
-import type { ArmorRiders, ChargeRule, GearDice, WeaponRiders } from "@/lib/srd/magic-gear";
+import type { ArmorRiders, ChargeRule, GearDice, ItemCheckRider, WeaponRiders } from "@/lib/srd/magic-gear";
+import { CHECK_ABOUT, NATURAL_TERRAINS } from "@/lib/dm/roll-about";
 import type { ItemSpell } from "@/lib/srd/item-spells";
 import type { AttunementRule } from "@/lib/srd/magic-items";
 import { HOMEBREW_NAME_MAX } from "@/lib/schemas/homebrew";
@@ -52,6 +53,24 @@ const gearDice = z.object({
   ranged: flag,
 });
 
+// The conditions a weapon's hit can leave on a failed save (SRD 5.1,
+// Appendix A), as Giant Slayer's knocks a giant prone.
+export const ON_HIT_CONDITIONS = [
+  "blinded", "charmed", "deafened", "frightened", "grappled", "incapacitated",
+  "paralyzed", "petrified", "poisoned", "prone", "restrained", "stunned", "unconscious",
+] as const;
+
+const abilityEnum = z.enum(["str", "dex", "con", "int", "wis", "cha"]);
+
+// A save the creature hit makes or falls to a condition (src/lib/dm/
+// gear-attack.ts runs it), against these creature types or any.
+const gearOnHit = z.object({
+  vs: words().optional(),
+  save: abilityEnum,
+  dc: int(1, 30),
+  condition: z.enum(ON_HIT_CONDITIONS),
+});
+
 export const weaponRidersSchema = z.object({
   bonus: int(-3, 3).optional(),
   bonusVs: z.object({ types: words(), bonus: int(1, 3) }).optional(),
@@ -61,6 +80,11 @@ export const weaponRidersSchema = z.object({
   longRangeFt: int(5, 1_200).optional(),
   extra: z.array(gearDice).max(4).optional(),
   critExtra: z.array(gearDice).max(4).optional(),
+  onHit: z.array(gearOnHit).max(4).optional(),
+  // A Sword of Wounding's wound and an Oathbow's sworn enemy, which only a
+  // copy of the published item carries; the form has no control for them.
+  wounds: flag,
+  oath: flag,
 });
 
 export const armorRidersSchema = z.object({
@@ -104,6 +128,26 @@ export const checkRidersSchema = z.object({
   // 5.1, Gloves of Thievery): src/lib/srd/item-check-riders.ts lockBonus.
   lockBonus: int(-10, 10).optional(),
   advantage: z.array(z.enum(SKILL_IDS)).max(SKILL_IDS.length).optional(),
+  // A published item's riders keyed to what a check is about, who it is
+  // with or where (src/lib/srd/magic-gear.ts ItemCheckRider): a copy of a
+  // Glazed Blade keeps its advantage on Persuasion with humanoids and fey,
+  // which the fields above cannot say.
+  riders: z
+    .array(
+      z.object({
+        skills: z.array(z.enum(SKILL_IDS)).min(1).max(SKILL_IDS.length).optional(),
+        abilities: z.array(z.enum(["str", "dex", "con", "int", "wis", "cha"])).min(1).max(6).optional(),
+        advantage: z.literal(true).optional(),
+        disadvantage: z.literal(true).optional(),
+        bonus: int(-10, 10).optional(),
+        initiative: z.literal(true).optional(),
+        about: z.enum(CHECK_ABOUT).optional(),
+        creatures: words(8).min(1).optional(),
+        terrains: z.array(z.enum(NATURAL_TERRAINS)).min(1).max(NATURAL_TERRAINS.length).optional(),
+      }),
+    )
+    .max(12)
+    .optional(),
 });
 
 // A Save DC below 1 is no DC of the item's own, so the wielder's answers
@@ -133,13 +177,33 @@ export const itemSpellSchema = z.preprocess(withoutEmptyDc, z.object({
   check: z.object({ ability: z.enum(["str", "dex", "con", "int", "wis", "cha"]), dc: int(1, 30) }).optional(),
 }));
 
+// The words "who may attune" reads in: a class list, a spellcaster, a race
+// and an alignment, each a word or two. 120 letters could not hold the form's
+// own sentence for every class ticked, and the item would not save.
+export const ATTUNED_BY_TEXT_MAX = 240;
+
 export const attunedBySchema = z.object({
-  text: z.string().trim().min(1).max(120),
+  text: z.string().trim().min(1).max(ATTUNED_BY_TEXT_MAX),
   classes: z.array(z.enum(CLASS_WORDS)).max(12).optional(),
   spellcaster: flag,
   alignment: word().optional(),
   race: word().optional(),
 });
+
+// The sentence the form writes for who may attune: "a bard, cleric or
+// wizard, or a spellcaster", each class once and the whole within the cap,
+// or null for no limit. Every class ticked is still a short sentence.
+export function attunedByText(rule: { classes?: readonly string[]; spellcaster?: boolean; race?: string; alignment?: string }): string | null {
+  const classes = [...new Set(rule.classes ?? [])];
+  const listed = classes.length > 1 ? `${classes.slice(0, -1).join(", ")} or ${classes[classes.length - 1]}` : (classes[0] ?? "");
+  const who = [
+    listed ? `a ${listed}` : "",
+    rule.spellcaster ? "a spellcaster" : "",
+    rule.race ? `a ${rule.race}` : "",
+    rule.alignment ? `a creature of ${rule.alignment} alignment` : "",
+  ].filter(Boolean);
+  return who.length ? who.join(", or ").slice(0, ATTUNED_BY_TEXT_MAX) : null;
+}
 
 // The blocks an item may carry beside its weapon, armour and effects.
 export const itemMagicSchema = z.object({
@@ -165,7 +229,7 @@ export type ItemMagic = {
   charges?: ChargeRule;
   powers?: Record<string, ChargeRule>;
   reading?: { ability: "str" | "dex" | "con" | "int" | "wis" | "cha"; amount: number };
-  checks?: { bonus?: number; skillBonus?: Partial<Record<(typeof SKILL_IDS)[number], number>>; lockBonus?: number; advantage?: string[] };
+  checks?: { bonus?: number; skillBonus?: Partial<Record<(typeof SKILL_IDS)[number], number>>; lockBonus?: number; advantage?: string[]; riders?: ItemCheckRider[] };
   spells?: ItemSpell[];
   attunedBy?: AttunementRule;
   cursed?: boolean;

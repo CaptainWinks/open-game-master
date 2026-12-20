@@ -12,12 +12,16 @@ import { GameIcon } from "@/components/ui/GameIcon";
 import { ImageLightbox } from "@/components/ui/ImageLightbox";
 import { cn } from "@/lib/cn";
 import { downloadBlob } from "@/lib/download";
-import { downloadCharacterSheetPdf } from "@/lib/pdf/download";
+import { characterSheetPdfBlob, downloadCharacterSheetPdf } from "@/lib/pdf/download";
+import { useShare } from "@/components/share/useShare";
+import { characterCard } from "@/lib/share/specs-logic";
+import { characterPlaceholder } from "@/lib/placeholders";
 import { useLocale, useT } from "@/lib/locale";
 import { contentName } from "@/lib/content/names";
 import type { CreateSheetInput } from "@/lib/schemas/sheet";
 import { CharacterPortrait, ui } from "@/lib/ui";
 import { offersImages, useCapabilities } from "@/lib/use-capabilities";
+import { OfferCopies } from "@/components/MakeItYours";
 import { SheetSections, StorySoFar, type CharacterEvent } from "./SheetSections";
 import { currentQuery, navigateTo, workshopReturnPath } from "@/lib/navigation";
 import { UseInCampaignDialog } from "./UseInCampaignDialog";
@@ -25,6 +29,8 @@ import { slugOf } from "@/lib/language/text-logic";
 import { registerWorkshopClasses, workshopClassName } from "@/lib/classes/workshop-registry";
 import { registerPackClasses, type PackClassTable } from "@/lib/classes/pack-class-registry";
 import { registerBrowserSpecies } from "@/lib/srd/race-id";
+import { CharacterLoadProblem } from "./CharacterLoadProblem";
+import { loadCharacterAnswer, type CharacterLoadFailure } from "./edit/load-character";
 import { classWordsAfterLevel } from "@/lib/characters/class-words";
 import type { WorkshopClass } from "@/lib/homebrew/class-data";
 
@@ -64,6 +70,15 @@ function titleCase(value: string) {
   return value.replace(/[-_]/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+// What the character route answers, as this page reads it.
+type SheetAnswer = {
+  character: LibraryCharacter;
+  events?: CharacterEvent[];
+  workshopClasses?: unknown[];
+  packClasses?: unknown[];
+  species?: Parameters<typeof registerBrowserSpecies>[0];
+};
+
 export default function CharacterDetailPage({
   params,
 }: {
@@ -75,6 +90,8 @@ export default function CharacterDetailPage({
   const [character, setCharacter] = useState<LibraryCharacter | null>(null);
   const [events, setEvents] = useState<CharacterEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<CharacterLoadFailure | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [cloning, setCloning] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -88,6 +105,7 @@ export default function CharacterDetailPage({
   // "Paint one" only where the server has an image model to paint with.
   const canPaint = offersImages(useCapabilities());
   const pollCount = useRef(0);
+  const { share, dialog: shareDialog } = useShare();
 
   async function handleDownloadPdf() {
     if (!character) {
@@ -214,21 +232,28 @@ export default function CharacterDetailPage({
   }
 
   useEffect(() => {
-    fetch(`/api/characters/${characterId}`)
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data) => {
-        if (data?.character) {
-          // The workshop classes it holds, before anything reads its class.
-          registerWorkshopClasses((data.workshopClasses ?? []) as WorkshopClass[]);
-          registerPackClasses((data.packClasses ?? []) as PackClassTable[]);
-          // And its species' rules: a workshop species' spells (issue #833).
-          registerBrowserSpecies(data.species);
-          setCharacter(data.character);
-          setEvents(data.events ?? []);
-        }
-      })
-      .finally(() => setLoading(false));
-  }, [characterId]);
+    const controller = new AbortController();
+    loadCharacterAnswer<SheetAnswer>(characterId, controller.signal).then((answer) => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      if ("error" in answer) {
+        setLoadError(answer.error);
+      } else {
+        const data = answer.data;
+        setLoadError(null);
+        // The workshop classes it holds, before anything reads its class.
+        registerWorkshopClasses((data.workshopClasses ?? []) as WorkshopClass[]);
+        registerPackClasses((data.packClasses ?? []) as PackClassTable[]);
+        // And its species' rules: a workshop species' spells (issue #833).
+        registerBrowserSpecies(data.species);
+        setCharacter(data.character);
+        setEvents(data.events ?? []);
+      }
+      setLoading(false);
+    });
+    return () => controller.abort();
+  }, [characterId, loadAttempt]);
 
   // While the portrait renders in the background, re-fetch until it lands.
   const portraitPending =
@@ -263,14 +288,14 @@ export default function CharacterDetailPage({
     return (
       <main className="mx-auto w-full max-w-3xl flex-1 p-4 sm:p-6">
         <AppHeader />
-        <div className={cn(ui.card, "ornate texture-noise flex flex-col items-center gap-3 px-6 py-8 text-center")}>
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/assets/ui/empty-notice-board.webp" alt="" className="h-24 w-32 object-contain opacity-90" />
-          <p className="font-serif text-sm text-stone-300">{t("Character not found.")}</p>
-          <Link href="/characters" className={ui.btnSecondary}>
-            {t("Back to your characters")}
-          </Link>
-        </div>
+        <CharacterLoadProblem
+          error={loadError}
+          onRetry={() => {
+            setLoading(true);
+            setLoadAttempt((attempt) => attempt + 1);
+          }}
+          backLabel={t("Back to your characters")}
+        />
       </main>
     );
   }
@@ -280,7 +305,57 @@ export default function CharacterDetailPage({
   // Everything but the primary action, once, for the kebab and for the
   // right-click or long press on the header. Each hint is the sentence the
   // old button carried as its tooltip.
+  const shareCard = () => {
+    // A character with no portrait shows the plate the page shows for them.
+    const portraitUrl = sheet.portrait?.url || characterPlaceholder({ race: character.race, class: character.class, gender: sheet.gender });
+    share({
+      kind: "card",
+      label: character.name,
+      spec: characterCard({
+        t,
+        character: {
+          name: character.name,
+          level: character.level,
+          species: contentName("species", character.raceLabel ?? titleCase(character.race), locale),
+          className: `${classWordsAfterLevel({ ...character, classes: character.sheet?.classes }, (id) =>
+            workshopClassName(id) ?? contentName("classes", titleCase(id), locale),
+          )}${character.subclass ? ` (${character.subclass})` : ""}`,
+          background: character.background ? contentName("backgrounds", character.backgroundLabel ?? titleCase(character.background), locale) : undefined,
+          portraitUrl,
+          hook: sheet.persona?.trait || sheet.backstory || "",
+          ac: sheet.ac,
+          maxHp: sheet.maxHp,
+          abilities: sheet.abilities,
+        },
+      }),
+      sources: portraitUrl ? { portrait: portraitUrl } : {},
+    });
+  };
   const actions: KebabItem[] = [
+    {
+      id: "share",
+      label: t("Share"),
+      hint: t("Make a picture of this character to post or send"),
+      glyph: "system-share",
+      onSelect: shareCard,
+    },
+    {
+      id: "share-pdf",
+      label: t("Share PDF"),
+      hint: t("Send this character sheet's PDF to another app"),
+      glyph: "system-share",
+      onSelect: () => {
+        share({
+          kind: "file",
+          label: character.name,
+          extension: "pdf",
+          make: async () => {
+            const { libraryToPdfCharacter } = await import("@/lib/pdf/character-sheet-pdf");
+            return characterSheetPdfBlob(libraryToPdfCharacter(character));
+          },
+        });
+      },
+    },
     {
       id: "pdf",
       label: pdfBusy ? t("Preparing...") : t("Download PDF", { context: "characters.action.pdf" }),
@@ -359,6 +434,7 @@ export default function CharacterDetailPage({
   return (
     <main className="mx-auto w-full max-w-3xl flex-1 p-4 sm:p-6">
       <AppHeader />
+      {shareDialog}
       <ContextMenu items={actions} label={character.name} className={cn(ui.card, "ornate texture-noise mb-4 p-4 sm:p-5")}>
         <Link href={backTo ?? "/characters"} className="-my-1 inline-flex min-h-10 items-center gap-1.5 text-sm text-stone-400 hover:text-amber-200">
           <ArrowLeft className="size-4" /> {backTo ? t("Back to the workshop") : t("Back to your characters")}
@@ -493,7 +569,9 @@ export default function CharacterDetailPage({
         {portraitError ? <p role="alert" className="motion-shake mt-2 text-sm text-red-400">{portraitError}</p> : null}
       </ContextMenu>
 
-      <SheetSections sheet={sheet} level={character.level} />
+      <OfferCopies>
+        <SheetSections sheet={sheet} level={character.level} />
+      </OfferCopies>
       <div className="mt-4">
         <StorySoFar events={events} />
       </div>

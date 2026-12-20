@@ -11,11 +11,14 @@ import {
   OVERWORLD_PARAM_LABELS,
   type OverworldParams,
 } from "@/lib/overworld/logic";
-import { OVERWORLD_SIZES, sizeLabel, sizeLabelKey, type OverworldSize } from "@/lib/overworld/features";
+import { OVERWORLD_SIZES, sizeLabel, sizeName, type OverworldSize } from "@/lib/overworld/features";
 import type { OverworldData } from "@/app/campaigns/[campaignId]/overworldDraw";
-import { offersStoryModel, useCapabilities } from "@/lib/use-capabilities";
+import { hostOffers, offersStoryModel, useCapabilities } from "@/lib/use-capabilities";
+import { NewRealm } from "@/app/campaigns/[campaignId]/RealmSettings";
 import { DictateField } from "@/components/DictateField";
 import { appendDictation } from "@/lib/dictation";
+import { textKey } from "@/lib/language/text-logic";
+import { placeRows } from "@/lib/overworld/places";
 
 // Authoring the region: describe it, roll seeds against it, name what you
 // see, and write down what only you know.
@@ -39,10 +42,17 @@ export function OverworldAuthoring({
   campaignId,
   data,
   onData,
+  realmId,
+  onRealmMade,
 }: {
   campaignId: string;
   data: OverworldData;
   onData: (next: OverworldData) => void;
+  // The realm whose map this shapes (issue 1352); undefined on a host from
+  // before realms, which takes the change as the party's.
+  realmId?: string;
+  // A realm was made here: the map turns to it.
+  onRealmMade?: (realmId: string) => void;
 }) {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -61,28 +71,35 @@ export function OverworldAuthoring({
     "custom";
   const [placeName, setPlaceName] = useState("");
   const [placeBlurb, setPlaceBlurb] = useState("");
+  // The bigger place a new one goes inside ("own" for a place of its own):
+  // a vault's entrance added straight under the vault, and the one way to
+  // file a place by keyboard where the region has no area list (a workshop).
+  const [placeInside, setPlaceInside] = useState("own");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const canDescribe = offersStoryModel(useCapabilities());
+  const capabilities = useCapabilities();
+  const canDescribe = offersStoryModel(capabilities);
+  const offersRealms = hostOffers(capabilities, "realms");
 
-  // Returns whether the change landed, so the add-a-place form below can
-  // clear itself only on success. Existing callers ignore the result.
-  async function patch(body: Record<string, unknown>): Promise<boolean> {
+  // Returns the map the change made, or null when it did not land, so the
+  // add-a-place form below can clear itself only on success and find the
+  // place it made. Existing callers ignore the result.
+  async function patch(body: Record<string, unknown>): Promise<OverworldData | null> {
     setBusy(true);
     setError("");
     try {
       const response = await fetch(`/api/campaigns/${campaignId}/overworld`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify(realmId === undefined ? body : { realmId, ...body }),
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
         setError((payload as { error?: string }).error ?? "That did not work.");
-        return false;
+        return null;
       }
       onData(payload as OverworldData);
-      return true;
+      return payload as OverworldData;
     } finally {
       setBusy(false);
     }
@@ -97,10 +114,19 @@ export function OverworldAuthoring({
     if (!name) {
       return;
     }
-    if (await patch({ places: [{ name, blurb: placeBlurb.trim() }] })) {
-      setPlaceName("");
-      setPlaceBlurb("");
+    const added = await patch({ places: [{ name, blurb: placeBlurb.trim() }] });
+    if (!added) {
+      return;
     }
+    // Filed in a second step: a place is made by name, and filed by the id
+    // the first answer gave it.
+    const inside = placeInside === "own" ? "" : placeInside;
+    const made = inside ? added.locations.find((location) => textKey(location.name) === textKey(name)) : null;
+    if (made && !(await patch({ parent: { locationId: made.id, parentName: inside } }))) {
+      return;
+    }
+    setPlaceName("");
+    setPlaceBlurb("");
   }
 
   async function describe() {
@@ -207,7 +233,7 @@ export function OverworldAuthoring({
                 ...(sizeId === "custom" ? [{ value: "custom", label: sizeLabel(t, size) }] : []),
                 ...OVERWORLD_SIZES.map((entry) => ({
                   value: entry.id as string,
-                  label: t("{label} ({width} by {height})", { label: t(sizeLabelKey(entry.id)), width: entry.width, height: entry.height }),
+                  label: t("{label} ({width} by {height})", { label: sizeName(t, entry.id), width: entry.width, height: entry.height }),
                 })),
               ]}
             />
@@ -254,6 +280,21 @@ export function OverworldAuthoring({
                 className="w-full rounded-md border border-stone-700 bg-stone-950 px-2 py-1 text-sm text-stone-200"
               />
             </DictateField>
+            {data.locations.length ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-stone-500">
+                <span>{t("Part of")}</span>
+                <Select
+                  value={placeInside}
+                  label={t("The bigger place it is part of")}
+                  size="sm"
+                  onChange={setPlaceInside}
+                  options={[
+                    { value: "own", label: t("Nothing: its own place on the map") },
+                    ...placeRows(data.locations).map(({ location }) => ({ value: location.name, label: location.name })),
+                  ]}
+                />
+              </div>
+            ) : null}
             <button
               type="button"
               disabled={busy || !placeName.trim()}
@@ -295,6 +336,8 @@ export function OverworldAuthoring({
             </DictateField>
             <span className="text-[10px] text-stone-600">Yours alone; players never see this.</span>
           </div>
+
+          {offersRealms && onRealmMade ? <NewRealm campaignId={campaignId} onMade={onRealmMade} /> : null}
 
           {error ? <p className="motion-shake text-[11px] text-red-400">{error}</p> : null}
         </div>

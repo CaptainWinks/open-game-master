@@ -29,10 +29,12 @@ import type { SpendContext } from "@/lib/dm/authored-spend-effects";
 import { tilesApart } from "@/lib/dm/board-reach";
 import { isIncapacitated, removeConditions } from "@/lib/dm/condition-logic";
 import { spendEnemyAction } from "@/lib/dm/enemy-approach";
+import { approachProp, propLeadAttack } from "@/lib/dm/enemy-prop-approach";
 import { attackNamed } from "@/lib/dm/enemy-profile";
 import { ownTurnOf } from "@/lib/dm/held-turn";
 import { recordTrigger } from "@/lib/dm/last-save";
-import { enemyAttacker, rollCard } from "@/lib/dm/roll-card";
+import { enemyAttacker, wordedCard } from "@/lib/dm/roll-card";
+import { actionUsed, dieParts, dieSaid, echoSaveParts, foeTarget, type RollUsed, sheetTarget, tokenTarget } from "@/lib/roll-parts";
 import { resolveTargetFoe } from "@/lib/dm/sheet-foe";
 import { noneNamed, type ToolError, type ToolResult } from "@/lib/dm/tool-errors";
 import type { Ability, CharacterSheet, FullPatchSheetInput } from "@/lib/schemas/sheet";
@@ -142,7 +144,10 @@ export function echoAreaSave(
   campaign: Campaign,
   turn: DmTurn | null,
   refId: string,
-  input: { ability: Ability; dc: number; damage: number; halfOnSave: boolean; label: string },
+  // `from`: what the area is (a spell, a creature's action, or the engine's
+  // own "the area" where the call names no spell); `label` the same in
+  // words, for the line that says what destroyed the echo.
+  input: { ability: Ability; dc: number; damage: number; halfOnSave: boolean; label: string; from: RollUsed },
 ): Record<string, unknown> | null {
   const owner = echoOwnerOf({ kind: "prop", refId });
   const sheet = owner ? getSheetById(owner) : null;
@@ -150,7 +155,7 @@ export function echoAreaSave(
     return null;
   }
   const mod = computeSheetDerived(sheet).saves[input.ability];
-  const roll = rollCard(campaign, turn, sheet.id, "custom", `${sheet.name}'s echo: ${input.ability.toUpperCase()} save against ${input.label}`, `1d20${mod >= 0 ? "+" : ""}${mod}`, null);
+  const roll = wordedCard(campaign, turn, sheet.id, "custom", echoSaveParts(sheetTarget(sheet), input.ability, input.from), `1d20${mod >= 0 ? "+" : ""}${mod}`, null);
   const saved = roll.total >= input.dc;
   const destroyed = input.damage > 0 && (!saved || input.halfOnSave);
   const line = destroyed ? destroyEcho(campaign.id, sheet.id, { refId }, `${input.label} caught it`) : null;
@@ -356,7 +361,8 @@ export function unleashRefusal(ctx: SpendContext): ToolError | null {
 // other target. "It has AC 14 + your proficiency bonus, 1 hit point": the
 // creature's attack is rolled against that armor class and a hit destroys the
 // echo, whatever the damage. The swing is the creature's action as any other
-// is. Destroyed by damage, so Reclaim Potential may answer (trigger-table.ts
+// is, made from where its reach or its range covers the echo. Destroyed by
+// damage, so Reclaim Potential may answer (trigger-table.ts
 // own_echo_destroyed).
 export function enemyStrikesEcho(
   campaign: Campaign,
@@ -377,20 +383,25 @@ export function enemyStrikesEcho(
   if (attackName && !named) {
     return noneNamed(`${enemy.displayName} has no attack called`, attackName, enemy.stats.attacks.map((entry) => entry.name));
   }
-  // The call named none: its first, as the creature's turn picks one.
-  const attack = named ?? enemy.stats.attacks[0];
+  // The call named none: the one enemy_attack would lead with (enemy-prop-approach.ts).
+  const attack = named ?? propLeadAttack(campaign, encounter, enemy, echo);
   if (!attack) {
     return { error: `${enemy.displayName} has no attack on its block to make at ${echo.name}.`, retry: true };
   }
+  // It gets to the echo as it would to anyone (enemy-prop-approach.ts).
+  const reach = approachProp(campaign, encounter, enemy, echo, attack);
+  if (reach.stop) {
+    return reach.stop;
+  }
   const ac = 14 + proficiency(knight);
-  const rolled = rollCard(campaign, turn, null, "attack", `${enemy.displayName}: ${attack.name} at ${echo.name} (AC ${ac})`, `1d20${attack.toHit >= 0 ? "+" : ""}${attack.toHit}`, enemyAttacker(enemy));
+  const rolled = wordedCard(campaign, turn, null, "attack", dieParts(dieSaid("at_ac", { from: actionUsed(attack), at: ac }), foeTarget(enemy), [tokenTarget(echo)]), `1d20${attack.toHit >= 0 ? "+" : ""}${attack.toHit}`, enemyAttacker(enemy));
   const natural = rolled.terms.find((term) => term.kind === "dice")?.dice?.[0]?.value ?? 0;
   const hit = natural === 20 || (natural !== 1 && rolled.total >= ac);
   const live = getActiveEncounter(campaign.id) ?? encounter;
   spendEnemyAction(live, enemy.id);
   saveEncounter(live);
   if (!hit) {
-    return { hit: false, toHit: rolled.total, applied: `${enemy.displayName}'s ${attack.name} (${rolled.total}) misses ${echo.name} (AC ${ac}).` };
+    return { hit: false, toHit: rolled.total, applied: `${enemy.displayName}'s ${attack.name} (${rolled.total}) misses ${echo.name} (AC ${ac}).`, ...reach.walk };
   }
   // One echo of two falls on its own; the last takes the mark with it.
   if (echoTokens(map.id, knight.id).length > 1) {
@@ -400,5 +411,5 @@ export function enemyStrikesEcho(
     endEcho(campaign.id, knight.id, `${enemy.displayName}'s ${attack.name} destroyed it`);
   }
   recordTrigger(campaign.id, { kind: "echo_destroyed", characterId: knight.id, forcer: { id: enemy.id, name: enemy.displayName } });
-  return { hit: true, toHit: rolled.total, applied: `${enemy.displayName}'s ${attack.name} (${rolled.total}) hits ${echo.name} (AC ${ac}, 1 hit point) and destroys it.` };
+  return { hit: true, toHit: rolled.total, applied: `${enemy.displayName}'s ${attack.name} (${rolled.total}) hits ${echo.name} (AC ${ac}, 1 hit point) and destroys it.`, ...reach.walk };
 }

@@ -2,6 +2,7 @@ import { getDatabase, nowIso } from "@/lib/db/core";
 import { databaseOpenCount, mediaWriteCount } from "@/lib/db/driver";
 import { isGeneratedImagePath, isUploadedImagePath, isUploadedModelPath, isUploadedPdfPath } from "@/lib/uploads";
 import { currentUsageScope, type UsageScope } from "@/lib/usage/scope";
+import { sanctuaryPortraitOwners } from "@/lib/db/sanctuary-read";
 
 // Who may open a picture or a document the server stores (audit S6).
 //
@@ -18,7 +19,9 @@ import { currentUsageScope, type UsageScope } from "@/lib/usage/scope";
 //     upload form shows before the form is sent.
 //   - Avatars, campaign covers (an invite shows one before its reader has
 //     joined) and the server's own settings images are open to every account.
-//   - An account's own library (characters, homebrew, rulesets) is its own.
+//   - An account's own library (characters, homebrew, rulesets) is its own,
+//     but for a workshop species' faces, which everyone who shares a table
+//     with its author may see (issue 1375).
 //   - The administrator may open anything, as the narration route allows.
 //
 // Anyone else is answered 404, the same as a file that does not exist.
@@ -161,6 +164,36 @@ function placesOf(userId: string): string[] {
   return [...places];
 }
 
+// Whether two accounts sit at one table or workshop: the reach of what one
+// shares with the people they play with, such as a species' faces.
+export function sharesPlaceWith(readerId: string, ownerId: string): boolean {
+  if (readerId === ownerId) return true;
+  const mine = new Set(placesOf(readerId));
+  return placesOf(ownerId).some((id) => mine.has(id));
+}
+
+// A workshop species' faces (issue 1375) are for everyone who shares a table
+// with its author: the species lives on its author's shelf, which no
+// campaign row names, so the other players building with it, and every
+// seat that draws a token of it, would otherwise be answered 404. Only a
+// species' pictures: the rest of a shelf stays its author's.
+function speciesPictureOpen(readerId: string, url: string, places: string[]): boolean {
+  const owners = getDatabase()
+    .prepare(`SELECT DISTINCT user_id FROM homebrew_entries WHERE kind = 'race' AND instr(data_json, ?) > 0`)
+    .all(url) as Array<{ user_id: string }>;
+  const mine = new Set(places);
+  return owners.some(({ user_id }) => user_id === readerId || placesOf(user_id).some((id) => mine.has(id)));
+}
+
+// Whether the reader uploaded or painted the file themselves. A sanctuary
+// portrait is hung from these alone: a picture the reader may only read
+// (a campaign's scene, a friend's species face) would otherwise open to
+// every friend of theirs through sanctuaryPortraitOpen below.
+export function ownsMedia(reader: Reader, url: string): boolean {
+  const owner = getDatabase().prepare(`SELECT user_id FROM media_files WHERE path = ?`).get(url) as { user_id: string | null } | undefined;
+  return owner?.user_id === reader.id;
+}
+
 export function mayReadMedia(reader: Reader, url: string): boolean {
   if (!isStoredMediaPath(url)) return false;
   if (reader.isAdmin) return true;
@@ -177,5 +210,21 @@ export function mayReadMedia(reader: Reader, url: string): boolean {
       if (setFor(key, fresh)?.has(url)) return true;
     }
   }
-  return false;
+  return speciesPictureOpen(reader.id, url, places) || sanctuaryPortraitOpen(reader.id, url);
+}
+
+// A creature's portrait in a player's sanctuary is for that player's friends
+// too: they visit it there (src/app/sanctuary), and the sanctuary is no
+// campaign either shares. Only the portraits hung there.
+function sanctuaryPortraitOpen(readerId: string, url: string): boolean {
+  const db = getDatabase();
+  return sanctuaryPortraitOwners(url).some(
+    (ownerId) =>
+      ownerId === readerId ||
+      Boolean(
+        db
+          .prepare(`SELECT 1 FROM friends WHERE status = 'accepted' AND ((user_id = ? AND friend_user_id = ?) OR (user_id = ? AND friend_user_id = ?))`)
+          .get(readerId, ownerId, ownerId, readerId),
+      ),
+  );
 }

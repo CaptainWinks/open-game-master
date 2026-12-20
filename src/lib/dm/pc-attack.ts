@@ -1,5 +1,7 @@
+import { seatHolds } from "@/lib/dice/held-rolls";
 import { swearOath } from "@/lib/dm/oathbow";
 import { getFoe } from "@/lib/dm/sheet-foe";
+import { unknownCombatantRef } from "@/lib/dm/combatant";
 import { holdsFeature } from "@/lib/srd/feature-names";
 import { distantStrikeSquare, distantStrikeTeleport } from "@/lib/dm/distant-strike";
 import { endRageBound } from "@/lib/dm/rage-bound";
@@ -13,7 +15,6 @@ import { publishEncounter } from "@/lib/dm/enemy-damage";
 import type { DmTurn } from "@/lib/db/dm-turns";
 import { getSheetById, patchSheet } from "@/lib/db/sheets";
 import { markBondSpent } from "@/lib/dm/emboldening-bond";
-import { BOND_SPEND } from "@/lib/dm/emboldening-bond-logic";
 import { publishPersisted } from "@/lib/events";
 import { instancesOf, packInstances, removeConditions, type ConditionMetaMap } from "@/lib/dm/condition-logic";
 import { recklessAbandonTempHp } from "@/lib/dm/battlerager";
@@ -244,6 +245,15 @@ export const pcAttackTool: ToolDef = {
   },
 };
 
+// An attack sent with no target is answered with the foes standing, as one
+// aimed at a name nobody has is (pc-attack-gate.ts): its schema's
+// "(targetEnemyId: missing)" named nobody to aim at, on the commonest call of
+// a fight (audit 2026-12-06, A4). Null when the call names one.
+export function targetLeftOut(campaignId: string, encounter: Encounter, raw: unknown): ToolError | null {
+  const sent = (raw as { targetEnemyId?: unknown } | null)?.targetEnemyId;
+  return typeof sent === "string" && sent.trim() ? null : unknownCombatantRef(campaignId, encounter, "targetEnemyId", undefined);
+}
+
 export const pcAttackArgsSchema = z.object({
   characterId: z.string(),
   targetEnemyId: z.string(),
@@ -347,7 +357,7 @@ export function handlePcAttack(
   }
   const parsed = pcAttackArgsSchema.safeParse(raw);
   if (!parsed.success) {
-    return invalidArguments("Invalid arguments: pc_attack needs characterId and targetEnemyId.", parsed.error, raw);
+    return targetLeftOut(campaign.id, encounter, raw) ?? invalidArguments("Invalid arguments: pc_attack needs characterId and targetEnemyId.", parsed.error, raw);
   }
   const staleSheet = resolveSheetRef(parsed.data.characterId, sheets, sheetsById);
   const sheet = staleSheet ? (getSheetById(staleSheet.id) ?? staleSheet) : null;
@@ -475,9 +485,10 @@ function attackFrom(
   }
   const strike = { ...strikeToHit(plan), ...strikeDamage(plan) };
 
-  // Physical dice: park the to-hit roll for the player; the submit route
-  // adjudicates it and, on a hit, parks the damage roll too.
-  if (realDiceUserIds.has(sheet.userId)) {
+  // The player rolls their own attacks (digital or physical dice): park the
+  // to-hit roll for them; the submit route adjudicates it and, on a hit,
+  // parks the damage roll too.
+  if (seatHolds(realDiceUserIds, sheet.userId, "attack")) {
     const parked = parkPcAttack(plan, strike, toolCallId, mote);
     return engine.mayWait ? { [PC_ATTACK_PARKED]: true, [PC_ATTACK_WAITS]: parked.id } : { [PC_ATTACK_PARKED]: true };
   }
@@ -508,7 +519,23 @@ function throwsAway(plan: AttackPlan): boolean {
   );
 }
 
+// The writes below that publish nothing themselves (a weapon drawn, a round
+// from the quiver, a flask, a rage stoked, a mark used up) are told to the
+// table once the spends are done: unannounced, the player's Hand kept the
+// drawn weapon packed away and offered to draw it again (issue #1430).
 function spendPcAttack(plan: AttackPlan): ToolError | null {
+  const quiet = { written: false };
+  const refused = spendPcAttackQuietly(plan, quiet);
+  if (quiet.written) {
+    const now = getSheetById(plan.sheet.id);
+    if (now) {
+      publishPersisted(plan.campaign.id, "sheet_updated", { sheet: now });
+    }
+  }
+  return refused;
+}
+
+function spendPcAttackQuietly(plan: AttackPlan, quiet: { written: boolean }): ToolError | null {
   const { campaign, turn, encounter, sheet, budget, ammo, context } = plan;
   const thrownAway = throwsAway(plan);
   if (budget) {
@@ -536,6 +563,7 @@ function spendPcAttack(plan: AttackPlan): ToolError | null {
     if (now) {
       const cleared = removeConditions(now.conditions, now.conditionMeta, [featureBonus.consume]);
       patchSheet(now.id, { conditions: cleared.conditions, conditionMeta: cleared.meta });
+      quiet.written = true;
     }
   }
   if (plan.castsSpell) {
@@ -565,12 +593,15 @@ function spendPcAttack(plan: AttackPlan): ToolError | null {
     }
     // An attack made off their own turn shows on no turn budget, so a rage
     // it feeds is marked the way damage taken marks it.
-    const ragingAs = sheet.conditions.find((entry) => entry.trim().toLowerCase() === "raging");
+    // Read again: a mark the feature bonus used up above is gone from it.
+    const raging = getSheetById(sheet.id) ?? sheet;
+    const ragingAs = raging.conditions.find((entry) => entry.trim().toLowerCase() === "raging");
     if (ragingAs) {
-      const meta = sheet.conditionMeta as ConditionMetaMap;
+      const meta = raging.conditionMeta as ConditionMetaMap;
       patchSheet(sheet.id, {
         conditionMeta: { ...meta, [ragingAs]: { ...meta[ragingAs], stoked: true } },
       });
+      quiet.written = true;
     }
     if (plan.extras.turnRiders) {
       storeBudget(encounter, plan.extras.turnRiders);
@@ -584,6 +615,7 @@ function spendPcAttack(plan: AttackPlan): ToolError | null {
   // The weapon drawn for this attack is in hand from now on (issue #424).
   if (plan.drawn) {
     patchSheet(sheet.id, { equipment: plan.drawn.equipment });
+    quiet.written = true;
     context.notes.push(plan.drawn.note);
   }
   // The Oathbow's command phrase, said with the shot (oathbow.ts).
@@ -597,6 +629,7 @@ function spendPcAttack(plan: AttackPlan): ToolError | null {
     const carried = plan.drawn?.equipment ?? sheet.equipment;
     const equipment = withAmmoCount(carried, ammo.index, ammo.remaining);
     patchSheet(sheet.id, { equipment });
+    quiet.written = true;
     const tallied = tallyShot(encounter, sheet.id, ammo, carried, equipment);
     // A magic piece that hits is counted against its line (attack-blow.ts),
     // so the end of the fight brings it back as ordinary ammunition.
@@ -611,6 +644,7 @@ function spendPcAttack(plan: AttackPlan): ToolError | null {
     const index = lineNamed(now.equipment, plan.profile.weapon);
     if (index >= 0) {
       patchSheet(sheet.id, { equipment: withAmmoCount(now.equipment, index, (now.equipment[index].qty ?? 1) - 1) });
+      quiet.written = true;
       context.notes.push(`one ${plan.profile.weapon} spent`);
     }
   }
@@ -636,19 +670,21 @@ function spendPcAttack(plan: AttackPlan): ToolError | null {
   // Skulker keeps the hiding through a ranged attack's roll; a hit spends it
   // (pc-attack-plan.ts hitSpent).
   const keepsHiding = plan.hitSpent.includes("hidden");
+  // Emboldening Bond's d4 is spent by stamping its turn, not by taking the bond off.
+  markBondSpent(campaign.id, sheet.id, plan.attackRiders.spent);
+  // The sheet as the spends above left it: the plan's copy predates them, and
+  // clearing from it put back a mark used up, unstoked a rage, and dropped the
+  // Oathbow's sworn enemy or the bond's stamp just written (issue #1430).
+  const spender = getSheetById(sheet.id) ?? sheet;
   const spentConditions = [
-    ...(!keepsHiding && sheet.conditions.some((entry) => entry.toLowerCase() === "hidden") ? ["hidden"] : []),
+    ...(!keepsHiding && spender.conditions.some((entry) => entry.toLowerCase() === "hidden") ? ["hidden"] : []),
     // An attack ends the attacker's own Sanctuary (spell-defenses.ts).
-    ...sanctuaryEndedByAttack(sheet),
+    ...sanctuaryEndedByAttack(spender),
     ...(plan.helped ? [plan.helped] : []),
     ...plan.attackRiders.spent,
   ];
-  // Emboldening Bond's d4 is spent by stamping its turn, not by taking the bond off.
-  markBondSpent(campaign.id, sheet.id, plan.attackRiders.spent);
   if (spentConditions.length) {
-    // Read again when the bond was stamped just above, so the stamp stays.
-    const meta = plan.attackRiders.spent.includes(BOND_SPEND) ? (getSheetById(sheet.id) ?? sheet).conditionMeta : sheet.conditionMeta;
-    const cleared = removeConditions(sheet.conditions, meta, spentConditions);
+    const cleared = removeConditions(spender.conditions, spender.conditionMeta, spentConditions);
     const revealed = patchSheet(sheet.id, {
       conditions: cleared.conditions,
       conditionMeta: cleared.meta,

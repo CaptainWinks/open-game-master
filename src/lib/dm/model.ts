@@ -12,7 +12,9 @@ import {
   type ChatRequestOptions,
   type UpstreamResult,
   probeCustomContextWindow,
+  resolveCustomModel,
   endpointUnreachable,
+  knownCustomModel,
 } from "@/lib/model-client";
 import { requestHarnessMessage } from "@/lib/harness/bridge";
 import { harnessConfig, harnessContextTokens } from "@/lib/harness/status";
@@ -22,12 +24,16 @@ import { paidAiAllowedNow, paidAiRefusalResponse } from "@/lib/shared-host";
 import { recordUsage } from "@/lib/usage/ledger";
 import { recordModelCall, type ModelCallOutcome } from "@/lib/usage/model-calls";
 import { fitRequest, requestTokens, toolDefinitionTokens, type FitMessage } from "@/lib/dm/request-fit";
-import { calibrationFor, noteReportedInput } from "@/lib/dm/token-calibration";
+import { calibrationFor, noteRefusedInput, noteReportedInput } from "@/lib/dm/token-calibration";
+import { measureToolTokens, measuredToolTokens } from "@/lib/dm/tool-cost";
 import { slotForOtherCall } from "@/lib/dm/prompt-snapshot";
 import { asInteractive, waitForInteractive } from "@/lib/dm/inference-gate";
+import { duringStorytellerCall, storytellerHost, waitForPictures } from "@/lib/gpu-share";
 import { currentModelTask } from "@/lib/usage/task-scope";
 import { afterFailure, afterSuccess, breakerOpen, CLOSED, type BreakerState } from "@/lib/dm/utility-breaker-logic";
+import { endpointKind } from "@/lib/dm/sampling-logic";
 import { STORY_WINDOW_NEEDS } from "@/lib/story-window";
+import { extractReplyText } from "@/lib/story-prompt";
 import type { StorySettings } from "@/lib/types";
 
 // Every DM-side model call passes through here, which makes it the one place
@@ -40,17 +46,27 @@ import type { StorySettings } from "@/lib/types";
 //   refused before it is sent with the numbers that say why;
 // - the measurements (src/lib/usage/model-calls.ts): one row per attempt;
 // - interactive work ahead of upkeep on a shared backend
-//   (src/lib/dm/inference-gate.ts).
+//   (src/lib/dm/inference-gate.ts);
+// - the machine a storyteller shares with ComfyUI (src/lib/gpu-share.ts):
+//   each call is counted while it runs, so a picture waits for it, and
+//   upkeep waits for a picture being painted there. A turn's call never
+//   waits.
 
 // Options this module reads and the transports never see.
 export type DmCallOptions = ChatRequestOptions & {
   // The least room the reply must keep; the call is refused under it.
   minOutputTokens?: number;
   // How the request may be fitted (src/lib/dm/request-fit.ts FitOptions):
-  // the transcript lines inside it, and where the call's own work begins.
-  fit?: { history?: { start: number; end: number }; protectFrom?: number };
+  // the transcript lines inside it, where the call's own work begins, the
+  // lines the turn's earlier calls left out, and the room a new drop leaves.
+  fit?: { history?: { start: number; end: number }; protectFrom?: number; dropped?: number; headroomTokens?: number };
   // Upkeep that waits while a table's turn is calling the same backend.
   background?: boolean;
+  // The next turn's own first call, sent ahead (src/lib/dm/turn-warmup.ts):
+  // upkeep to another table's turn, but to a picture it is the turn, which
+  // may be waiting on it. It does not wait for a picture, and a picture on a
+  // card too small for both stops for it.
+  turnAhead?: boolean;
 };
 
 // What the call was sized to, for the turn's Context panel.
@@ -70,7 +86,37 @@ export type DmCallResult = UpstreamResult & {
   sizing?: CallSizing;
   durationMs?: number;
   firstTokenMs?: number;
+  // The reply is the second ask: the first came back empty with the tools
+  // closed, and was asked again told so (TOOLS_CLOSED_NOTE).
+  toolsClosedRetried?: true;
+  // The backend refused the request as larger than its window, and that
+  // raised the token estimate (token-calibration.ts noteRefusedInput): the
+  // same request fitted again comes out smaller.
+  recalibrated?: true;
 };
+
+// Sent after a call that may only write prose (toolChoice "none") came back
+// with neither text nor a call. gpt-oss writes a tool call anyway when its
+// rules ask for one, even with no tools offered, and llama-server drops it
+// unseen: the reply is empty with finish "stop" (issue 1188, llama.cpp
+// b12110, 0 of 8 narrated). Told the tools were closed, the same call
+// narrated 20 of 20. Plain enough for every such call: a turn's last call and
+// its rescue, a reroll, a continued scene, an expanded beat, an
+// out-of-character answer, a recap.
+export const TOOLS_CLOSED_NOTE =
+  "[System] Tools are closed for this reply: nothing you call now will run, and a call you write is dropped unseen. Do not call anything; write your reply to the table in prose.";
+
+// Whether a reply is that empty prose-only one. A reply cut at its cap is
+// not: it ran out of room, and the same ask would again.
+function emptyClosedReply(result: UpstreamResult, toolChoice: DmCallOptions["toolChoice"]): boolean {
+  return (
+    toolChoice === "none" &&
+    !result.error &&
+    result.finishReason !== "length" &&
+    !extractReplyText(result.message?.content) &&
+    !(Array.isArray(result.message?.tool_calls) && result.message.tool_calls.length)
+  );
+}
 
 type Route = {
   provider: "harness" | "local" | "custom";
@@ -128,9 +174,15 @@ export function storyRouteKey(settings: StorySettings): string {
 
 // The utility model's own route, or null when the table has none and its
 // utility work runs on the story route.
+// Whether a table's utility calls go to an agent program: one named for
+// them, or the storyteller's when the table names no utility model.
+export function utilityOnAgentProgram(settings: StorySettings): boolean {
+  return settings.utilityProvider === "harness" || (settings.textProvider === "harness" && !(settings.utilityModel ?? "").trim());
+}
+
 async function utilityRoute(settings: StorySettings): Promise<Route | null> {
   const model = (settings.utilityModel ?? "").trim();
-  if (settings.utilityProvider === "harness" || (settings.textProvider === "harness" && !model)) {
+  if (utilityOnAgentProgram(settings)) {
     const config = harnessConfig();
     return {
       provider: "harness",
@@ -163,6 +215,22 @@ async function utilityRoute(settings: StorySettings): Promise<Route | null> {
     windowAssumed: utilityWindowAssumed(settings),
     key: `custom|${baseUrl}|${model}`,
   };
+}
+
+// Whether a table's helper calls land on the storyteller's own server on this
+// machine or the LAN: no utility model named, or one served from the same
+// address. Such a server answers one request at a time and keeps one prompt,
+// so a helper call a player asks for by hand (src/lib/dm/suggest.ts) goes as
+// upkeep there: counted as interactive it stopped the next turn's warm-up
+// (src/lib/dm/turn-warmup.ts), and the turn read its whole prompt again.
+export async function helperSharesLocalNarrator(settings: StorySettings): Promise<boolean> {
+  const story = storyRoute(settings);
+  if (story.provider === "harness") {
+    return false;
+  }
+  const helper = await utilityRoute(settings);
+  const shared = !helper || (helper.provider === story.provider && helper.baseUrl === story.baseUrl);
+  return shared && (story.provider === "local" || endpointKind(story.baseUrl) === "local");
 }
 
 function capacityResponse(route: Route, reason: string): Response {
@@ -226,7 +294,13 @@ function send(route: Route, messages: ChatMessage[], options: ChatRequestOptions
       options,
       route.backendRole === "utility"
         ? { role: "utility" }
-        : { role: "story", campaignId: options.harness?.campaignId, catalogue: options.harness?.catalogue, turn: options.harness?.turn },
+        : {
+            role: "story",
+            campaignId: options.harness?.campaignId,
+            catalogue: options.harness?.catalogue,
+            turn: options.harness?.turn,
+            conversation: options.harness?.conversation,
+          },
     );
   }
   if (route.provider === "local") {
@@ -248,8 +322,30 @@ async function attempt(
 ): Promise<DmCallResult> {
   const scope = currentModelTask();
   const task = options.meta?.task ?? scope?.task ?? ledgerRole;
-  const toolTokens = toolDefinitionTokens(options.tools);
   const calibration = calibrationFor(route.key);
+  // The backend's /props, once per route (cached in model-client): the
+  // first calls of a process (a campaign's setup, the first turn after a
+  // restart) otherwise go out before the template's reasoning knob is
+  // known, without the effort the later calls carry, and on a local
+  // narrator that is a different prompt start and a whole prompt read again.
+  // Asked under the name the server runs the model by, which is where the
+  // call reads the knob: a table that names no model had it filed under the
+  // blank name and never got the effort (resolveCustomModel).
+  // Only a server on this machine or the LAN has a /props to ask.
+  let served = route.model;
+  if (route.provider === "custom" && endpointKind(route.baseUrl) === "local") {
+    served = (await resolveCustomModel(route.baseUrl, route.model, route.apiKey)).id || route.model;
+    await probeCustomContextWindow(route.baseUrl, route.apiKey, served);
+  }
+  // The tools as the server itself counts them, where it can
+  // (src/lib/dm/tool-cost.ts): its template decides their size, and the
+  // estimate of their JSON ran 8,000 tokens high on the full set. Null keeps
+  // the estimate, as every backend that cannot be asked does.
+  const countedTools = route.provider === "custom" ? await measureToolTokens({ baseUrl: route.baseUrl, apiKey: route.apiKey, model: served }, options.tools) : null;
+  const toolTokens = countedTools ?? toolDefinitionTokens(options.tools);
+  // The tools in a sizing shown to the table: counted, or the estimate as
+  // the fit scales it.
+  const sizedToolTokens = countedTools ?? Math.ceil(toolTokens * calibration);
   let sent = messages;
   let sizing: CallSizing | undefined;
   // An agent program keeps its own context (its CLI compacts it), so it is
@@ -262,7 +358,10 @@ async function attempt(
       maxOutputTokens: options.maxOutputTokens ?? Number.MAX_SAFE_INTEGER,
       history: options.fit?.history,
       protectFrom: options.fit?.protectFrom,
+      alreadyDropped: options.fit?.dropped,
+      dropHeadroomTokens: options.fit?.headroomTokens,
       calibration,
+      ...(countedTools !== null ? { toolTokens: countedTools } : {}),
     });
     if (!fit.ok && route.windowAssumed) {
       // Only a guess at the window: send what fitting made of it, uncapped,
@@ -280,7 +379,7 @@ async function attempt(
       sizing = {
         windowTokens: route.windowTokens,
         promptTokens: fit.promptTokens,
-        toolTokens: Math.ceil(toolTokens * calibration),
+        toolTokens: sizedToolTokens,
         outputTokens: 0,
         dropped: fit.dropped,
         clipped: fit.clipped,
@@ -317,7 +416,7 @@ async function attempt(
       sizing = {
         windowTokens: route.windowTokens,
         promptTokens: fit.promptTokens,
-        toolTokens: Math.ceil(toolTokens * calibration),
+        toolTokens: sizedToolTokens,
         outputTokens: fit.outputTokens,
         dropped: fit.dropped,
         clipped: fit.clipped,
@@ -333,8 +432,10 @@ async function attempt(
         options.onDelta?.(text);
       }
     : undefined;
-  const { minOutputTokens: _min, fit: _fit, background: asked, ...transport } = options;
+  const { minOutputTokens: _min, fit: _fit, background: asked, turnAhead, ...transport } = options;
   const background = asked ?? scope?.background ?? false;
+  const upkeep = background && !turnAhead;
+  const host = storytellerHost(route);
   void _min;
   void _fit;
   // A model whose template thinks by effort and has no thinking switch
@@ -345,14 +446,6 @@ async function attempt(
   // a BC-250 (2026-10-25): the default effort thought up to the 1,024-token
   // budget on calls that only narrate, about 12 seconds each.
   const leastThought = { reasoningEffort: "low" as const };
-  // The backend's /props, once per route (cached in model-client): the
-  // first calls of a process (a campaign's setup, the first turn after a
-  // restart) otherwise go out before the template's reasoning knob is
-  // known, without the effort the later calls carry, and on a local
-  // narrator that is a different prompt start and a whole prompt read again.
-  if (route.provider === "custom") {
-    await probeCustomContextWindow(route.baseUrl, route.apiKey, route.model);
-  }
   // A narrator that keeps prompt snapshots gives its tables' turns a slot of
   // their own (src/lib/dm/prompt-snapshot.ts). A call that names none goes
   // to the slot holding its first message (a turn's rescue, the guard's
@@ -361,7 +454,7 @@ async function attempt(
   const slot =
     route.provider !== "custom" || options.slot !== undefined
       ? options.slot
-      : slotForOtherCall({ baseUrl: route.baseUrl, model: route.model, apiKey: route.apiKey }, messages[0]?.content, options.tools);
+      : slotForOtherCall({ baseUrl: route.baseUrl, model: served, apiKey: route.apiKey }, messages[0]?.content, options.tools);
   const call = () =>
     send(route, sent, {
       ...transport,
@@ -374,7 +467,11 @@ async function attempt(
   if (background) {
     waited = await waitForInteractive(route.key);
   }
-  const result = background ? await call() : await asInteractive(route.key, call);
+  if (upkeep) {
+    waited += await waitForPictures(host);
+  }
+  const counted = () => duringStorytellerCall(host, !upkeep, call);
+  const result = background ? await counted() : await asInteractive(route.key, counted);
   const durationMs = Date.now() - started - waited;
   const firstTokenMs = firstTokenAt ? firstTokenAt - started - waited : undefined;
 
@@ -392,13 +489,29 @@ async function attempt(
       durationMs,
     });
     // What the backend counted against what was estimated for the same
-    // request, before calibration scaled it.
+    // request, before calibration scaled it. Tools the server counted are
+    // no estimate: they come off both sides, and what is compared is the
+    // messages alone, which is all the calibration then scales.
     if (route.provider !== "harness" && result.usage.inputTokens) {
-      noteReportedInput(route.key, requestTokens(sent as FitMessage[], options.tools), result.usage.inputTokens, {
+      noteReportedInput(route.key, requestTokens(sent as FitMessage[], countedTools === null ? options.tools : undefined), result.usage.inputTokens - (countedTools ?? 0), {
         partialReport: route.provider === "local",
       });
     }
   }
+  // A request the backend refused as larger than the window it was fitted
+  // to: the estimate ran under the server's own count. Taught from that
+  // count when the refusal carries one, else a step, and only when the
+  // refusal did not name a smaller window (then the window was wrong, not
+  // the estimate, and the refit to it is the answer).
+  const refused = route.provider === "harness" ? undefined : result.overflow;
+  const recalibrated =
+    refused !== undefined &&
+    (refused.promptTokens !== null || (refused.window !== null && refused.window >= route.windowTokens)) &&
+    noteRefusedInput(
+      route.key,
+      requestTokens(sent as FitMessage[], countedTools === null ? options.tools : undefined),
+      refused.promptTokens === null ? null : refused.promptTokens - (countedTools ?? 0),
+    ) > calibration;
   recordModelCall({
     task,
     role: ledgerRole,
@@ -407,7 +520,7 @@ async function attempt(
     turnId: options.meta?.turnId,
     callIndex: options.meta?.callIndex,
     windowTokens: route.windowTokens,
-    plannedInputTokens: sizing?.promptTokens ?? requestTokens(sent as FitMessage[], options.tools),
+    plannedInputTokens: sizing?.promptTokens ?? requestTokens(sent as FitMessage[], options.tools, countedTools ?? undefined),
     inputTokens: result.usage?.inputTokens,
     cachedInputTokens: result.usage?.cachedInputTokens,
     cacheWriteTokens: result.usage?.cacheWriteTokens,
@@ -427,7 +540,7 @@ async function attempt(
     outcome: outcomeOf(result),
     fallback,
   });
-  return { ...result, ...(sizing ? { sizing } : {}), durationMs, ...(firstTokenMs !== undefined ? { firstTokenMs } : {}) };
+  return { ...result, ...(sizing ? { sizing } : {}), durationMs, ...(firstTokenMs !== undefined ? { firstTokenMs } : {}), ...(recalibrated ? { recalibrated: true } : {}) };
 }
 
 // Whether a story call would fit its window as it stands, without sending
@@ -439,6 +552,10 @@ export function fitsStoryWindow(settings: StorySettings, messages: ChatMessage[]
   if (route.provider === "harness" || route.windowAssumed) {
     return true;
   }
+  const counted =
+    route.provider === "custom"
+      ? measuredToolTokens({ baseUrl: route.baseUrl, apiKey: route.apiKey, model: knownCustomModel(route.baseUrl, route.model) }, options.tools)
+      : null;
   return fitRequest(messages as FitMessage[], {
     windowTokens: route.windowTokens,
     tools: options.tools,
@@ -446,12 +563,35 @@ export function fitsStoryWindow(settings: StorySettings, messages: ChatMessage[]
     maxOutputTokens: options.maxOutputTokens ?? Number.MAX_SAFE_INTEGER,
     history: options.fit?.history,
     protectFrom: options.fit?.protectFrom,
+    alreadyDropped: options.fit?.dropped,
+    dropHeadroomTokens: options.fit?.headroomTokens,
     calibration: calibrationFor(route.key),
+    // As the call itself would be sized: by the server's count of the tools
+    // where it has given one.
+    ...(counted !== null ? { toolTokens: counted } : {}),
   }).ok;
 }
 
 // Routes a DM-side model call through the campaign's configured provider.
 export async function requestDmMessage(
+  settings: StorySettings,
+  messages: ChatMessage[],
+  options: DmCallOptions,
+): Promise<DmCallResult> {
+  const result = await requestStoryOnce(settings, messages, options);
+  // An agent program is not a template a server parses, so nothing of its
+  // reply is dropped; its empty reply is its answer.
+  if (!emptyClosedReply(result, options.toolChoice) || storyRoute(settings).provider === "harness") {
+    return result;
+  }
+  // Asked once more with the note last, so the prompt's cache holds. The
+  // first reply streamed nothing, so nothing of it reached the table.
+  console.warn(`[model] ${options.meta?.task ?? "story"}: an empty reply with the tools closed; asked again, told they are closed`);
+  const again = await requestStoryOnce(settings, [...messages, { role: "user", content: TOOLS_CLOSED_NOTE }], options);
+  return again.error ? again : { ...again, toolsClosedRetried: true };
+}
+
+async function requestStoryOnce(
   settings: StorySettings,
   messages: ChatMessage[],
   options: DmCallOptions,
@@ -467,6 +607,12 @@ export async function requestDmMessage(
     const learned = storyRoute(settings);
     if (learned.windowTokens < route.windowTokens || (route.windowAssumed && !learned.windowAssumed)) {
       return attempt(learned, "story", messages, options, `refitted to the ${learned.windowTokens}-token window the backend reported`);
+    }
+    // The window was right and the estimate was not: fitted once more by
+    // what the refusal taught. A second refusal is the answer, and the
+    // table's Retry starts from what both taught.
+    if (result.recalibrated) {
+      return attempt(learned, "story", messages, options, "refitted to the backend's own count of the request");
     }
   }
   return result;

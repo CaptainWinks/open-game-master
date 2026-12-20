@@ -7,7 +7,7 @@ import { dualWielderAcBonus } from "@/lib/srd/feat-ac";
 import backgroundsJson from "@/lib/srd/backgrounds.json";
 import classesJson from "@/lib/srd/classes.json";
 import racesJson from "@/lib/srd/races.json";
-import skillsJson from "@/lib/srd/skills.json";
+import { SRD_SKILLS } from "@/lib/srd/skill-labels";
 import spellSlotsJson from "@/lib/srd/spell-slots.json";
 import { CUSTOM_CLASSES, findCustomClass } from "@/lib/classes";
 import { computeArmorClass, unarmoredFormulasFor, type AcBreakdown, type UnarmoredFormula } from "@/lib/srd/armor";
@@ -35,24 +35,13 @@ import type {
 } from "@/lib/schemas/sheet";
 import { itemCastNumbers, runningItemSpell } from "@/lib/srd/item-cast-credit";
 
-import type { SrdBackground, SrdClass, SrdRace, SrdSkill } from "@/lib/srd/srd-types";
+import type { SrdBackground, SrdClass, SrdRace } from "@/lib/srd/srd-types";
 import { textKey } from "@/lib/language/text-logic";
 import { infusionWorn } from "@/lib/srd/infusions";
 
 export type { SrdBackground, SrdClass, SrdRace, SrdSkill } from "@/lib/srd/srd-types";
 
-export const SRD_SKILLS = skillsJson.skills as SrdSkill[];
-
-// A skill's name in the reader's language. The French names come from
-// Wizards of the Coast's official French SRD 5.1 (see skills.json's fr
-// field); a name the locale does not carry stays English.
-export function skillLabel(skillId: string, locale: "en" | "fr"): string {
-  const skill = SRD_SKILLS.find((entry) => entry.id === skillId.trim().toLowerCase());
-  if (!skill) {
-    return skillId;
-  }
-  return locale === "fr" && skill.fr ? skill.fr : skill.name;
-}
+export { SRD_SKILLS, skillLabel } from "@/lib/srd/skill-labels";
 export const SRD_CLASSES = classesJson.classes as SrdClass[];
 export const SRD_RACES = racesJson.races as SrdRace[];
 export const SRD_BACKGROUNDS = backgroundsJson.backgrounds as SrdBackground[];
@@ -186,7 +175,11 @@ export type AcSource = {
   alignment?: string;
   spellcasting?: unknown;
   // The table, for its workshop feats (feat-effects.ts tableFeat).
-  campaignId?: string;
+  campaignId?: string | null;
+  // The subclass and background held, whose workshop features' standing
+  // effects count only for their own holders (workshop-effects.ts).
+  subclass?: string;
+  background?: string;
 };
 
 // The character's armor class and how it was arrived at. The single place
@@ -519,7 +512,7 @@ function otherSpeeds(
   // species' number on the sheet: a barbarian with Fast Movement climbs at 40.
   const walking = speedFor({ ...sheet, class: sheet.class ?? "", equipment: sheet.equipment ?? [], features: sheet.features ?? [], speed: sheet.speed ?? 30 });
   const speeds: { fly?: number; swim?: number; climb?: number } = { ...authoredSpeeds(sheet, walking) };
-  for (const [mode, feet] of Object.entries(sheet.equipment ? itemSpeeds(sheet.equipment, sheet, walking) : {}) as Array<["fly" | "swim" | "climb", number]>) {
+  for (const [mode, feet] of Object.entries(itemSpeeds(sheet.equipment ?? [], sheet, walking)) as Array<["fly" | "swim" | "climb", number]>) {
     speeds[mode] = Math.max(speeds[mode] ?? 0, feet);
   }
   return Object.keys(speeds).length ? { speeds } : {};
@@ -568,9 +561,10 @@ export function computeSheetDerived(
   const abilities = sheet.wildShape?.abilities
     ? { ...withItems, ...sheet.wildShape.abilities }
     : withItems;
-  const magic = sheet.equipment ? magicItemRiders(sheet.equipment, sheet) : null;
+  // A workshop feature's save bonus needs no gear (workshop-effects.ts).
+  const magic = magicItemRiders(sheet.equipment ?? [], sheet);
   // An artificer's Soul of Artifice: +1 for each attuned item (mt-srd-artificer.ts).
-  const magicSaveBonus = (magic?.saveBonus ?? 0) + soulOfArtificeBonus(sheet);
+  const magicSaveBonus = magic.saveBonus + soulOfArtificeBonus(sheet);
   const abilityMods = Object.fromEntries(
     (Object.keys(abilities) as Ability[]).map((ability) => [ability, abilityMod(abilities[ability])]),
   ) as Record<Ability, number>;
@@ -699,14 +693,14 @@ export function computeSheetDerived(
         { label: "base", value: 8 },
         { label: "proficiency", value: pb },
         { label: `${spellAbility.toUpperCase()} modifier`, value: abilityMods[spellAbility] },
-        ...itemSpellParts(magic?.spellDcBonus ?? 0),
+        ...itemSpellParts(magic.spellDcBonus),
       ]
     : [];
   const spellAttackParts = spellAbility
     ? [
         { label: "proficiency", value: pb },
         { label: `${spellAbility.toUpperCase()} modifier`, value: abilityMods[spellAbility] },
-        ...itemSpellParts(magic?.spellAttackBonus ?? 0),
+        ...itemSpellParts(magic.spellAttackBonus),
       ]
     : [];
   return {

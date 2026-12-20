@@ -3,12 +3,16 @@ import { toneBedBias } from "@/lib/dm/safety-logic";
 import { cueById, cueIds } from "@/lib/ambience/catalog";
 import {
   applyAuto,
+  arrivalBed,
   combatGuess,
   describeAmbience,
   setCue,
+  skyGuess,
+  underSky,
   type AmbienceState,
 } from "@/lib/ambience/logic";
 import { getAmbience, setAmbience } from "@/lib/db/ambience";
+import { getClock } from "@/lib/db/clock";
 import { getCurrentLocation } from "@/lib/db/locations";
 import type { Campaign } from "@/lib/db/campaigns";
 import { weatherBedCue } from "@/lib/srd/weather";
@@ -46,7 +50,7 @@ export const ambienceTools: ToolDef[] = [
     function: {
       name: "set_ambience",
       description:
-        "Change what the table is hearing. Call it when the party arrives somewhere that sounds different or the mood of the scene turns, not every reply. Leave a layer out to keep it as it is, or send \"none\" to silence it.",
+        "Change background sound or music as the scene turns. Omit to keep, 'none' to silence.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -54,17 +58,16 @@ export const ambienceTools: ToolDef[] = [
           bed: {
             type: "string",
             enum: [...cueIds("bed"), SILENCE],
-            description: "Where they are.",
+            description: "Place or weather.",
           },
           music: {
             type: "string",
             enum: [...cueIds("music"), SILENCE],
-            description: "What the scene is doing to them.",
           },
           hold: {
             type: "boolean",
             description:
-              "Keep this playing until you change it again: the engine stops following the scene on its own. Use it when the sound is the point (a ritual, a siege), not for ordinary travel.",
+              "Stop automatic changes until you change this layer.",
           },
         },
       },
@@ -75,12 +78,17 @@ export const ambienceTools: ToolDef[] = [
     function: {
       name: "play_sting",
       description:
-        "Play one sound, once, over whatever is already playing: a thunderclap, a door slamming, a roar out of the dark. Call it for a single beat you want the table to flinch at. It changes nothing about the scene's ambience.",
+        "Play one sound over the scene. Combat already plays hits and spells.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
-          cue: { type: "string", enum: cueIds("sting") },
+          cue: {
+            type: "string",
+            enum: cueIds("sting"),
+            description:
+              "Use beast_roar for animals, dragon_roar for dragons and roar only for an eldritch moan.",
+          },
         },
         required: ["cue"],
       },
@@ -147,7 +155,9 @@ export function handleSetAmbience(
     ["music", music],
   ] as const) {
     if (typeof value === "string" && cueById(value)?.layer !== layer) {
-      return { error: `"${value}" is not a ${layer} cue. Use one from the list.`, retry: true };
+      // A compact call names the beds only as "a move_party scene" (tool-profiles.ts shareSceneChoices).
+      const where = layer === "bed" ? "Use one of move_party's scenes or a bed this tool names." : "Use one from the list.";
+      return { error: `"${value}" is not a ${layer} cue. ${where}`, retry: true };
     }
   }
 
@@ -177,6 +187,9 @@ export function handleSetAmbience(
 export function handlePlaySting(
   campaign: Campaign,
   rawArguments: string,
+  // A pop scare that takes this sting to land with its picture
+  // (src/lib/dm/scare.ts takeStartleSting): it plays then, not now.
+  takenByScare?: (cueId: string) => boolean,
 ): ToolResult {
   if (!enabled(campaign)) {
     return { error: "This table has the sound library switched off.", retry: true };
@@ -191,6 +204,9 @@ export function handlePlaySting(
   if (!cue || cue.layer !== "sting") {
     return { error: `"${args.cue}" is not a sting. Use one from the list.`, retry: true };
   }
+  if (takenByScare?.(cue.id)) {
+    return { ok: true, played: cue.label };
+  }
   // Ephemeral by nature: a sting is only true while it is happening, so a
   // client that reconnects a minute later must not be made to jump.
   publishEphemeral(campaign.id, "ambience_sting", { cue: cue.id, at: Date.now() });
@@ -199,11 +215,20 @@ export function handlePlaySting(
 
 // ---- the automatic half ----
 
+// The bed the sky over the table makes right now, if any.
+function skyBedNow(campaign: Campaign): string | null {
+  return weatherBedCue(getClock(campaign.id).weather);
+}
+
+function toneBed(campaign: Campaign): string | null {
+  return toneBedBias(campaign.gameSettings.gm?.tone ?? []);
+}
+
 // The party arrived somewhere. Takes the place's own bed (its kind of
-// place, set by move_party or the console), unless the table turned
-// scene-following off or is holding the layer. Called from
-// handleLocationCall, so it fires for the AI DM, for a human DM's console
-// form and for anything else that moves the party.
+// place, set by move_party or the console) under the sky, unless the table
+// turned scene-following off or is holding the layer (arrivalBed). Called
+// from handleLocationCall, so it fires for the AI DM, for a human DM's
+// console form and for anything else that moves the party.
 // `leftBed` is the bed of the place the party just walked out of, if it
 // had one.
 export function followSceneAmbience(campaign: Campaign, placeBed: string | null, leftBed: string | null = null) {
@@ -211,46 +236,26 @@ export function followSceneAmbience(campaign: Campaign, placeBed: string | null,
     return;
   }
   // The table's tone stands in when the place has no kind and no bed is
-  // playing yet (docs/vtt-parity-implementation-plan.md 9.2); a place with
-  // no kind otherwise keeps what is playing, unless what is playing is the
-  // sound of the place they left: the tavern does not follow the party into
-  // the woods (#929).
-  const playing = getAmbience(campaign.id).bed;
-  const leftBehind = Boolean(playing && leftBed && playing === leftBed);
-  let bed: string | null | undefined = placeBed ?? undefined;
-  if (bed === undefined && (!playing || leftBehind)) {
-    // Silence (null) only for the bed left behind; nothing playing stays so.
-    bed = toneBedBias(campaign.gameSettings.gm?.tone ?? []) ?? (leftBehind ? null : undefined);
-  }
+  // playing yet (docs/vtt-parity-implementation-plan.md 9.2).
+  const current = getAmbience(campaign.id);
+  const bed = arrivalBed(current.bed, { placeBed, leftBed, skyBed: skyBedNow(campaign), toneBed: toneBed(campaign) });
   if (bed === undefined) {
     return;
   }
-  const { state, changed } = applyAuto(getAmbience(campaign.id), { bed });
+  const { state, changed } = applyAuto(current, { bed });
   commit(campaign.id, state, changed);
 }
 
 // The sky changed. A storm, rain or a gale takes the bed when the party is
-// somewhere the weather can be heard: an outdoor bed, or one the weather
-// already set. A dungeon keeps its drip.
-const OUTDOOR_BEDS = new Set([
-  "forest", "deep_forest", "jungle", "swamp", "desert", "mountain", "tundra", "plains",
-  "river", "waterfall", "coast", "ship", "camp", "graveyard", "ruins", "wind", "rain",
-  "storm", "night", "market", "crowd", "town", "city",
-]);
-
+// somewhere the weather can be heard, and gives it back to the place when
+// the sky clears (skyGuess). A dungeon keeps its drip.
 export function followWeatherAmbience(campaign: Campaign, weather: Weather) {
   if (!enabled(campaign) || !campaign.gameSettings.ambienceAuto) {
     return;
   }
   const current = getAmbience(campaign.id);
-  if (current.bed && !OUTDOOR_BEDS.has(current.bed)) {
-    return;
-  }
-  const bed = weatherBedCue(weather);
-  if (!bed) {
-    return;
-  }
-  const { state, changed } = applyAuto(current, { bed });
+  const under = getCurrentLocation(campaign.id)?.ambience?.bed || toneBed(campaign);
+  const { state, changed } = applyAuto(current, skyGuess(current.bed, weatherBedCue(weather), under));
   commit(campaign.id, state, changed);
 }
 
@@ -268,7 +273,8 @@ export function followCombatAmbience(campaign: Campaign, fighting: boolean, dead
   const guess = combatGuess(current, {
     fighting,
     deadly,
-    ground,
+    // A fight on the road in the rain is fought in the rain.
+    ground: ground ? underSky(ground, skyBedNow(campaign)) : ground,
     placeMusic: fighting ? null : getCurrentLocation(campaign.id)?.ambience?.music || null,
   });
   const { state, changed } = applyAuto(current, guess);

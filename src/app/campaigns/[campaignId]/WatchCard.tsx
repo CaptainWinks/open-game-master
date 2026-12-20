@@ -6,6 +6,7 @@ import type { PendingRoll } from "@/app/campaigns/[campaignId]/useCampaignStream
 import { CheckFrame } from "@/app/campaigns/[campaignId]/SkillCheckCard";
 import { foretoldLeft } from "@/lib/dm/foretold-logic";
 import { useT } from "@/lib/locale";
+import { watchLineWords } from "@/lib/dm/watch-line";
 import { amountWords, stopPower, WATCH_FEATURES, WATCH_HINTS, watchRow, watchWords, type WatchPower } from "@/lib/dm/after-roll-table";
 import { OMEN_SIDES, OMEN_WORDS, TABLE_WATCH, watchFeatureOf } from "@/lib/dm/before-roll-logic";
 
@@ -47,12 +48,16 @@ export function WatchCard({
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const deadline = pending.watch ? new Date(pending.watch.deadline).getTime() : 0;
-  const [left, setLeft] = useState(() => Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+  // A reaction's stop keeps no clock while its player is alone at the table
+  // (reaction-stop.ts): the game waits for them, and the card counts nothing.
+  const timed = Boolean(pending.watch?.deadline);
+  const deadline = timed ? new Date(pending.watch!.deadline!).getTime() : 0;
+  const [left, setLeft] = useState(() => (timed ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : null));
   useEffect(() => {
+    if (!timed) return;
     const timer = setInterval(() => setLeft(Math.max(0, Math.ceil((deadline - Date.now()) / 1000))), 1000);
     return () => clearInterval(timer);
-  }, [deadline]);
+  }, [deadline, timed]);
   // Not a live region (it would speak every second): the watcher's buttons
   // name it as their description, so the time left is heard at each choice.
   const clockId = useId();
@@ -60,6 +65,9 @@ export function WatchCard({
   const power: Power = pending.watch?.power ?? "portent";
   const feature = t(FEATURES[power] ?? "Portent");
   const choices = pending.watch?.choices ?? [];
+  // What is about to roll, in the reader's language where the stop said it
+  // in fields; the server's English line otherwise.
+  const about = watchLineWords(pending.watch?.say, pending.reason ?? "", t);
   // Whose roll, when there is more than one to answer (an area's saves).
   const [picked, setPicked] = useState<number | null>(null);
   const asking = choices.length > 1;
@@ -89,7 +97,7 @@ export function WatchCard({
     return (
       <CheckFrame className="mb-2 flex items-center justify-between gap-2 px-3 py-2 text-xs">
         <span className="min-w-0">
-          {pending.reason} {watcher?.name ?? t("A player")} {t("is deciding whether to use {feature}", { feature })}.
+          {about} {watcher?.name ?? t("A player")} {stopPower(power)?.words?.deciding ? t(stopPower(power)!.words!.deciding!) : t("is deciding whether to use {feature}", { feature })}.
         </span>
         {steersStory || left === 0 ? (
           <button
@@ -126,7 +134,7 @@ export function WatchCard({
   const fill = (template: string, pickWord: string) => template.replace("{amount}", amount).replace("{when}", when).replace("{pick}", pickWord);
   return (
     <CheckFrame className="mb-2 animate-fade-up px-3 py-2.5">
-      <p className="text-sm">{pending.reason}</p>
+      <p className="text-sm">{about}</p>
       {asking ? (
         <div role="radiogroup" aria-label={own?.pickGroup ? t(own.pickGroup) : t("Whose roll it answers")} className="mt-2 flex flex-wrap items-center gap-2">
           <span className="text-xs">{own?.pickPrompt ? t(own.pickPrompt) : t("Whose roll:")}</span>
@@ -153,7 +161,7 @@ export function WatchCard({
                 key={value}
                 type="button"
                 disabled={busy || pick === null}
-                aria-describedby={clockId}
+                aria-describedby={left !== null ? clockId : undefined}
                 onClick={() => void answer({ value, ...choice })}
                 title={asking && pick !== null ? t("Use the foretold {value} as {name}'s d20. It is gone until your next long rest.", { value, name: choices[pick].name }) : t("Use the foretold {value} as this roll's d20. It is gone until your next long rest.")}
                 className={NUMBER}
@@ -165,7 +173,7 @@ export function WatchCard({
               <button
                 type="button"
                 disabled={busy || pick === null}
-                aria-describedby={clockId}
+                aria-describedby={left !== null ? clockId : undefined}
                 onClick={() => void answer({ shift: true, ...choice })}
                 title={t(fill(words.title, onto ?? t("the creature you pick")))}
                 className={NUMBER}
@@ -176,13 +184,15 @@ export function WatchCard({
         <button
           type="button"
           disabled={busy}
-          aria-describedby={clockId}
+          aria-describedby={left !== null ? clockId : undefined}
           onClick={() => void answer({ pass: true })}
           className={PLAIN}
         >
           {own?.pass ? t(own.pass) : t("Let it roll")}
         </button>
-        <span id={clockId} className="check-dim text-xs" aria-live="off"><span className="sr-only">{own?.passing ? t(own.passing) : `${t("It rolls on its own in")} `}</span>{left}s</span>
+        {left !== null ? (
+          <span id={clockId} className="check-dim text-xs" aria-live="off"><span className="sr-only">{own?.passing ? t(own.passing) : `${t("It rolls on its own in")} `}</span>{left}s</span>
+        ) : null}
       </div>
       {asking && picked === null ? <p className="check-dim mt-1 text-xs">{own?.pickFirst ? t(own.pickFirst) : t("Choose whose roll first.")}</p> : null}
       {error ? <p role="alert" className="mt-1.5 text-xs text-red-400">{error}</p> : null}

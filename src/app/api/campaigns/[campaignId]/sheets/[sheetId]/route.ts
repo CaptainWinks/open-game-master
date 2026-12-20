@@ -4,12 +4,13 @@ import { correctionsField } from "@/lib/correction-reasons";
 import { getDatabase } from "@/lib/db/core";
 import { coherentCorrection } from "@/lib/dm/correction-rules";
 import { sheetForViewer } from "@/lib/dm/sheet-view";
-import { getSheetById, patchSheet } from "@/lib/db/sheets";
+import { getSheetById, patchSheet, sheetIsAway } from "@/lib/db/sheets";
 import { insertSheetAudit, type SheetAuditEntry } from "@/lib/db/sheet-audit";
 import { auditRowCorrected, recordTurnCorrection } from "@/lib/db/turn-ledger";
 import { fullPatchSheetSchema } from "@/lib/schemas/sheet";
 import { layOver } from "@/lib/schemas/parse-keeping-valid";
 import { publishPersisted } from "@/lib/events";
+import { requestT } from "@/lib/request-locale";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -26,10 +27,11 @@ export async function PATCH(
   if (isErrorResponse(context)) {
     return context;
   }
+  const t = requestT(request);
 
   const sheet = getSheetById(sheetId);
   if (!sheet || sheet.campaignId !== campaignId) {
-    return Response.json({ error: "Character not found." }, { status: 404 });
+    return Response.json({ error: t("Character not found.") }, { status: 404 });
   }
 
   const raw = await request.json().catch(() => ({}));
@@ -90,11 +92,16 @@ export async function PATCH(
     return { updated, entry, correctionId };
   })();
   if (!saved) {
-    return Response.json({ error: "Character not found." }, { status: 404 });
+    return Response.json({ error: t("Character not found.") }, { status: 404 });
   }
   const { updated, entry, correctionId } = saved;
   publishPersisted(campaignId, "sheet_audit", { entry, characterName: sheet.name });
-  publishPersisted(campaignId, "sheet_updated", { sheet: updated });
+  // A character whose player left the table (issue 997) is edited from the
+  // Gone list, to hand on something the party needs. Its card is not at the
+  // table, and a sheet_updated would put it back on every screen.
+  if (!sheetIsAway(sheet.id)) {
+    publishPersisted(campaignId, "sheet_updated", { sheet: updated });
+  }
 
   // The lead corrects numbers; the owner's notes are still the owner's.
   return Response.json({

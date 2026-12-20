@@ -17,6 +17,8 @@
 // old document, a WorldForge export) comes out the right shape and within
 // its caps, never as an exception.
 
+import { textKey } from "../language/text-logic.ts";
+
 export const SHELVES = ["npc", "location", "faction", "lore"] as const;
 export type Shelf = (typeof SHELVES)[number];
 
@@ -29,6 +31,19 @@ export const SHELF_LABELS: Record<Shelf, string> = {
 
 export const LORE_CATEGORIES = ["geography", "factions", "history", "magic", "culture", "religion", "other"] as const;
 export type LoreCategory = (typeof LORE_CATEGORIES)[number];
+// A category's words on screen, the ones the World Lore and Lore panel use
+// and the dictionaries hold. The ids themselves went through t() and three
+// of them (geography, factions, history) have no entry, so they showed in
+// English in every other language.
+export const LORE_CATEGORY_LABELS: Record<LoreCategory, string> = {
+  geography: "Geography",
+  factions: "Factions",
+  history: "History",
+  magic: "Magic",
+  culture: "Culture",
+  religion: "Religion",
+  other: "Other",
+};
 
 export const FIELD_KINDS = ["text", "number", "select", "year"] as const;
 export type FieldKind = (typeof FIELD_KINDS)[number];
@@ -183,10 +198,13 @@ export type Region = { id: string; name: string; points: XY[]; color: string; re
 // What an Atlas map is to the table (audit finding WF-09). Every Atlas map
 // is an illustrated, navigational picture; "region" says this one is laid
 // over the campaign's playable Region map edge to edge, so its pins can
-// place their places there (src/lib/worldforge/atlas-frame.ts). A world
-// has at most one. A prepared battle map is another thing again, with
-// combat geometry of its own: no picture here ever supplies walls, terrain
-// or light.
+// place their places there (src/lib/worldforge/atlas-frame.ts). A campaign
+// of several realms (issue 1352) has a Region map per realm, so a world
+// has at most one such map per realm; `regionRealm` names which, and is
+// absent for the home realm, which is what every map made before realms
+// stood over. A prepared battle map is another thing again, with combat
+// geometry of its own: no picture here ever supplies walls, terrain or
+// light.
 export const MAP_ROLES = ["atlas", "region"] as const;
 export type MapRole = (typeof MAP_ROLES)[number];
 
@@ -211,13 +229,33 @@ export const ASPECT_RANGE = { min: 0.1, max: 10 } as const;
 // projection, src/lib/worldforge/party-atlas.ts). Absent, it is the DM's
 // alone: a map is shown only by the reviewed step (src/lib/db/party-atlas.ts),
 // and the editor's saves may hide one but never show it.
-export type AtlasMap = { id: string; name: string; image: string; parentPinId: string; regions: Region[]; role?: MapRole; frame?: MapFrame; party?: "shown" };
+export type AtlasMap = { id: string; name: string; image: string; parentPinId: string; regions: Region[]; role?: MapRole; regionRealm?: string; frame?: MapFrame; party?: "shown" };
 // `regionLink` is the place ref this pin was bound for with "Place this
 // location in the Region": while the pin still names that place and stands
 // on the Region's map, the two move together. A binding is only ever made
 // by that explicit step (src/lib/db/atlas-region.ts), never inferred.
 // `hidden` keeps the pin off the party's Atlas, as for a region.
-export type Pin = { id: string; mapId: string; x: number; y: number; name: string; ref: string; linkedMapId: string; notes: string; regionLink?: string; hidden?: true };
+// `opensRealm` makes the pin a door to a realm's playable Region map (issue
+// 1352): a realm id, or PIN_HOME_REALM for the home realm, whose own id is
+// empty. The party's Atlas offers it only for a realm the table knows of
+// (src/lib/worldforge/party-atlas.ts).
+export type Pin = { id: string; mapId: string; x: number; y: number; name: string; ref: string; linkedMapId: string; notes: string; regionLink?: string; opensRealm?: string; hidden?: true };
+
+// The home realm as a pin names it: its own id is "" (HOME_REALM,
+// src/lib/realms/realm-logic.ts), which a field cannot hold and still be
+// there.
+export const PIN_HOME_REALM = "home";
+
+// The realm whose Region map a pin opens, or null for none.
+export function pinOpensRealm(pin: Pick<Pin, "opensRealm">): string | null {
+  if (!pin.opensRealm) return null;
+  return pin.opensRealm === PIN_HOME_REALM ? "" : pin.opensRealm;
+}
+
+// The value a pin keeps to open a realm's Region map.
+export function opensRealmValue(realmId: string): string {
+  return realmId || PIN_HOME_REALM;
+}
 
 // Where an imported row or entry came from ("<source>|<slice>|<id there>")
 // and how each of its values read: "<source reading>.<local reading>" as of
@@ -239,7 +277,9 @@ export const KEPT_KEYS = ["name", "tagline", "text", "article", "aliases", "tags
 export type Origin = { from: string; at: Record<string, string>; kept?: Record<string, KeptValue> };
 
 export type WorldDoc = {
-  version: 1;
+  // 2 once the world has had the plain lore category types offered
+  // (withCategoryTypes); a document kept before them reads as 1.
+  version: 1 | 2;
   types: WorldType[];
   entries: Record<string, Entry>;
   links: WorldLink[];
@@ -290,12 +330,45 @@ export const LINK_LABELS = [
   "superior of", "reports to", "liege of", "vassal of",
 ] as const;
 
+// How a link reads from its other end, for the words that have a mirror:
+// Irene "parent of" Ashley is Ashley "child of" Irene. An entry's page lists
+// such a link with its own (issue 1267), where it read as a sentence about
+// the entry under them, away from the links the entry has.
+export const LINK_MIRRORS: Readonly<Record<string, string>> = {
+  "parent of": "child of",
+  "child of": "parent of",
+  "spouse of": "spouse of",
+  "sibling of": "sibling of",
+  "superior of": "reports to",
+  "reports to": "superior of",
+  "liege of": "vassal of",
+  "vassal of": "liege of",
+  "allied with": "allied with",
+  "enemy of": "enemy of",
+  "friend of": "friend of",
+  "rival of": "rival of",
+};
+
 export const TYPE_COLORS = ["#c44444", "#3d9e9e", "#c9a84c", "#a090e0", "#d08a3c", "#5d9b8a", "#b8608a", "#7a6e54", "#8a9bb8", "#7da868"];
 
 const ALIGNMENTS = ["lawful good", "neutral good", "chaotic good", "lawful neutral", "neutral", "chaotic neutral", "lawful evil", "neutral evil", "chaotic evil"];
 
-// The types a new world starts with: WorldForge's five, plus the two a
-// fantasy table reaches for first.
+// A plain lore type for each lore category no default type files under
+// without fields of its own, named as the World Lore and Lore panel name
+// the category (issue 1267). Lore written there (and the DM's) carries a
+// category and no type, and read as Other in the wiki whatever its
+// category was. Artifact and Deity file under magic and religion, but a
+// lore entry about how magic works is no artifact (audit WF-08).
+const CATEGORY_TYPES: WorldType[] = [
+  { id: "t_geography", name: "Geography", color: "#7da868", shelf: "lore", loreCategory: "geography", fields: [] },
+  { id: "t_lore_factions", name: "Factions", color: "#b8608a", shelf: "lore", loreCategory: "factions", fields: [] },
+  { id: "t_history", name: "History", color: "#8a9bb8", shelf: "lore", loreCategory: "history", fields: [] },
+  { id: "t_magic", name: "Magic", color: "#7f8fd8", shelf: "lore", loreCategory: "magic", fields: [] },
+  { id: "t_religion", name: "Religion", color: "#c27c6a", shelf: "lore", loreCategory: "religion", fields: [] },
+];
+
+// The types a new world starts with: WorldForge's five, the two a fantasy
+// table reaches for first, and a plain one for each lore category.
 export function defaultTypes(): WorldType[] {
   const field = (id: string, name: string, kind: FieldKind, extra: Partial<FieldDef> = {}): FieldDef => ({
     id, name, kind, options: [], authorOnly: false, role: "", ...extra,
@@ -307,12 +380,30 @@ export function defaultTypes(): WorldType[] {
     { id: "t_artifact", name: "Artifact", color: "#a090e0", shelf: "lore", loreCategory: "magic", fields: [field("f_maker", "Made by", "text")] },
     { id: "t_deity", name: "Deity", color: "#d08a3c", shelf: "lore", loreCategory: "religion", fields: [field("f_domains", "Domains", "text"), field("f_alignment", "Alignment", "select", { options: ALIGNMENTS })] },
     { id: "t_culture", name: "Culture", color: "#5d9b8a", shelf: "lore", loreCategory: "culture", fields: [] },
+    ...CATEGORY_TYPES.map((type) => ({ ...type, fields: [] })),
     { id: "t_other", name: "Other", color: "#7a6e54", shelf: "lore", loreCategory: "other", fields: [] },
   ];
 }
 
+// A world kept before the plain category types (document version 1) gets
+// them once, before its Other, unless it already has a plain type for that
+// category or a type of that name. Version 2 marks it done, so a type the
+// author removes afterwards stays removed.
+function withCategoryTypes(types: WorldType[]): WorldType[] {
+  const named = new Set(types.map((type) => textKey(type.name)));
+  const missing = CATEGORY_TYPES.filter(
+    (plain) =>
+      !types.some((type) => type.id === plain.id) &&
+      !named.has(textKey(plain.name)) &&
+      !types.some((type) => type.shelf === "lore" && type.loreCategory === plain.loreCategory && !type.fields.length),
+  ).map((type) => ({ ...type, fields: [] }));
+  if (!missing.length || types.length + missing.length > LIMITS.types) return types;
+  const at = types.findIndex((type) => type.shelf === "lore" && type.loreCategory === "other");
+  return at < 0 ? [...types, ...missing] : [...types.slice(0, at), ...missing, ...types.slice(at)];
+}
+
 export function emptyDoc(): WorldDoc {
-  return { version: 1, types: defaultTypes(), entries: {}, links: [], folders: [], calendars: [], events: [], secrets: [], stubs: [], maps: [], pins: [] };
+  return { version: 2, types: defaultTypes(), entries: {}, links: [], folders: [], calendars: [], events: [], secrets: [], stubs: [], maps: [], pins: [] };
 }
 
 // ---- refs ----
@@ -525,7 +616,9 @@ const readers: { [K in Exclude<Slice, "entries" | "types">]: (value: unknown) =>
       name,
       image: uploadedPath(raw.image),
       parentPinId: idOf(raw.parentPinId),
-      ...(raw.role === "region" ? { role: "region" as const } : {}),
+      // The realm is read only beside the role: a map over no Region is
+      // over no realm's either.
+      ...(raw.role === "region" ? { role: "region" as const, ...(idOf(raw.regionRealm) ? { regionRealm: idOf(raw.regionRealm) } : {}) } : {}),
       ...(frame ? { frame } : {}),
       ...(raw.party === "shown" ? { party: "shown" as const } : {}),
       regions: uniqueById(
@@ -545,7 +638,8 @@ const readers: { [K in Exclude<Slice, "entries" | "types">]: (value: unknown) =>
     const id = idOf(raw.id);
     const mapId = idOf(raw.mapId);
     if (!id || !mapId) return null;
-    const pin: Pin = { id, mapId, x: unit(raw.x), y: unit(raw.y), name: str(raw.name, 80), ref: ref(raw.ref), linkedMapId: idOf(raw.linkedMapId), notes: str(raw.notes, 400), ...(raw.hidden === true ? { hidden: true as const } : {}) };
+    const opensRealm = idOf(raw.opensRealm).slice(0, 40);
+    const pin: Pin = { id, mapId, x: unit(raw.x), y: unit(raw.y), name: str(raw.name, 80), ref: ref(raw.ref), linkedMapId: idOf(raw.linkedMapId), notes: str(raw.notes, 400), ...(opensRealm ? { opensRealm } : {}), ...(raw.hidden === true ? { hidden: true as const } : {}) };
     // Bound for a place, and only for the place the pin still names.
     const link = ref(raw.regionLink);
     return link && link === pin.ref && parseRef(link)?.shelf === "location" ? { ...pin, regionLink: link } : pin;
@@ -568,19 +662,27 @@ export function readSlice<K extends Slice>(slice: K, value: unknown): WorldDoc[K
   const read = readers[slice as Exclude<Slice, "entries" | "types">] as (value: unknown) => { id: string } | null;
   const rows = uniqueById(list(value, LIMITS[slice as Exclude<Slice, "entries" | "types">]).map((item) => read(item)).filter((row): row is { id: string } => row !== null));
   if (slice === "maps") {
-    // One map stands over the Region at a time: the first that says so.
-    const first = (rows as AtlasMap[]).find((atlas) => atlas.role === "region");
-    return (rows as AtlasMap[]).map((atlas) => (atlas.role === "region" && atlas !== first ? withoutRole(atlas) : atlas)) as unknown as WorldDoc[K];
+    // One map stands over each realm's Region at a time: the first that
+    // says so. A map with no realm stands over the home realm's.
+    const taken = new Set<string>();
+    return (rows as AtlasMap[]).map((atlas) => {
+      if (atlas.role !== "region") return atlas;
+      const realm = atlas.regionRealm ?? "";
+      if (taken.has(realm)) return withoutRole(atlas);
+      taken.add(realm);
+      return atlas;
+    }) as unknown as WorldDoc[K];
   }
   return rows as unknown as WorldDoc[K];
 }
 
 function withoutRole(atlas: AtlasMap): AtlasMap {
-  return without(atlas, "role");
+  return without(atlas, "role", "regionRealm");
 }
 
-// A map or pin with its Region fields taken off (role, frame, regionLink).
-export function without<T extends AtlasMap | Pin>(row: T, ...keys: Array<"role" | "frame" | "regionLink">): T {
+// A map or pin with its Region fields taken off (role and the realm it
+// stood over, frame, regionLink).
+export function without<T extends AtlasMap | Pin>(row: T, ...keys: Array<"role" | "regionRealm" | "frame" | "regionLink">): T {
   const copy: Record<string, unknown> = { ...row };
   for (const key of keys) delete copy[key];
   return copy as T;
@@ -642,6 +744,7 @@ export function readDoc(value: unknown): WorldDoc {
     }
   }
   if (raw.origins !== undefined) doc.origins = readOrigins(raw.origins);
+  if (raw.types !== undefined && raw.version !== 2) doc.types = withCategoryTypes(doc.types);
   return doc;
 }
 
@@ -650,10 +753,23 @@ export function readDoc(value: unknown): WorldDoc {
 // tool and never typed in WorldForge) used to read as the first of them,
 // Artifact, which says an item exists where none does (audit WF-08). It
 // reads as the shelf's "other" type, when the world still has one.
-export function typeFor(doc: Pick<WorldDoc, "types">, shelf: Shelf, typeId: string): WorldType {
+//
+// A lore entry's `category` is its row's, the one the DM files it under and
+// the World Lore and Lore panel set (issue 1267). An entry with no type of
+// its own reads as the world's plain type for that category, one with no
+// fields: never Artifact or Deity, which say a thing or a god exists (WF-08);
+// with no plain type it reads as Other. So does one whose type files under
+// another category: the row changed after the type was given (the Lore
+// panel), or the entry was only ever filed under the plainest type when an
+// edit in the wiki saved it.
+export function typeFor(doc: Pick<WorldDoc, "types">, shelf: Shelf, typeId: string, category?: LoreCategory): WorldType {
   const plainest = (types: WorldType[]) =>
     types.find((type) => type.shelf === shelf && (shelf !== "lore" || type.loreCategory === "other")) ?? types.find((type) => type.shelf === shelf);
-  return doc.types.find((type) => type.id === typeId && type.shelf === shelf) ?? plainest(doc.types) ?? plainest(defaultTypes())!;
+  const own = doc.types.find((type) => type.id === typeId && type.shelf === shelf);
+  if (shelf === "lore" && category && own?.loreCategory !== category) {
+    return doc.types.find((type) => type.shelf === "lore" && type.loreCategory === category && !type.fields.length) ?? plainest(doc.types) ?? plainest(defaultTypes())!;
+  }
+  return own ?? plainest(doc.types) ?? plainest(defaultTypes())!;
 }
 
 // Every ref in the document rewritten through `map`; a ref that maps to

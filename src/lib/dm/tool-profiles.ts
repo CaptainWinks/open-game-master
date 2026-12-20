@@ -26,6 +26,29 @@ export type ToolDefLike = {
   function: { name: string; description?: string; parameters?: unknown };
 };
 
+// The scene list is long enough to crowd other tools out of a small
+// window. Offer it once per call, keeping the choices unique to ambience.
+// A tool offered without move_party keeps its own complete list. Leave
+// the original schemas intact for the server's argument checks.
+export function shareSceneChoices(tools: ToolDefLike[]): ToolDefLike[] {
+  type Schema = { properties?: Record<string, { enum?: string[] }> };
+  const move = tools.find((tool) => tool.function.name === "move_party");
+  const scenes = (move?.function.parameters as Schema)?.properties?.scene?.enum;
+  if (!scenes?.length) return tools;
+  return tools.map((tool) => {
+    const { name, parameters } = tool.function;
+    if (name !== "update_location" && name !== "set_ambience") return tool;
+    const key = name === "set_ambience" ? "bed" : "scene";
+    const schema = parameters as Schema;
+    const choices = schema.properties?.[key]?.enum;
+    if (!choices || !scenes.every((scene) => choices.includes(scene))) return tool;
+    const extra = choices.filter((id) => !scenes.includes(id));
+    const description = ["A move_party scene", ...extra].join(", ") + ".";
+    const properties = { ...schema.properties, [key]: { type: "string", description } };
+    return { ...tool, function: { ...tool.function, parameters: { ...schema, properties } } };
+  });
+}
+
 // Offered in every compact call.
 const CORE_ALWAYS = [
   "request_roll",
@@ -105,6 +128,7 @@ export type ToolGroupId =
   | "pets"
   | "relationships"
   | "picture"
+  | "secrets"
   | "core"
   | "fight";
 
@@ -155,6 +179,9 @@ export const TOOL_GROUPS: Record<ToolGroupId, { summary: string; tools: readonly
   pets: { summary: "familiars, pets and animal companions", tools: ["summon_pet", "pet_attack", "dismiss_pet", "apply_damage"] },
   relationships: { summary: "bonds, romance and their endings", tools: ["relationship_beat", "romance_advance", "relationship_end", "relationship_scheme"] },
   picture: { summary: "a picture of the scene", tools: ["generate_image"] },
+  // Opened by itself while the board keeps something from the players
+  // (ProfileSignals.boardSecrets); one call away to hide something first.
+  secrets: { summary: "hiding or showing a creature, marker or secret door on the map", tools: ["hide_or_reveal"] },
   // The cores, last so a tool another group names opens that group first
   // (groupOfTool). Every compact call offers them whole but the narrowest,
   // the essentials step of compactToolsThatFit (src/lib/dm/turn.ts), where
@@ -231,6 +258,9 @@ export type ProfileSignals = {
   advanceReady?: boolean;
   // A faction is in play (src/lib/dm/faction-attention.ts factionsInPlay).
   factions?: boolean;
+  // The board up keeps a creature, a marker or a secret door from the
+  // players (src/lib/dm/board-secrets.ts boardSecretsNow).
+  boardSecrets?: boolean;
   // The newest player lines at an English table, read for the English words
   // of ENGLISH_INTENT (none at another table), and the tool a card played
   // from the Hand names.
@@ -276,6 +306,7 @@ export function autoGroups(signals: ProfileSignals): Set<ToolGroupId> {
   if (signals.caster) groups.add("spells");
   if (signals.advanceReady) groups.add("relationships");
   if (signals.factions) groups.add("factions");
+  if (signals.boardSecrets) groups.add("secrets");
   const text = signals.englishPlayerText ?? "";
   for (const [group, pattern] of ENGLISH_INTENT) {
     if (pattern.test(text)) groups.add(group);
@@ -373,17 +404,30 @@ export const COMPACT_OMITS: Record<string, string[]> = {
   // Where an enemy steps down from its mount (issue 1091): with neither, the
   // nearest open square beside it.
   dismount: ["x", "y"],
+  // The light on what a check by sight looks at (place-light.ts
+  // rollerLight): with it a shop turn's group no longer fitted the 16K core.
+  // The question a check in the dark asks names it, and is heard.
+  request_roll: ["seenIn"],
+  group_check: ["seenIn"],
+  // What goods no list has are, and a scroll's spell (issue 1317): with them
+  // a shop turn's group no longer fitted the 16K core. A purchase of such
+  // goods is refused by the gate naming both (ai-gate.ts itemFacts), and the
+  // retry that sends them is read.
+  purchase: ["items[].tags", "items[].spell"],
 };
 
-// Arguments only a table with a pet can use (ProfileSignals.pets): a compact
-// call to a table with none leaves them off. heal's petName alone is about 20
-// tokens, and the 16K core had less than that to spare once it came (a shop
-// turn's group no longer fitted beside it).
+// Arguments only a table with a pet can use (ProfileSignals.pets): a call to
+// a table with none leaves them off, on every profile (turn.ts dmTurnTools).
+// heal's petName alone is about 20 tokens, and the 16K core had less than
+// that to spare once it came (a shop turn's group no longer fitted beside
+// it); request_roll's (a pet's own check, issue 1219) left a 48K window under
+// the trimmed set's spare room.
 export const COMPACT_PET_FIELDS: Record<string, string[]> = {
   heal: ["petName"],
+  request_roll: ["petName"],
 };
 
-// `tool` as a table with no pet is offered it in a compact call.
+// `tool` as a table with no pet is offered it.
 export function withoutPetFields<T extends ToolDefLike>(tool: T): T {
   const omit = COMPACT_PET_FIELDS[tool.function.name];
   const schema = tool.function.parameters as { properties?: Record<string, unknown> } | undefined;

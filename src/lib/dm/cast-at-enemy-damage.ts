@@ -12,8 +12,8 @@ import { elementalAdeptApplies, flamesOfPhlegethosApplies, floorDamageDice, rero
 import type { Campaign } from "@/lib/db/campaigns";
 import type { Encounter, EncounterEnemy } from "@/lib/db/encounters";
 import type { DmTurn } from "@/lib/db/dm-turns";
-import { rollCard } from "@/lib/dm/action-common";
-import { rollAgainst } from "@/lib/roll-labels";
+import { wordedCard } from "@/lib/dm/roll-card";
+import { castParts, foeTarget } from "@/lib/roll-parts";
 import { spellDamageFor, spellFactsFor, spellMechanicsFor, spellSchoolFor } from "@/lib/content";
 import { spellKill } from "@/lib/dm/ar-ws-harvest";
 import { splitDamageExpression, typedRollExpression, typedShares, type SpellDicePart } from "@/lib/dm/aoe-parts";
@@ -81,6 +81,16 @@ export function landSpellDamage(input: {
   // resistance, and any 1 rolled on their damage dice counts as a 2". So a
   // spell that deals the type at all has every die floored, Ice Storm's hail
   // with its cold, while resistance is set aside for the chosen type alone.
+  // A save that stops all of it throws no dice, as at a table: the caster
+  // rolls damage for a creature that failed. The card used to show a 6 for a
+  // Sacred Flame the target took nothing from, and a Destructive Wrath, an
+  // Empowered Spell or a once-a-turn rider was spent on dice that never
+  // landed (live table of 2026-12-12). A roll the casting already made for
+  // an earlier creature stays as it is.
+  if (saved && !halfOnSave && !riders.potentCantrip && !mech?.riders?.damageIgnoresSave && sharedRoll === undefined) {
+    base.damage = 0;
+    return { dealt: 0, rolled: null, rolledSecond: null };
+  }
   const adept = elementalAdeptApplies(sheet, damageType);
   // A spell of two types (Blazing Chariot's fire and radiant): its last dice
   // deal the second type and meet that type's resistance. Each type is a part
@@ -123,7 +133,7 @@ export function landSpellDamage(input: {
   const outcome = !rolls
     ? null
     : // Empowered Spell paid for this cast throws its low dice again (mt-srd-metamagic.ts).
-      rollCard(campaign, turn, sheet.id, "damage", rollAgainst(spellName, enemy.displayName), typedRollExpression(parts), { kind: "sheet", id: sheet.id, name: sheet.name }, empowered);
+      wordedCard(campaign, turn, sheet.id, "damage", castParts(spellName, foeTarget(enemy)), typedRollExpression(parts), { kind: "sheet", id: sheet.id, name: sheet.name }, empowered);
   if (outcome && empowered.empower) {
     base.empowered = empoweredLine(empowered.empower);
   }
@@ -138,7 +148,7 @@ export function landSpellDamage(input: {
   let landed = burst?.outcome ?? outcome;
   if (landed && catalystRerolls(holder)) {
     spendCatalystReroll(holder);
-    const again = rollCard(campaign, turn, sheet.id, "damage", rollAgainst(spellName, enemy.displayName), typedRollExpression(parts), { kind: "sheet", id: sheet.id, name: sheet.name });
+    const again = wordedCard(campaign, turn, sheet.id, "damage", castParts(spellName, foeTarget(enemy)), typedRollExpression(parts), { kind: "sheet", id: sheet.id, name: sheet.name });
     base.catalystStone = `Stone of the Magnum Opus: the dice thrown again, ${landed.total} then ${again.total}; ${again.total > landed.total ? "the second" : "the first"} kept.`;
     landed = again.total > landed.total ? again : landed;
   }

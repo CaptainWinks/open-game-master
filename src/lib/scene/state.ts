@@ -42,6 +42,16 @@ export type TitleCard = {
   at: number;
 };
 
+// A pop scare's picture, painted and landing now (src/lib/dm/scare.ts).
+export type ScareEvent = {
+  id: string;
+  url: string;
+  // The calm picture it changes from, when it is one that changes.
+  from?: string;
+  sting?: string;
+  at: number;
+};
+
 export type CameraEvent = {
   mode: "pull" | "lock" | "free";
   // Tile coordinates of the centre and a zoom factor, when pulling or locking.
@@ -67,20 +77,25 @@ export type HandoutShown = {
   at: number;
 };
 
-export function dayPartOf(hour: number): DayPart {
-  if (hour < 5 || hour >= 22) {
+// The part of the day a screen draws, by the sun of the season
+// (src/lib/dm/sun-logic.ts): dawn is the twilight hour before sunrise and
+// dusk the one after sunset, wherever the season puts them. Evening is the
+// dark between dusk and the late night, so a winter evening is drawn as one
+// from five o'clock, and a summer's day runs straight into its dusk.
+export function dayPartOf(hour: number, sun: { sunrise: number; sunset: number }): DayPart {
+  if (hour < sun.sunrise - 1 || hour >= 22) {
     return "night";
   }
-  if (hour < 7) {
+  if (hour < sun.sunrise) {
     return "dawn";
   }
   if (hour < 12) {
     return "morning";
   }
-  if (hour < 17) {
+  if (hour < sun.sunset) {
     return "day";
   }
-  if (hour < 19) {
+  if (hour < sun.sunset + 1) {
     return "dusk";
   }
   return "evening";

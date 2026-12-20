@@ -19,6 +19,9 @@ import {
 // number of turns (no waypoint, beat, new place or fight) gets a "stall"
 // note asking the DM to bring the [NOW] beat closer. The DM follows the
 // players while they are busy, and pushes only when play stands still.
+// A turn that ended a fight or settled a beat is a peak (issue #1330): its
+// win lands before the next trouble, so the surprise and encounter dice skip
+// it, drop what they had queued and start their clocks again.
 
 export type SparkKind = "surprise" | "encounter" | "world" | "stall";
 
@@ -132,6 +135,11 @@ const STALL_SPARK =
 // and the end of a turn is the story moving.
 export type StoryMark = { beat: number; ticked: number; settled: number; place: string; fight: string };
 
+// A peak: the turn ended the fight the party was in, or settled a beat.
+export function storyPeaked(before: StoryMark, after: StoryMark): boolean {
+  return Boolean(before.fight && !after.fight) || after.settled > before.settled;
+}
+
 export function storyMoved(before: StoryMark, after: StoryMark): boolean {
   return (
     before.beat !== after.beat ||
@@ -174,6 +182,26 @@ export function pacedTickConfig(config: TickConfig, pace: CombatPace | undefined
       };
 }
 
+// A d1000 chance scaled by a realm's danger (100 = the campaign's usual
+// odds, 200 twice as often, 0 never), kept inside the die.
+export function scaleByDanger(permille: number, danger: number): number {
+  const share = Number.isFinite(danger) ? Math.max(0, danger) / 100 : 1;
+  return Math.max(0, Math.min(1000, Math.round(permille * share)));
+}
+
+// A realm's danger (issue 1352; 100 = the campaign's usual odds, 200 twice
+// as often, 0 never) on the per-turn encounter dice: the climb and the cap
+// scale together, so a quiet demiplane finds the party less often and a
+// plane of fire more, at any combat pace. The surprise and stall dice are
+// the story's, not the land's, and stay as they are.
+export function dangerTickConfig(config: TickConfig, danger: number): TickConfig {
+  if (danger === 100) {
+    return config;
+  }
+  const { slope, cap } = config.encounter;
+  return { ...config, encounter: { ...config.encounter, slope: scaleByDanger(slope, danger), cap: scaleByDanger(cap, danger) } };
+}
+
 function pushSpark(sparks: Spark[], spark: Spark): Spark[] {
   // One pending spark per kind; newest wins, queue stays bounded.
   return [...sparks.filter((entry) => entry.kind !== spark.kind), spark].slice(-MAX_SPARKS);
@@ -188,31 +216,38 @@ export type TickResult = {
 };
 
 // One post-turn tick. Pure: dice come from the injected rng. `moved` is
-// whether the turn just played moved the story (storyMoved).
+// whether the turn just played moved the story (storyMoved), `peaked`
+// whether it ended a fight or settled a beat (storyPeaked).
 export function tickWorld(
   state: WorldTickState,
   worldArcs: WorldArc[],
-  options: { inEncounter: boolean; moved?: boolean },
+  options: { inEncounter: boolean; moved?: boolean; peaked?: boolean },
   rng: Rng,
   config: TickConfig = DEFAULT_TICK_CONFIG,
 ): TickResult {
   const roll = () => Math.floor(rng() * 1000);
-  let sparks = state.sparks;
+  const peaked = options.peaked === true;
+  // A peak keeps only the off-screen world's news: a surprise, an encounter
+  // or a stall note queued before it would land on the win itself.
+  let sparks = peaked ? state.sparks.filter((spark) => spark.kind === "world") : state.sparks;
   const next: WorldTickState = {
     turnCount: state.turnCount + 1,
-    sinceSurprise: state.sinceSurprise + 1,
-    sinceEncounter: state.sinceEncounter + 1,
+    sinceSurprise: peaked ? 0 : state.sinceSurprise + 1,
+    sinceEncounter: peaked ? 0 : state.sinceEncounter + 1,
     // A fight is the story moving; so is anything the turn changed.
-    sinceMoved: options.moved || options.inEncounter ? 0 : state.sinceMoved + 1,
+    sinceMoved: options.moved || options.inEncounter || peaked ? 0 : state.sinceMoved + 1,
     arcWaits: { ...state.arcWaits },
     sparks,
   };
 
-  if (roll() < surpriseChance(next.sinceSurprise, config)) {
+  // No dice for trouble on the turn of a win.
+  if (!peaked && roll() < surpriseChance(next.sinceSurprise, config)) {
     sparks = pushSpark(sparks, { kind: "surprise", text: SURPRISE_SPARK });
     next.sinceSurprise = 0;
   }
-  if (options.inEncounter) {
+  if (peaked) {
+    // Its clock already starts again from the win (above).
+  } else if (options.inEncounter) {
     // Combat pauses the encounter clock entirely.
     next.sinceEncounter = state.sinceEncounter;
   } else if (roll() < encounterChance(next.sinceEncounter, config)) {
@@ -299,8 +334,10 @@ export function timeskipDisturbance(
   stretches: number,
   pace: CombatPace | undefined,
   rng: Rng,
+  // The realm's danger, as dangerTickConfig reads it (issue 1352).
+  danger = 100,
 ): string | null {
-  const chance = TIMESKIP_ENCOUNTER_PERMILLE[pace ?? "balanced"];
+  const chance = scaleByDanger(TIMESKIP_ENCOUNTER_PERMILLE[pace ?? "balanced"], danger);
   const count = Math.max(0, Math.min(stretches, 12));
   for (let index = 0; index < count; index += 1) {
     if (Math.floor(rng() * 1000) < chance) {

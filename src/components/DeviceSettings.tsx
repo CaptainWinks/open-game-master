@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { readStored, writeStored } from "@/lib/safe-storage";
 import { DiceSourcesPanel } from "@/app/campaigns/[campaignId]/DiceSourcesDialog";
 import {
   PTT_KEY,
@@ -15,6 +16,7 @@ import {
 } from "@/app/campaigns/[campaignId]/useVoicePrefs";
 import {
   MIC_GAIN_MAX,
+  openMic,
   registerOutput,
   releaseOutput,
   supportsOutputSelection,
@@ -33,13 +35,7 @@ import {
   useShakeToRoll,
   writeShakeToRoll,
 } from "@/lib/dice/shake-to-roll";
-import {
-  isEffectsAuto,
-  useEffectsMode,
-  useTurnChime,
-  writeEffectsMode,
-  writeTurnChime,
-} from "@/lib/effects-mode";
+import { useTurnChime, writeTurnChime } from "@/lib/effects-mode";
 import { SectionHead } from "@/components/ui/SectionHead";
 import { Select, type SelectOption } from "@/components/ui/Select";
 import { Slider as KitSlider } from "@/components/ui/Slider";
@@ -160,9 +156,9 @@ function useMicMeter(deviceId: string, gain: number) {
     stopRef.current?.();
     stopRef.current = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: deviceId ? { deviceId: { ideal: deviceId } } : true,
-      });
+      // Opened as dictation and the call open it, so the bar shows the
+      // microphone they would use.
+      const { stream } = await openMic(deviceId);
       const context = new AudioContext();
       const analyser = context.createAnalyser();
       analyser.fftSize = 512;
@@ -249,7 +245,7 @@ function useAudioFlag(field: AudioPrefField, fallback: boolean): boolean {
       };
     },
     () => {
-      const stored = window.localStorage.getItem(key);
+      const stored = readStored(key);
       return stored === null ? fallback : stored === "1";
     },
     () => fallback,
@@ -270,7 +266,7 @@ function useAudioLevel(field: AudioPrefField, fallback: number): number {
     () => {
       // A saved zero is a level, not an absence (the same reading PR 219
       // gave the narration hook); only nothing stored, or junk, falls back.
-      const stored = window.localStorage.getItem(key);
+      const stored = readStored(key);
       if (stored === null) {
         return fallback;
       }
@@ -505,7 +501,7 @@ function DiceSection() {
   const t = useT();
   const dice3d = useSyncExternalStore(
     subscribeDice3d,
-    () => window.localStorage.getItem(DICE3D_KEY) !== "off",
+    () => readStored(DICE3D_KEY) !== "off",
     () => true,
   );
   const shake = useShakeToRoll();
@@ -519,7 +515,7 @@ function DiceSection() {
           label={t("Roll 3D dice on the table")}
           on={dice3d}
           onChange={(on) => {
-            window.localStorage.setItem(DICE3D_KEY, on ? "on" : "off");
+            writeStored(DICE3D_KEY, on ? "on" : "off");
             window.dispatchEvent(new Event(DICE3D_EVENT));
           }}
         />
@@ -538,10 +534,13 @@ function DiceSection() {
               }}
             />
             <p className="mt-1 text-xs text-stone-500">
-              {t("Your rolls wait for you at the table; shake this device to roll them. A tap works too.")}
+              {t("Shake this device to roll your digital dice. Pressing Roll or throwing the die works too.")}
             </p>
           </div>
         ) : null}
+        <p className="text-xs text-stone-500">
+          {t("Who rolls your dice (the server, you on screen with digital dice, or you with physical dice) is your choice at each table, in its Dice menu.")}
+        </p>
         <SectionHead title={t("Physical dice")} glyph="tab-dice" level="h4" className="mb-0" />
         <DiceSourcesPanel />
       </div>
@@ -549,47 +548,17 @@ function DiceSection() {
   );
 }
 
-// The decorative half of the board (particles, breathing auras, weather,
-// the drift on scene art). Facts always play; this is what a slow phone
-// turns off. "Auto" follows the device's reported memory and the app
-// shell's device class (src/lib/effects-mode.ts).
+// The board's own extras on this device. How much of it moves (Full,
+// Lighter, Still) is Motion, beside the theme and text size
+// (DisplayOptions.tsx), so it has one home on the website and in the apps.
 function EffectsSection() {
   const t = useT();
-  const mode = useEffectsMode();
   const chime = useTurnChime();
-  const [auto, setAuto] = useState(() => isEffectsAuto());
   const [painted, setPainted] = useState(() => paintedMapsOn());
   return (
     <section>
       <SectionHead title={t("Effects")} glyph="cue-arcane" />
       <div className="space-y-3">
-        <Switch
-          label={t("Full effects on the board and scene")}
-          on={mode === "full"}
-          onChange={(on) => {
-            writeEffectsMode(on ? "full" : "low");
-            setAuto(false);
-          }}
-        />
-        <p className="text-xs text-stone-500">
-          {auto
-            ? mode === "low"
-              ? t("Set to low automatically for this device. Hits, numbers and rings still play.")
-              : t("Chosen automatically for this device.")
-            : t("Chosen by you.")}
-          {!auto ? (
-            <button
-              type="button"
-              onClick={() => {
-                writeEffectsMode("auto");
-                setAuto(true);
-              }}
-              className={cn(ui.btnSmall, "ml-2 px-2 py-0.5 text-[11px]")}
-            >
-              {t("Let the device decide")}
-            </button>
-          ) : null}
-        </p>
         <Switch
           label={t("Painted battle maps")}
           on={painted}

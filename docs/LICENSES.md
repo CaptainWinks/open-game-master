@@ -2,10 +2,32 @@
 
 ## Application
 
-Open Game Master is a fork of
-[Open Dungeon](https://github.com/newideas99/open-dungeon) by Jacob Ferrari,
-released under the MIT license. This fork keeps the MIT license; see
-[LICENSE](../LICENSE).
+Open Game Master is its own application, MIT licensed; see
+[LICENSE](../LICENSE). The parts of it that came from other projects are
+listed below, each under its own terms.
+
+## Optional local narration
+
+Built-in Kokoro is not part of Open Game Master's code, its Docker image or
+its apps. When an admin selects **Download Kokoro**, the host fetches these
+itself, each at a pinned version and checked against its SHA-256 digest:
+
+- the English voices and quantized weights of
+  [hexgrad's Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) from
+  [ONNX Community](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX)
+  (Apache-2.0);
+- [phonemizer](https://github.com/xenova/phonemizer.js) 1.2.1 from npm. Its
+  package lists Apache-2.0, but its build embeds
+  [eSpeak NG](https://github.com/espeak-ng/espeak-ng) compiled to
+  WebAssembly, which is GPL-3.0-or-later;
+- [LAME](https://lame.sourceforge.net/), the MP3 encoder, as the unmodified
+  [@breezystack/lamejs](https://github.com/shijinyu/lamejs) 1.2.7 from npm
+  (LGPL-3.0).
+
+Because these copyleft parts are downloaded by the host rather than shipped,
+nothing Open Game Master distributes includes them. The speech worker runs them
+with [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), which the
+server already ships for its memory search.
 
 ## Game rules data (SRD 5.1)
 
@@ -66,6 +88,97 @@ carries the French attribution statement Wizards asks for:
 
 The French rulebook shows the attribution on its contents page and ends with
 the print's own legal notice (« Informations juridiques ») as its last page.
+
+`src/lib/rulebook/srd-5.1-es.json` is the same book again in Wizards of the
+Coast's official Spanish translation, the Documento de referencia del sistema
+5.1 (`SRD_CC_v5.1_ES.pdf`, https://dnd.wizards.com/es/resources/systems-reference-document),
+which a reader whose interface is in Spanish reads instead. It is built by
+`scripts/import-srd-rulebook-es.mjs`, which reads the PDF itself, binds the
+print's pages under the English book's page ids and quotes its text as
+printed. It is licensed under CC-BY-4.0
+(https://creativecommons.org/licenses/by/4.0/legalcode.es) and carries the
+Spanish attribution statement Wizards asks for:
+
+> Esta obra incluye materiales extraídos del Documento de referencia del
+> sistema 5.1 (“SRD 5.1”) de Wizards of the Coast LLC, que está disponible en
+> https://dnd.wizards.com/es/resources/systems-reference-document. El SRD 5.1
+> tiene la licencia Creative Commons Atribución/Reconocimiento 4.0 Licencia
+> Pública Internacional, que está disponible en
+> https://creativecommons.org/licenses/by/4.0/legalcode.es.
+
+The Spanish rulebook shows the attribution on its contents page and ends with
+the print's own legal notice («Información legal») as its last page. The
+interface's own Spanish (`src/lib/i18n/es.json`) is a machine translation of
+this project's English strings, under the project's own license.
+
+`src/lib/rulebook/srd-5.1-de.json` is the same book again in Wizards of the
+Coast's official German translation, the Systemreferenzdokument 5.1
+(`SRD_CC_v5.1_DE.pdf`, https://dnd.wizards.com/de/resources/systems-reference-document),
+which a reader whose interface is in German reads instead. It is built by
+`scripts/import-srd-rulebook-de.mjs`, which reads the PDF itself, binds the
+print's pages under the English book's page ids and quotes its text as
+printed. It is licensed under CC-BY-4.0
+(https://creativecommons.org/licenses/by/4.0/legalcode.de) and carries the
+German attribution statement Wizards asks for:
+
+> Dieses Werk enthält Material aus dem Systemreferenzdokument 5.1 („SRD 5.1”)
+> von Wizards of the Coast LLC, das unter
+> https://dnd.wizards.com/de/resources/systems-reference-document verfügbar
+> ist. Das SRD 5.1 ist lizenziert gemäß der Lizenz Creative Commons
+> Namensnennung 4.0 International, die unter
+> https://creativecommons.org/licenses/by/4.0/legalcode.de verfügbar ist.
+
+The German rulebook shows the attribution on its contents page and ends with
+the print's own legal notice («Rechtliche Informationen») as its last page. The
+interface's own German (`src/lib/i18n/de.json`) is a machine translation of
+this project's English strings, under the project's own license.
+
+`src/lib/rulebook/srd-5.1-zh.json` is the same book in Simplified Chinese.
+Wizards of the Coast publishes no Chinese SRD 5.1: this is an unofficial
+translation of the English book above, contributed by dgluz948-dotcom
+(discussion #1307), mostly machine-made, with its titles, subtitle lines and
+chapter names corrected by a second machine pass. A reader whose interface is
+in Chinese reads it instead. As a translation of the SRD 5.1 it is shared
+under the same CC-BY-4.0 license
+(https://creativecommons.org/licenses/by/4.0/legalcode), and its last page
+carries Wizards' attribution statement in English after the Chinese:
+
+> This work includes material taken from the System Reference Document 5.1
+> ("SRD 5.1") by Wizards of the Coast LLC and available at
+> https://dnd.wizards.com/resources/systems-reference-document. The SRD 5.1 is
+> licensed under the Creative Commons Attribution 4.0 International License
+> available at https://creativecommons.org/licenses/by/4.0/legalcode.
+
+The interface's own Chinese (`src/lib/i18n/zh.json`) began as the same
+contributor's translation and was corrected by a machine pass; it is under
+the project's own license.
+
+The Turkish edition (`src/lib/rulebook/srd-5.1-tr.json`) translates the
+bundled English SRD 5.1 (Wizards of the Coast publishes no Turkish SRD 5.1).
+A Turkish-speaking contributor translated the core rules, the conditions and
+the most common spells by hand; the rest was machine-translated from the
+English book in their terms, and corrections come from Turkish speakers. The
+translated rules and SRD names are distributed under the same CC-BY-4.0
+license. The rulebook's Turkish legal page credits the original publisher and
+links to the source and license. The Turkish interface catalog
+(`src/lib/i18n/tr.json`) began as the same contributor's translation, was
+completed by a machine pass, and follows this project's license.
+
+The Russian edition (`src/lib/rulebook/srd-5.1-ru.json`) translates the
+bundled English SRD 5.1 (Wizards of the Coast publishes no Russian SRD 5.1).
+A Russian-speaking contributor supplied the whole book, and corrections come
+from Russian speakers. The translated rules and SRD names
+(`src/lib/content/names-ru.json`) are distributed under the same CC-BY-4.0
+license, and the book's legal page keeps Wizards' attribution statement. The
+Russian interface catalog (`src/lib/i18n/ru.json`) began as the same
+contributor's translation, was completed by a machine pass, and follows this
+project's license. The Russian readings of the content pack
+(`src/lib/content/reading-ru/`, with the creature descriptions in
+`src/lib/content/creature-descriptions-ru.json`) translate the pack's own
+entries, the SRD 5.1's and the third-party books' alike, and each is shown
+beside the book its English names. They are machine-assisted translations
+with a Russian speaker's edits; not every line has had a second native
+review.
 
 ### The SRD 5.1 goods in the content pack
 
@@ -157,13 +270,30 @@ still find it. Spell aliases live in `src/lib/srd/manifest/spells.json` as
 `{ n: "<canonical>", a: ["<printed name>"] }` and are applied to the pack by
 `scripts/import-open5e.mjs`; `searchSpells` matches on them.
 
-## WorldForge (code used with permission)
+## WorldForge (MIT, like the rest of the application)
 
-The workshop's WorldForge tool is ported from WorldForge, Smoebo's
-world-building app. Its code is here with Smoebo's permission, given to this
-project's maintainer on 2026-10-08, and WorldForge now continues inside Open
-Game Master. Smoebo is credited as a co-author of the commits that brought
-it in.
+The workshop's WorldForge tool is ported from WorldForge, the world-building
+app by Albert Ng (Smoebo on GitHub), and WorldForge now continues inside Open
+Game Master. Albert Ng gave the code to this project on 2026-10-08, and on
+2026-11-29 licensed everything of it that is in this repository under the MIT
+license, the same terms as the rest of the application
+([LICENSE](../LICENSE)). The approval is on record at
+[pull request #1153](https://github.com/Lebbitheplow/open-game-master/pull/1153#issuecomment-7281387767).
+A fork, a package or a copy of Open Game Master therefore carries the
+WorldForge code on those terms too, with no separate permission to ask for.
+
+The notice for that code is:
+
+> Copyright (c) 2026 Albert Ng
+
+The commits that brought the code in credit Albert Ng, as Smoebo, as a
+co-author. The grant covers what is listed here; WorldForge's own repository
+stays Albert Ng's, licensed apart from this one.
+
+The permission text is the root `LICENSE`, which every build carries. This
+folder is in no build, so the in-app `/licenses` page shows the copyright
+line too (`src/app/licenses/page.tsx`, held there by
+`scripts/test-build-trace.mjs`).
 
 - `src/lib/worldforge/model.ts`: the world document (types and fields,
   entries, links, folders, calendars, events, secrets, stubs, maps, pins and

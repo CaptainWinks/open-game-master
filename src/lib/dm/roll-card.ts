@@ -16,10 +16,12 @@ import type { RollAttacker, RollKind, RollSource } from "@/lib/db/rolls";
 import { rollExpression, type RollOptions, type RollResult } from "@/lib/dice";
 import type { RollTag } from "@/lib/dice-script-logic";
 import { recordRoll } from "@/lib/dm/roll-record";
-import { attackOn, rollAgainst, thrownOn, type Thrown } from "@/lib/roll-labels";
-import type { RollParts } from "@/lib/roll-parts";
+import { actionUsed, castParts, effectUsed, type NamedTarget, type RollTarget, sourceAttackParts, spellUsed, thrownParts, thrownSaid, type ThrownSaid, type WordedParts } from "@/lib/roll-parts";
 import { effectSource, gmSource } from "@/lib/roll-sources";
 
+// A roll's card. It says its words in fields (issue #1064,
+// src/lib/roll-parts.ts): its site writes no sentence, and the door makes the
+// one it stores from the parts.
 // `turn` is the DM turn the card belongs to, when the site holds one; inside
 // a GM call the card joins the call's own turn whatever is handed in, and a roll
 // outside one with no turn (the clock's) stands alone. `attacker`
@@ -28,40 +30,35 @@ import { effectSource, gmSource } from "@/lib/roll-sources";
 // Null is for the other kinds of roll alone.
 // A flat amount (Aura of Conquest's half a level) rolls no dice and gets no
 // card.
-export function rollCard(
+export function wordedCard(
   campaign: Pick<Campaign, "id">,
   turn: DmTurn | null,
   characterId: string | null,
   kind: "attack" | "damage",
-  detail: string,
+  parts: WordedParts,
   expression: string,
   attacker: RollAttacker,
   options?: RollOptions,
-  parts?: RollParts,
 ): RollResult;
-export function rollCard(
+export function wordedCard(
   campaign: Pick<Campaign, "id">,
   turn: DmTurn | null,
   characterId: string | null,
   kind: Exclude<RollKind, "attack" | "damage">,
-  detail: string,
+  parts: WordedParts,
   expression: string,
   attacker: RollAttacker | null,
   options?: RollOptions,
-  parts?: RollParts,
 ): RollResult;
-export function rollCard(
+export function wordedCard(
   campaign: Pick<Campaign, "id">,
   turn: DmTurn | null,
   characterId: string | null,
   kind: RollKind,
-  detail: string,
+  parts: WordedParts,
   expression: string,
   attacker: RollAttacker | null,
-  // How the dice are thrown (an Empowered Spell's rerolls: src/lib/dice.ts).
   options: RollOptions = {},
-  // What the roll says of itself as fields (src/lib/roll-parts.ts).
-  parts?: RollParts,
 ): RollResult {
   const outcome = rollExpression(expression, undefined, options);
   if (!outcome.terms.some((term) => term.kind === "dice")) {
@@ -73,11 +70,9 @@ export function rollCard(
     requestedBy: "dm",
     // The signatures above hold an attack or damage roll to a named roller.
     ...(kind === "attack" || kind === "damage" ? { kind, attacker: attacker as RollAttacker } : { kind, attacker }),
-    detail: detail.slice(0, 120),
-    ...(parts ? { parts } : {}),
+    parts,
     result: outcome,
     turn,
-    // Thrown here, on the server's dice.
     landing: null,
   });
   return outcome;
@@ -94,23 +89,28 @@ export const enemyAttacker = (enemy: { id: string; displayName: string }): RollA
 // keeps the words the GM typed for it.
 export const cardRoller = (sheet: { id: string; name: string } | null | undefined): RollAttacker => (sheet ? sheetAttacker(sheet) : gmSource());
 
-// What a source's roll threw, with its dice.
-type Dice = Thrown & { dice: string };
+// The dice a cast's damage is rolled with, and its kind of harm.
+type Dice = { dice: string; type?: string };
+
+// Whom a source's roll lands on: each a target, as an area's creatures are.
+// `characterId` is the character it lands on, when it lands on one.
+type Landed = { characterId?: string | null; targets: readonly RollTarget[] };
 
 // The damage of a roll nobody at the table made (issue 915, ruling 2), on
 // record. The source is the roller and goes in front of the card, so no site
-// writes this roll's words: they are what was thrown and on whom
-// (roll-labels.ts thrownOn), and never the source a second time.
-// `characterId` is the character it lands on, when it lands on one.
+// writes this roll's words: it says what was thrown in fields (roll-parts.ts
+// thrownSaid) and on whom, and never the source a second time
+// (issue #1064: src/lib/roll-words.ts makes the words, in the reader's
+// language).
 export function sourceDamage(
   campaign: Pick<Campaign, "id">,
   turn: DmTurn | null,
   source: RollSource,
-  on: { characterId?: string | null; names: string[] },
-  thrown: Dice,
+  on: Landed,
+  thrown: ThrownSaid,
   options?: RollOptions,
 ): RollResult {
-  return rollCard(campaign, turn, on.characterId ?? null, "damage", thrownOn(thrown, on.names), thrown.dice, source, options);
+  return wordedCard(campaign, turn, on.characterId ?? null, "damage", thrownParts(thrown, on.targets), thrown.dice, source, options);
 }
 
 // The same, for a site that has thrown the dice itself (an area's, with its
@@ -119,8 +119,8 @@ export function sourceDamageThrown(
   campaign: Pick<Campaign, "id">,
   turn: DmTurn | null,
   source: RollSource,
-  on: { characterId?: string | null; names: string[] },
-  thrown: Dice,
+  on: Landed,
+  thrown: ThrownSaid,
   result: RollResult,
 ): void {
   recordRoll({
@@ -128,7 +128,7 @@ export function sourceDamageThrown(
     characterId: on.characterId ?? null,
     requestedBy: "dm",
     kind: "damage",
-    detail: thrownOn(thrown, on.names),
+    parts: thrownParts(thrown, on.targets),
     result,
     attacker: source,
     turn,
@@ -142,11 +142,11 @@ export function sourceAttack(
   campaign: Pick<Campaign, "id">,
   turn: DmTurn | null,
   source: RollSource,
-  on: { characterId?: string | null; name: string },
+  on: { characterId?: string | null; target: RollTarget },
   ac: number,
   expression: string,
 ): RollResult {
-  return rollCard(campaign, turn, on.characterId ?? null, "attack", attackOn(on.name, ac), expression, source);
+  return wordedCard(campaign, turn, on.characterId ?? null, "attack", sourceAttackParts(on.target, ac), expression, source);
 }
 
 // The damage of a spell or effect cast at one target. A creature's cast says
@@ -161,67 +161,67 @@ export function castDamage(
   turn: DmTurn | null,
   by: RollAttacker,
   spell: string | null | undefined,
-  on: { characterId?: string | null; name: string },
+  // A character, or a character's own creature.
+  on: NamedTarget,
   thrown: Dice,
 ): RollResult {
+  const characterId = on.kind === "sheet" ? (on.id ?? null) : null;
   if (by.kind !== "hazard") {
-    return rollCard(campaign, turn, on.characterId ?? null, "damage", rollAgainst(spell || "Effect", on.name), thrown.dice, by);
+    // A creature's use is its own action by the name its use gives, a spell
+    // it casts among them: the save it forces says it the same way
+    // (cast-at-player.ts), and so does an area it makes (aoe-damage.ts).
+    const used = !spell ? effectUsed("effect") : by.kind === "enemy" ? actionUsed({ name: spell }) : spellUsed(spell);
+    return wordedCard(campaign, turn, characterId, "damage", castParts(used, on), thrown.dice, by);
   }
-  const note = spell && by.hazard !== "effect" ? spell : undefined;
-  return sourceDamage(campaign, turn, by, { characterId: on.characterId, names: [on.name] }, { ...thrown, note });
+  // The spell is said as a cast's is: by the name it was cast under, which
+  // the spells' names put into the reader's language where they have it.
+  return sourceDamage(campaign, turn, by, { characterId, targets: [on] }, spell && by.hazard !== "effect" ? thrownSaid("cast", thrown.dice, { type: thrown.type, from: spellUsed(spell) }) : thrownSaid("plain", thrown.dice, { type: thrown.type }));
 }
 
 // Later damage of a spell or feature (a curse's rider, a second burn),
 // rolled when whoever cast it may have left the table. While the character's
-// sheet is there it is their roll, worded as its site words it; a creature
-// that cast it (`foe`) rolls it the same way. With neither left, the spell
-// is the source, and the card says what it throws.
-export function castersDamage(
+// sheet is there it is their roll, said in fields as its site says it
+// (issue #1064): the site hands the roll's parts, and writes no sentence. A
+// creature that cast it (`foe`) rolls it the same way. With neither left,
+// the spell is the source, and the card says what it throws. Whom the roll
+// lands on is the parts' own targets.
+export function castersWordedDamage(
   campaign: Pick<Campaign, "id">,
   turn: DmTurn | null,
   caster: { id: string; name: string } | null | undefined,
-  detail: string,
+  parts: WordedParts,
   spell: string,
-  target: string,
   thrown: Dice,
   foe?: { id: string; displayName: string } | null,
 ): RollResult {
-  if (caster) {
-    return rollCard(campaign, turn, caster.id, "damage", detail, thrown.dice, sheetAttacker(caster));
+  const by = caster ? sheetAttacker(caster) : foe ? enemyAttacker(foe) : null;
+  if (by) {
+    return wordedCard(campaign, turn, caster ? caster.id : null, "damage", parts, thrown.dice, by);
   }
-  if (foe) {
-    return rollCard(campaign, turn, null, "damage", detail, thrown.dice, enemyAttacker(foe));
-  }
-  return sourceDamage(campaign, turn, effectSource(spell), { names: [target] }, thrown);
+  // The source's roll says so where the damage is a spell's second ("second
+  // burn"). A die that names the creature it is thrown at in front ("Goblin:
+  // the Grasping Arrow's brambles as it moves") lands on that creature.
+  const targets = parts.targets ?? (parts.die?.who ? [parts.die.who] : []);
+  const again = (parts.notes ?? []).some((note) => "engine" in note && note.engine === "second_burn");
+  return sourceDamage(campaign, turn, effectSource(spell), { targets }, again ? thrownSaid("second_burn", thrown.dice, { type: thrown.type }) : thrownSaid("plain", thrown.dice, { type: thrown.type }));
 }
 
 // A roll the players are not shown (an enemy's initiative, its stealth, a
 // recharge, an NPC's private choice): stored for the DM alone and kept on the
 // turn, exactly as an enemy's saving throw is (src/lib/dm/forced-save.ts).
-export function dmRoll(
+// It says its words in fields (issue #1064, src/lib/roll-parts.ts): its site
+// writes no sentence. `purpose`: who rolls it and what, for a test table's
+// dice script (src/lib/dice-script-logic.ts).
+export function wordedDmRoll(
   campaignId: string,
   turn: DmTurn | null,
   kind: Exclude<RollKind, "attack" | "damage">,
-  detail: string,
+  parts: WordedParts,
   expression: string,
-  // Who rolls it and what, for a test table's dice script
-  // (src/lib/dice-script-logic.ts).
   purpose?: RollTag,
 ) {
   const outcome = rollExpression(expression, undefined, { purpose });
-  recordRoll({
-    campaignId,
-    characterId: null,
-    requestedBy: "dm",
-    kind,
-    detail: detail.slice(0, 200),
-    result: outcome,
-    visibility: "dm",
-    turn,
-    landing: null,
-    // Read on the turn's cards by the seats that may; no seat is sent it.
-    send: false,
-  });
+  recordRoll({ campaignId, characterId: null, requestedBy: "dm", kind, parts, result: outcome, visibility: "dm", turn, landing: null, send: false });
   return outcome;
 }
 
@@ -231,16 +231,16 @@ export function dmRoll(
 // it (src/lib/dm/viewer.ts rollAccessFor), never the lead of an AI table,
 // who reads every "dm" roll. `characterId` is the player character it
 // belongs to, when it is one's own: that player is sent it as it is made.
+// It says its words in fields (issue #1064, src/lib/roll-parts.ts): every
+// such roll is a check of the engine's own, so this door takes no sentence.
 export function secretRoll(
   campaignId: string,
   turn: DmTurn | null,
   characterId: string | null,
   kind: Exclude<RollKind, "attack" | "damage">,
-  detail: string,
+  parts: WordedParts,
   expression: string,
   dc: number | null = null,
-  // What the roll says of itself as fields (src/lib/roll-parts.ts).
-  parts?: RollParts,
 ) {
   const outcome = rollExpression(expression);
   const roll = recordRoll({
@@ -248,8 +248,7 @@ export function secretRoll(
     characterId,
     requestedBy: "dm",
     kind,
-    detail: detail.slice(0, 200),
-    ...(parts ? { parts } : {}),
+    parts,
     result: outcome,
     dc,
     visibility: "secret",

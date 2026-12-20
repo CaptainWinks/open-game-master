@@ -56,8 +56,11 @@ export const CHECK_ABOUT = [
   "traps",
   // Predator Senses (aberrant): perceiving by smell.
   "smell",
-  // Sky Legs (aeronaut): climbing, balancing, keeping one's footing.
+  // Sky Legs (aeronaut): climbing, balancing, keeping one's footing; the
+  // Gloves of Swimming and Climbing's climb, a Grasping Cap's.
   "footing",
+  // The Gloves of Swimming and Climbing's swim, a Sharkskin Vest's.
+  "swimming",
   // Corsair's Swagger (aeronaut): dealings aboard a ship or in a port.
   "ships",
   // Automatic Writing (parapsychologist): searching a place where someone died violently.
@@ -87,6 +90,10 @@ export function named<T extends string>(value: T | typeof NONE | undefined): Exc
 // The senses a check can need (src/lib/srd/sense-checks.ts).
 export const CHECK_SENSES = ["sight", "hearing"] as const;
 
+// The light on what a check by sight looks at (src/lib/dm/place-light.ts
+// rollerLight), where it is not the light the roller stands in.
+export const CHECK_LIGHTS = ["bright", "dim", "dark"] as const;
+
 // What a check is about, as a check tool's fields (request_roll,
 // group_check): one wording, so the two never drift.
 export const CHECK_KEY_PROPERTIES = {
@@ -110,6 +117,11 @@ export const CHECK_KEY_PROPERTIES = {
     type: "string",
     enum: [...CHECK_SENSES, NONE],
     description: "The sense it needs (blind or deaf fails), or 'none'.",
+  },
+  seenIn: {
+    type: "string",
+    enum: [...CHECK_LIGHTS],
+    description: "Light on what is looked at, if not theirs.",
   },
 };
 

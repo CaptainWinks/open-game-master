@@ -37,7 +37,7 @@ import { parkReasonFor } from "@/lib/dice/held-rolls";
 import { diceSteps } from "@/lib/dm/attack-damage-dice";
 import { orderEntryId, patchEnemyConditions, type Encounter, type EncounterEnemy } from "@/lib/db/encounters";
 import { getRoll, markRollApplied } from "@/lib/db/rolls";
-import { foeTarget, swingParts } from "@/lib/roll-parts";
+import { foeTarget, swingParts, swingUsed } from "@/lib/roll-parts";
 import type { CardLine } from "@/lib/roll-words";
 import { getSheetById, listSheets, patchSheet } from "@/lib/db/sheets";
 import { d20Expression, rollExpression, type Advantage } from "@/lib/dice";
@@ -289,7 +289,7 @@ export function pcOpportunitySwing(input: {
   }
   const targetAc = enemyAcWithEffects(campaign.id, enemy) + cover;
   const hitLog = isSheetFoe(enemy) ? openLastHit(campaign.id, enemy.id) : null;
-  const closeLog = () => hitLog?.close({ attacker: { kind: "sheet", id: sheet.id, name: sheet.name }, attack: `${profile.weapon} (opportunity attack)`, type: profile.damageType, ranged: false });
+  const closeLog = () => hitLog?.close({ attacker: { kind: "sheet", id: sheet.id, name: sheet.name }, attack: `${profile.weapon} (opportunity attack)`, used: swingUsed(profile), note: "opportunity", type: profile.damageType, ranged: false });
   // What the attack roll and its damage say of themselves, which makes their
   // words (src/lib/roll-words.ts): the weapon, the walker it is swung at,
   // and the engine's note that it is an opportunity attack.
@@ -469,7 +469,7 @@ export function pcOpportunitySwing(input: {
       notes.push(wound);
     }
     if (!dropped && profile.creatureOnHit && !isSheetFoe(enemy)) {
-      notes.push(...landNaturalOnHit(campaign, { turn, attacker: { kind: "sheet", sheetId: sheet.id, name: sheet.name }, holderId: sheet.id, attack: profile.weapon, enemyId: enemy.id, onHit: profile.creatureOnHit }));
+      notes.push(...landNaturalOnHit(campaign, { turn, attacker: { kind: "sheet", sheetId: sheet.id, name: sheet.name }, holderId: sheet.id, attack: profile.weapon, used: swingUsed(profile), enemyId: enemy.id, onHit: profile.creatureOnHit }));
     }
     const after = getFoe(enemy.id);
     return {
@@ -556,7 +556,7 @@ function opportunityDamageLine(
     return undefined;
   }
   const { dicePolicy, member } = dicePreferencesOf(campaignId, sheet.userId);
-  if (parkReasonFor(dicePolicy, member) !== "real_dice") {
+  if (parkReasonFor(dicePolicy, member, "damage") !== "real_dice") {
     return undefined;
   }
   return { steps: diceSteps({ rerollBelow }) };

@@ -8,7 +8,10 @@ import { ArrowLeft, Play } from "lucide-react";
 import { Suspense, lazy, useEffect, useState } from "react";
 import { cn } from "@/lib/cn";
 import { useT } from "@/lib/locale";
-import { transcribesVoice, useCapabilities } from "@/lib/use-capabilities";
+import { readWrite } from "@/lib/load-state";
+import { hostOffers, transcribesVoice, useCapabilities } from "@/lib/use-capabilities";
+import { decidesRemoval, leaveRefusal } from "@/lib/leave-table-logic";
+import { LeaveTableDialog, type LeaveTarget } from "@/app/campaigns/[campaignId]/LeaveTableDialog";
 import { roomCodeRefused } from "@/lib/shell-host";
 import { useShellShare } from "@/lib/use-shell-share";
 import { ScheduleSection } from "@/components/ScheduleSection";
@@ -17,14 +20,13 @@ import { GameSettingsPanel } from "@/app/campaigns/[campaignId]/GameSettingsPane
 import { TableThemeControl, ThemeButton } from "@/components/ThemePanelHost";
 import { LobbyActions } from "@/app/campaigns/[campaignId]/LobbyActions";
 import { LobbyParty } from "@/app/campaigns/[campaignId]/LobbyParty";
-import { LobbyGroupHead, LobbyHero, LobbyRealDice, enter } from "@/app/campaigns/[campaignId]/LobbyPieces";
+import { LobbyGroupHead, LobbyHero, LobbyDice, enter } from "@/app/campaigns/[campaignId]/LobbyPieces";
 import { LobbyRoomCode } from "@/app/campaigns/[campaignId]/LobbyRoomCode";
 import { LorePanel } from "@/app/campaigns/[campaignId]/LorePanel";
 import { PartyStory } from "@/app/campaigns/[campaignId]/PartyStory";
 import { mayWritePartyBackstory } from "@/lib/dm/party-story";
 import { RulesPanel } from "@/app/campaigns/[campaignId]/RulesPanel";
 import { VoicePanel } from "@/app/campaigns/[campaignId]/VoicePanel";
-import { useVoiceSpeaking } from "@/app/campaigns/[campaignId]/liveStore";
 import { resolveCompanionMode } from "@/lib/schemas/game-settings";
 import { isPrimaryDm, lobbyBlocker, partySlotCount, viewerCaps } from "@/lib/dm/viewer";
 import { lobbyNext } from "@/lib/dm/lobby-next";
@@ -38,6 +40,7 @@ import { navigateTo } from "@/lib/navigation";
 import { SceneBackdrop } from "@/app/campaigns/[campaignId]/CinematicParts";
 import { ArrivalBanner } from "@/app/campaigns/[campaignId]/ArrivalBanner";
 import { EmbeddingLanguageNotice } from "@/app/campaigns/[campaignId]/EmbeddingLanguageBanner";
+import { StreamInterruptedNotice } from "@/app/campaigns/[campaignId]/SessionBanner";
 import { revealSettingsRow } from "@/app/campaigns/[campaignId]/reveal-settings-row";
 import { seesEmbeddingWarning } from "@/lib/embedding-language-logic";
 import { StorySetupNotice } from "@/components/StorySetupNotice";
@@ -85,9 +88,10 @@ export function Lobby({
   const { campaign, me, members, sheets } = state;
   const prep = mode === "prep";
   const t = useT();
-  const voiceSpeaking = useVoiceSpeaking();
   // The call records and announces a transcript only where it can be written.
   const transcribes = transcribesVoice(useCapabilities());
+  const leavesTable = hostOffers(useCapabilities(), "leaveTable");
+  const [leaving, setLeaving] = useState<LeaveTarget | null>(null);
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
   const [buildingCompanion, setBuildingCompanion] = useState(false);
@@ -121,10 +125,10 @@ export function Lobby({
 
   // Inside the desktop or Android app, on the app's own world: the state of
   // the tunnel, watched but never started here. Opening a lobby is not
-  // asking to be online; the host says when, from the invite dialog or the
-  // app's own share screen. Elsewhere this is inert.
+  // asking to be online; the host says when, from the switch on the Room
+  // code card, the invite dialog or the app's own share screen. Elsewhere
+  // this is inert.
   const share = useShellShare(false);
-  const shareUrl = share.status?.url ?? "";
 
   // Whether this viewer may move the DM seats is the seat route's call
   // (primary DM or owner), asked of the server rather than re-derived from
@@ -359,20 +363,32 @@ export function Lobby({
     await activate(t("Could not start the adventure."));
   }
 
+  // Both say a refusal in the lobby's error line (audit F8): dropped, the
+  // press did nothing and said nothing.
   async function makeLead(userId: string) {
-    await fetch(`/api/campaigns/${campaign!.id}/lead`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId }),
-    });
+    const outcome = await readWrite(
+      t,
+      fetch(`/api/campaigns/${campaign!.id}/lead`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId }),
+      }),
+      t("The party lead was not changed."),
+    );
+    setError(outcome.error ?? "");
   }
 
   async function muteMember(userId: string, muted: boolean) {
-    await fetch(`/api/campaigns/${campaign!.id}/mute`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId, muted }),
-    });
+    const outcome = await readWrite(
+      t,
+      fetch(`/api/campaigns/${campaign!.id}/mute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId, muted }),
+      }),
+      t("That player's mute was not changed."),
+    );
+    setError(outcome.error ?? "");
   }
 
   // Moves a DM seat; userId null empties it (the server allows that only for
@@ -397,14 +413,6 @@ export function Lobby({
     } catch {
       setSeatError(t("Could not reach the server.", { context: "table.unreachable" }));
     }
-  }
-
-  async function toggleRealDice() {
-    await fetch(`/api/campaigns/${campaign!.id}/members/me`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ useRealDice: !myMember?.useRealDice }),
-    });
   }
 
   // Lobby-only: drop your character so you can create or pick another. The
@@ -503,6 +511,9 @@ export function Lobby({
         </div>
       )}
       <TableThemeControl campaignId={campaign.id} canSet={steersStory} />
+      {/* The lobby goes stale as the table does: a seat taken, a ready mark
+          and the adventure opening all arrive on the live stream. */}
+      <StreamInterruptedNotice interrupted={state.streamInterrupted} className="mb-4" />
 
       <div className="theme-lobby-shell lobby-layout flex flex-col lg:grid lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)] lg:items-start lg:gap-x-8">
         <ThemeOrnaments surface="lobby" />
@@ -545,6 +556,26 @@ export function Lobby({
               onAssignSeat={assignSeat}
               canMute={isLead || isOwner}
               onMute={muteMember}
+              meUserId={me.id}
+              // A player's own way out, and the rows whoever decides may
+              // remove. The player who started the table cannot go yet, so
+              // their row offers neither.
+              mayLeave={
+                leavesTable
+                  ? (userId) =>
+                      userId !== campaign.ownerUserId &&
+                      (userId === me.id
+                        ? true
+                        : decidesRemoval(seats, me.id) && !leaveRefusal({ seats, askedBy: me.id, target: userId, targetIsMember: true }))
+                  : undefined
+              }
+              onLeave={(userId) =>
+                setLeaving({
+                  userId,
+                  username: members.find((member) => member.userId === userId)?.username ?? "",
+                  heroes: sheets.filter((sheet) => sheet.userId === userId && !sheet.isCompanion).map((sheet) => sheet.name),
+                })
+              }
               showParty={!isSolo}
               showCompanions={showCompanions}
               partyCompanions={partyCompanions}
@@ -669,7 +700,7 @@ export function Lobby({
               campaignTitle={campaign.title}
               inviteCode={campaign.inviteCode}
               canRegenerate={isLead}
-              shareUrl={shareUrl}
+              share={share}
               codeRefused={roomCodeRefused(share.status, campaign.inviteCode)}
               className="lobby-enter order-2"
               style={enter(1)}
@@ -690,10 +721,11 @@ export function Lobby({
             />
           ) : null}
 
-          {campaign.gameSettings.dicePolicy === "real_allowed" && mySheet ? (
-            <LobbyRealDice
-              on={Boolean(myMember?.useRealDice)}
-              onToggle={() => void toggleRealDice()}
+          {mySheet && myMember ? (
+            <LobbyDice
+              campaignId={campaign.id}
+              member={myMember}
+              realDiceAllowed={campaign.gameSettings.dicePolicy === "real_allowed"}
               className="lobby-enter order-6"
               style={enter(3)}
             />
@@ -706,17 +738,7 @@ export function Lobby({
           {/* In prep the call is the table header's, live above this. */}
           {!isSolo && !prep ? (
             <section className="reveal lobby-enter order-7 mb-6" style={enter(3)}>
-              <VoicePanel
-                campaignId={campaign.id}
-                meUserId={me.id}
-                roster={state.voiceRoster}
-                speaking={voiceSpeaking}
-                audibilityVersion={state.voiceAudibilityVersion}
-                meshSignal={state.voiceMeshSignal}
-                adjudicates={adjudicates}
-                steersStory={steersStory}
-                transcribe={campaign.gameSettings.voice.transcribe && transcribes}
-              />
+              <VoicePanel />
               {campaign.gameSettings.voice.transcribe && transcribes ? (
                 <p className="reveal mt-2 text-xs text-amber-300/80">
                   {t("This table is transcribed: while voice is on, what each person says is written down with their name for the story log. Turn it off in campaign settings.")}
@@ -755,6 +777,9 @@ export function Lobby({
         />
       ) : null}
       </Suspense>
+      {leaving ? (
+        <LeaveTableDialog campaignId={campaign.id} seats={seats} meUserId={me.id} target={leaving} onClose={() => setLeaving(null)} />
+      ) : null}
     </Shell>
   );
 }

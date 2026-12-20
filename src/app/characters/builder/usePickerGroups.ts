@@ -5,7 +5,8 @@ import { classGenres } from "@/lib/classes";
 import { GENRE_PRESETS } from "@/lib/genres";
 import { describeRace } from "@/lib/help";
 import type { Genre } from "@/lib/schemas/game-settings";
-import { SRD_SKILLS } from "@/lib/srd";
+import { builderSpeaks } from "@/lib/i18n/translate";
+import { skillLabel, SRD_SKILLS } from "@/lib/srd";
 import { subclassBlurb, subclassGate, subclassNamesFor } from "@/lib/srd/features";
 import { packRecommends, type Reskinned } from "@/lib/worlds/reskin-logic";
 import type { WorldPack } from "@/lib/worlds/types";
@@ -23,55 +24,7 @@ import { textKey } from "@/lib/language/text-logic";
 
 export const ALIGNMENTS = ["LG", "NG", "CG", "LN", "N", "CN", "LE", "NE", "CE"];
 
-// Two-letter codes are the shorthand of people who already play. A first
-// character should not have to guess what "CN" means, so the picker spells
-// each one out and says how it tends to play at a table.
-export const ALIGNMENT_LABELS: Record<string, { name: string; blurb: string }> = {
-  LG: {
-    name: "Lawful Good",
-    blurb:
-      "Does the right thing, by the rules. Keeps promises, protects the weak, trusts institutions to be worth defending. The paladin's default.",
-  },
-  NG: {
-    name: "Neutral Good",
-    blurb:
-      "Does the most good available, law or no law. Helps whoever is in front of them without much regard for who is owed what.",
-  },
-  CG: {
-    name: "Chaotic Good",
-    blurb:
-      "Does the right thing, and breaks whatever rule is in the way. Rebels, smugglers with a conscience, people who free prisoners first and ask later.",
-  },
-  LN: {
-    name: "Lawful Neutral",
-    blurb:
-      "Order for its own sake. The judge, the soldier, the monk: the code matters more than any one outcome it produces.",
-  },
-  N: {
-    name: "True Neutral",
-    blurb:
-      "No strong pull either way. Gets on with life, takes a side when a side has to be taken. The commonest alignment for ordinary people.",
-  },
-  CN: {
-    name: "Chaotic Neutral",
-    blurb:
-      "Freedom above all, their own most of all. Unpredictable but not cruel. Easy to play badly; check with your table before choosing it.",
-  },
-  LE: {
-    name: "Lawful Evil",
-    blurb:
-      "Takes what they want, within a system they respect and use. Tyrants, corrupt officials, devils. Keeps their word, which makes them worse.",
-  },
-  NE: {
-    name: "Neutral Evil",
-    blurb: "Takes what they want and feels no need to dress it up. Loyal to nobody but themselves.",
-  },
-  CE: {
-    name: "Chaotic Evil",
-    blurb:
-      "Destruction for its own sake. Almost always an NPC alignment; a party rarely survives one.",
-  },
-};
+export { ALIGNMENT_LABELS } from "@/lib/characters/alignment-labels";
 
 // A pack's own heading for its recommended tier ("Peoples of Middle-earth"),
 // so the group reads like the world rather than like a filter.
@@ -173,9 +126,9 @@ function tier<T extends { id: string }>(
 // blurb, then the bundled line, then the content pack's full entry, and for
 // a background what its feature does. Joined so a short line and a long
 // rules text both show rather than one hiding the other.
-export function classInfoText(entry: { packBlurb?: string; blurb?: string; desc?: string }, t?: (key: string) => string): string | undefined {
+export function classInfoText(entry: { id?: string; workshop?: boolean; packBlurb?: string; blurb?: string; desc?: string }, t?: (key: string) => string): string | undefined {
   const blurb = entry.packBlurb || (entry.blurb && t ? t(entry.blurb) : entry.blurb);
-  const parts = [blurb, entry.desc].filter(Boolean);
+  const parts = [blurb, entry.desc && t && !entry.workshop && !entry.id?.startsWith("homebrew:") ? t(entry.desc) : entry.desc].filter(Boolean);
   return parts.length ? parts.join("\n\n") : undefined;
 }
 
@@ -232,12 +185,6 @@ export function usePickerGroups({
   const locale = useLocale();
   const t = useT();
   const steered = genre && genre !== "custom" && genre !== "high_fantasy" ? genre : null;
-  // The alignments' names and blurbs, in the reader's language (the codes
-  // stay the stored values).
-  const alignmentWords = (code: string) => ({
-    name: ({ "info": t("Alignment is a two-word shorthand for how your character treats rules (lawful, neutral, chaotic) and other people (good, neutral, evil). It binds nothing: it is a note to yourself and to the GM about how this person tends to act, and characters drift over a campaign. Pick the one that sounds most like them and stop worrying about it."), "LG": t("Lawful Good"), "NG": t("Neutral Good"), "CG": t("Chaotic Good"), "LN": t("Lawful Neutral"), "N": t("True Neutral"), "CN": t("Chaotic Neutral"), "LE": t("Lawful Evil"), "NE": t("Neutral Evil"), "CE": t("Chaotic Evil") } as Record<string, string>)[code] ?? String(code),
-    blurb: ({ "LG": t("Does the right thing, by the rules. Keeps promises, protects the weak, trusts institutions to be worth defending. The paladin's default."), "NG": t("Does the most good available, law or no law. Helps whoever is in front of them without much regard for who is owed what."), "CG": t("Does the right thing, and breaks whatever rule is in the way. Rebels, smugglers with a conscience, people who free prisoners first and ask later."), "LN": t("Order for its own sake. The judge, the soldier, the monk: the code matters more than any one outcome it produces."), "N": t("No strong pull either way. Gets on with life, takes a side when a side has to be taken. The commonest alignment for ordinary people."), "CN": t("Freedom above all, their own most of all. Unpredictable but not cruel. Easy to play badly; check with your table before choosing it."), "LE": t("Takes what they want, within a system they respect and use. Tyrants, corrupt officials, devils. Keeps their word, which makes them worse."), "NE": t("Takes what they want and feels no need to dress it up. Loyal to nobody but themselves."), "CE": t("Destruction for its own sake. Almost always an NPC alignment; a party rarely survives one.") } as Record<string, string>)[code] ?? String(code),
-  });
   const recommendedLabel = t("Recommended for this setting");
 
   const raceTier = useMemo(
@@ -276,6 +223,12 @@ export function usePickerGroups({
   // A pack's own alignments lead the list, labelled rather than enforced: the
   // other nine stay pickable because a heretic is a legitimate character.
   const alignmentGroups = useMemo<PickerGroup[]>(() => {
+    // The alignments' names and blurbs, in the reader's language (the codes
+    // stay the stored values).
+    const alignmentWords = (code: string) => ({
+      name: ({ "info": t("Alignment is a two-word shorthand for how your character treats rules (lawful, neutral, chaotic) and other people (good, neutral, evil). It binds nothing: it is a note to yourself and to the GM about how this person tends to act, and characters drift over a campaign. Pick the one that sounds most like them and stop worrying about it."), "LG": t("Lawful Good"), "NG": t("Neutral Good"), "CG": t("Chaotic Good"), "LN": t("Lawful Neutral"), "N": t("True Neutral"), "CN": t("Chaotic Neutral"), "LE": t("Lawful Evil"), "NE": t("Neutral Evil"), "CE": t("Chaotic Evil") } as Record<string, string>)[code] ?? String(code),
+      blurb: ({ "LG": t("Does the right thing, by the rules. Keeps promises, protects the weak, trusts institutions to be worth defending. The paladin's default."), "NG": t("Does the most good available, law or no law. Helps whoever is in front of them without much regard for who is owed what."), "CG": t("Does the right thing, and breaks whatever rule is in the way. Rebels, smugglers with a conscience, people who free prisoners first and ask later."), "LN": t("Order for its own sake. The judge, the soldier, the monk: the code matters more than any one outcome it produces."), "N": t("No strong pull either way. Gets on with life, takes a side when a side has to be taken. The commonest alignment for ordinary people."), "CN": t("Freedom above all, their own most of all. Unpredictable but not cruel. Easy to play badly; check with your table before choosing it."), "LE": t("Takes what they want, within a system they respect and use. Tyrants, corrupt officials, devils. Keeps their word, which makes them worse."), "NE": t("Takes what they want and feels no need to dress it up. Loyal to nobody but themselves."), "CE": t("Destruction for its own sake. Almost always an NPC alignment; a party rarely survives one.") } as Record<string, string>)[code] ?? String(code),
+    });
     const toOption = (code: string): PickerOption => ({
       id: code,
       name: `${code}: ${alignmentWords(code).name}`,
@@ -327,7 +280,7 @@ export function usePickerGroups({
       return books.map((book) => ({ label: book.label, options: book.options.map((entry) => toOption(entry, false)) }));
     }
     return [{ label: null, options: races.map((entry) => toOption(entry, false)) }];
-  }, [races, rawRaces, raceTier, pack, locale, t]);
+  }, [races, rawRaces, raceTier, pack, locale, t, recommendedLabel]);
 
   const classGroups = useMemo<PickerGroup[]>(() => {
     const toOption = (entry: Reskinned<ClassOption>, showSource: boolean): PickerOption => ({
@@ -370,7 +323,7 @@ export function usePickerGroups({
       ];
     }
     return [{ label: null, options: classTier.other.map((entry) => toOption(entry, false)) }];
-  }, [classTier, rawClasses, pack, locale, t]);
+  }, [classTier, rawClasses, pack, locale, t, recommendedLabel]);
 
   // The subclasses we have real feature tables for, offered once the chosen
   // level reaches the class's subclass level. The workshop's subclasses come
@@ -462,7 +415,7 @@ export function usePickerGroups({
       id: entry.id,
       name: shownOption(entry, "backgrounds", locale),
       meta: entry.skills
-        .map((skillId) => SRD_SKILLS.find((skill) => skill.id === skillId)?.name ?? skillId)
+        .map((skillId) => (builderSpeaks(locale) ? skillLabel(skillId, locale) : (SRD_SKILLS.find((skill) => skill.id === skillId)?.name ?? skillId)))
         .join(", "),
       ...(showSource && entry.source && !isCoreDocument(entry.documentSlug) ? { source: entry.source } : {}),
       infoText: backgroundInfoText(entry),
@@ -496,7 +449,7 @@ export function usePickerGroups({
       ];
     }
     return [{ label: null, options: backgroundTier.other.map((entry) => toOption(entry, false)) }];
-  }, [backgroundTier, pack, locale, t]);
+  }, [backgroundTier, pack, locale, t, recommendedLabel]);
 
   return {
     alignmentGroups,

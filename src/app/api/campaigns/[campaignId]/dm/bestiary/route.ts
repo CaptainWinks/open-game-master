@@ -4,6 +4,7 @@ import { documentTitle, getEntryDetail, searchMonsters } from "@/lib/content";
 import { withBestEffort } from "@/lib/content/entry-labels";
 import { rulebookPageIdFor } from "@/lib/rulebook/catalog-rows";
 import { reskinFor, rosterLabel, searchSrdTable } from "@/lib/bestiary";
+import { textKey } from "@/lib/language/text-logic";
 import { tableAuthors } from "@/lib/db/homebrew";
 import { normalizeCreatureType, parseMonster } from "@/lib/bestiary/statblock";
 import {
@@ -11,11 +12,15 @@ import {
   draftFromCr,
   draftFromStats,
   MONSTER_NAME_MAX,
+  readMonster,
 } from "@/lib/bestiary/monster-draft";
 import {
   createHomebrewMonster,
+  getHomebrewMonster,
+  historyFrom,
   listHomebrewMonsters,
 } from "@/lib/bestiary/homebrew-monsters";
+import { originOf } from "@/lib/bestiary/origin-logic";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -60,6 +65,8 @@ export async function GET(
         slug: entry.slug,
         name: entry.name,
         source: entry.source,
+        // The book it is from, for its row: two books' goblins are two blocks.
+        ...(entry.document ? { document: entry.document } : {}),
         // What it uses that this game does not play, and whether its block
         // is the reader's unchecked best effort, for its labels.
         ...(entry.needs?.length ? { needs: entry.needs } : {}),
@@ -93,10 +100,27 @@ export async function GET(
   );
   return Response.json({
     monsters,
-    found: [...found, ...table],
+    // The roster adds a creature by its name, and a name deploys one block
+    // (resolveMonster reads the first published creature of that name), so
+    // there the other books' creatures of a name were chips that did the
+    // same thing twice: a GM saw two Goblins, two Owlbears and every dragon
+    // doubled. The forge copies a block by its slug and keeps them all.
+    found: query.play ? firstOfEachName([...found, ...table]) : [...found, ...table],
     // For the thumbnails: a high-rating monster draws this setting's boss
     // plate (src/lib/placeholders.ts).
     genre: context.campaign.gameSettings.genre,
+  });
+}
+
+function firstOfEachName<T extends { name: string }>(rows: T[]): T[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const key = textKey(row.name);
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
   });
 }
 
@@ -112,11 +136,17 @@ const bodySchema = z.union([
     from: z.literal("monster"),
     name: z.string().trim().min(1).max(MONSTER_NAME_MAX).optional(),
     slug: z.string().trim().min(1).max(120),
+    // Answers with the copy instead of keeping it, so it opens unsaved and
+    // nothing lands on the shelf until its author says so. A host from
+    // before this keeps it at once and answers as it always did.
+    preview: z.boolean().optional(),
   }),
   z.object({
     from: z.literal("draft"),
     draft: z.unknown(),
     desc: z.string().trim().max(8_000).default(""),
+    origin: z.unknown().optional(),
+    adjust: z.unknown().optional(),
   }),
 ]);
 
@@ -147,6 +177,13 @@ export async function POST(
     // "homebrew:" slug outright (src/lib/content/index.ts), which is the
     // behaviour wanted here: this path exists to get an owlbear onto the
     // screen, and copying one of the DM's own monsters is a different button.
+    // A preview may start from one of the DM's own too ("Make it yours" in
+    // the reference, where their monsters are listed beside the books').
+    const own = body.preview && body.slug.startsWith("homebrew:") ? getHomebrewMonster(context.user.id, body.slug.slice("homebrew:".length)) : null;
+    if (own) {
+      const copy = { ...own.draft, name: body.name ?? own.draft.name };
+      return Response.json({ preview: { draft: copy, desc: own.desc, readout: readMonster(copy), origin: originOf(own.draft, { name: own.draft.name, slug: own.slug }) } });
+    }
     const entry = getEntryDetail("monsters", body.slug);
     if (!entry) {
       return Response.json(
@@ -162,9 +199,19 @@ export async function POST(
     if (stats.printed) {
       stats.printed.source = { name: entry.name, document: documentTitle(entry.documentSlug), ...(page ? { rulebook: page } : {}) };
     }
-    const draft = draftFromStats(body.name ?? entry.name, stats);
+    // Through the same check a save goes through, so a field the check
+    // rounds or clips is not called a change the author made.
+    const checked = checkMonsterDraft({ name: body.name ?? entry.name, ...draftFromStats(entry.name, stats).stats });
+    if ("error" in checked) {
+      return Response.json({ error: checked.error }, { status: 400 });
+    }
+    const draft = checked.draft;
+    const origin = originOf(draft, { name: entry.name, document: documentTitle(entry.documentSlug), slug: entry.slug, ...(page ? { rulebook: page } : {}) });
+    if (body.preview) {
+      return Response.json({ preview: { draft, desc: "", readout: readMonster(draft), origin } });
+    }
     return Response.json(
-      { monster: createHomebrewMonster(context.user.id, draft, "") },
+      { monster: createHomebrewMonster(context.user.id, draft, "", { origin }) },
       { status: 201 },
     );
   }
@@ -174,7 +221,7 @@ export async function POST(
     return Response.json({ error: checked.error }, { status: 400 });
   }
   return Response.json(
-    { monster: createHomebrewMonster(context.user.id, checked.draft, body.desc) },
+    { monster: createHomebrewMonster(context.user.id, checked.draft, body.desc, historyFrom(body)) },
     { status: 201 },
   );
 }

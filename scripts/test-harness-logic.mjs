@@ -6,6 +6,7 @@
 // shell, and must fail the build.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -48,19 +49,23 @@ const {
   opencodeVariant,
   opencodeVersion,
   opencodeDefaultModel,
+  listOpencodeModels,
   adminOpencodeConfig,
   staleOdmSessions,
   readOpencodeEvent,
   OPENCODE_BUILT_IN_ACTIONS,
 } = await import("../src/lib/harness/adapters/opencode.ts");
-const { grokAdapter, grokArgs, grokAgentProfile, GROK_ENV } = await import("../src/lib/harness/adapters/grok.ts");
+const { grokAdapter, grokArgs, grokAgentProfile, grokVersion, readPicture, GROK_ENV } = await import("../src/lib/harness/adapters/grok.ts");
 const { sniffImage, imageSize, acceptImage, MAX_HARNESS_IMAGE_BYTES } = await import("../src/lib/harness/images.ts");
 const { maskAccount } = await import("../src/lib/harness/status.ts");
-const { knownInstallDirs } = await import("../src/lib/harness/discover.ts");
+const { knownInstallDirs, npmShimTarget } = await import("../src/lib/harness/discover.ts");
 const { THIS_TURN_HEADING, THIS_MOMENT_HEADING, MOMENT_INSTRUCTION } = await import("../src/lib/prompt-boundary.ts");
-const { buildDmMessages, buildGameStateBlock, ENCOUNTER_RULES, PLAYER_WHISPER_RULES, REAL_DICE_RULE } = await import(
+const { buildDmMessages, buildGameStateBlock, ENCOUNTER_RULES, PLAYER_WHISPER_RULES } = await import(
   "../src/lib/dm/prompt.ts"
 );
+const { HELD_DICE_HEADING } = await import("../src/lib/dm/held-dice-logic.ts");
+const { ADAPTERS } = await import("../src/lib/harness/status.ts");
+const { desktopAppNote, newerModelsNote } = await import("../src/app/admin/agent-install-notes.ts");
 
 let passed = 0;
 function test(name, fn) {
@@ -312,8 +317,8 @@ const CACHE_BOUNDARY = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
 // is in the prompt. The player typed the heading into their message, which
 // must stay text.
 // A table with every rule that can join the DM's prompt switched on: the
-// settings-only ones (physical dice, companions, relationships) and the ones
-// play switches (a fight, a pending whisper, a DM cover).
+// settings-only ones (companions, relationships) and the ones play switches
+// (a fight, a pending whisper, a DM cover, a player's dice).
 function fightingState(turnsLeft = 2, settings = {}) {
   return {
     campaign: {
@@ -406,12 +411,12 @@ test("the DM prompt closes its campaign-static rules with the turn heading, befo
   assert.equal(count(system, THIS_TURN_HEADING), 2, "ours, and the one the player typed");
   const above = aboveHeading(system);
   const below = system.slice(above.length);
-  for (const part of [ENCOUNTER_RULES, PLAYER_WHISPER_RULES, "=== GAME STATE", "answers left", "Keep them in the vault."]) {
+  for (const part of [ENCOUNTER_RULES, PLAYER_WHISPER_RULES, "=== GAME STATE", "answers left", "Keep them in the vault.", HELD_DICE_HEADING]) {
     assert.ok(below.includes(part) && !above.includes(part), part);
   }
   assert.ok(!above.includes("Quillfeather"), "no game state above the heading");
   assert.ok(above.includes("TABLE LANGUAGE: The players read Italian."), "the table language is campaign-static");
-  for (const part of [REAL_DICE_RULE, "Companions belong to THIS world", "Relationships (how people actually feel"]) {
+  for (const part of ["Companions belong to THIS world", "Relationships (how people actually feel"]) {
     assert.ok(above.includes(part) && !below.includes(part), `a settings-only rule sits above the heading: ${part}`);
   }
   assert.deepEqual(
@@ -479,9 +484,21 @@ test("what play switches leaves the text above the heading as it was; a settings
   for (const settings of [{ relationships: "off" }, { companions: "off" }, { romance: "off" }]) {
     assert.notEqual(aboveHeading(buildDmMessages(fightingState(2, settings), [])[0].content), above, JSON.stringify(settings));
   }
+  // A player's dice are their own choice at any moment (issue 1239): the
+  // rules stay as they were, and the game state says who rolls what.
   const digital = fightingState();
   digital.members[0].useRealDice = false;
-  assert.ok(!aboveHeading(buildDmMessages(digital, [])[0].content).includes(REAL_DICE_RULE), "a player gave up physical dice");
+  assert.equal(aboveHeading(buildDmMessages(digital, [])[0].content), above, "a player gave up physical dice");
+  assert.ok(!buildGameStateBlock(digital).includes(HELD_DICE_HEADING));
+  digital.members[0].holdRolls = true;
+  assert.equal(aboveHeading(buildDmMessages(digital, [])[0].content), above, "a player holds their rolls on screen");
+  assert.ok(buildGameStateBlock(digital).includes(HELD_DICE_HEADING));
+  // So is opening a character to advances: the names are the storyteller's,
+  // in the game state (scheme-tools.ts storytellerLinesForPrompt).
+  const open = fightingState();
+  open.sheets[0].openToAdvances = true;
+  assert.equal(aboveHeading(buildDmMessages(open, [])[0].content), above, "a player opened their character to advances");
+  assert.ok(!buildDmMessages(open, [])[0].content.includes("Quillfeather is open"), "no name of theirs anywhere in the rules");
 });
 
 test("a chat model reads the turn-to-turn state after the transcript, the same text in the same words", () => {
@@ -514,7 +531,7 @@ test("a chat model reads the turn-to-turn state after the transcript, the same t
   assert.deepEqual(chat.contextTrace.shape.historyEnd, plain.contextTrace.shape.historyEnd, "the transcript sits in the same place");
 });
 
-test("a chat model reads the rules as the system message and the state as the message before the transcript", () => {
+test("a chat model reads the rules as the system message, a fight's rules as the next, and the state as the message before the transcript", () => {
   const history = [
     { id: "m1", seq: 1, authorType: "player", characterId: "sheet-1", content: "I listen at the chapel door.", intent: null },
     { id: "m2", seq: 2, authorType: "dm", characterId: null, content: "Chanting, low and wet.", intent: null },
@@ -523,28 +540,52 @@ test("a chat model reads the rules as the system message and the state as the me
   const chat = { ...plain, stateAfterRules: true };
   const before = buildDmMessages(plain, history);
   const after = buildDmMessages(chat, history);
-  assert.equal(after.length, before.length + 1, "one more message: the state");
+  assert.equal(after.length, before.length + 2, "two more messages: the fight's rules and the state");
   assert.equal(after[0].role, "system");
   assert.ok(!after[0].content.includes(THIS_TURN_HEADING), "no turn's state in the system message");
-  assert.ok(after[0].content.includes(ENCOUNTER_RULES), "a fight's rules stay with the rules");
-  assert.ok(after[0].content.split("\n").at(-1).startsWith("- FIGHT NARRATION: "), "and its narration line closes them");
+  // The fight's rules ride after the rules (issue 1401): the system message
+  // is the same in and out of a fight, so a prompt cache keeps it across the
+  // fight's start and end.
+  assert.ok(!after[0].content.includes(ENCOUNTER_RULES), "a fight's rules are in the system message");
   assert.equal(after[1].role, "user");
-  assert.ok(after[1].content.startsWith(THIS_TURN_HEADING));
-  assert.ok(after[1].content.endsWith("=== END GAME STATE ==="), "the state still runs to its end");
-  assert.deepEqual(after.slice(2, 2 + history.length), before.slice(1, 1 + history.length), "the history is untouched");
+  assert.ok(after[1].content.startsWith(`=== THIS FIGHT ===\n${ENCOUNTER_RULES.split("\n")[0]}`), "the fight's rules are not the message after the rules");
+  assert.ok(after[1].content.split("\n").at(-1).startsWith("- FIGHT NARRATION: "), "and its narration line closes them");
+  assert.equal(after[2].role, "user");
+  assert.ok(after[2].content.startsWith(THIS_TURN_HEADING));
+  assert.ok(after[2].content.endsWith("=== END GAME STATE ==="), "the state still runs to its end");
+  assert.deepEqual(after.slice(3, 3 + history.length), before.slice(1, 1 + history.length), "the history is untouched");
   assert.equal(after.at(-1).content, "DIRECTOR: the bell rings once.", "the director's note stays last");
   const paragraphs = (text) => text.split("\n\n").sort();
-  assert.deepEqual(paragraphs(`${after[0].content}\n\n${after[1].content}`), paragraphs(before[0].content), "the same text, moved");
+  assert.deepEqual(paragraphs(after.slice(0, 3).map((message) => message.content).join("\n\n")), paragraphs(before[0].content), "the same text, moved");
   // What a prompt cache keeps from one turn of the fight to the next: the
-  // cover countdown and the state move, the system message does not.
-  assert.equal(buildDmMessages({ ...fightingState(1), stateAfterRules: true }, history)[0].content, after[0].content);
-  assert.equal(chat.contextTrace.shape.historyStart, 2);
-  assert.equal(chat.contextTrace.shape.historyEnd, 2 + history.length);
+  // cover countdown and the state move, the rules and the fight's do not.
+  const next = buildDmMessages({ ...fightingState(1), stateAfterRules: true }, history);
+  assert.equal(next[0].content, after[0].content);
+  assert.equal(next[1].content, after[1].content);
+  // And out of a fight the system message is the same one.
+  assert.equal(buildDmMessages({ ...chat, encounter: null }, history)[0].content, after[0].content, "the rules differ out of a fight");
+  assert.equal(chat.contextTrace.shape.historyStart, 3);
+  assert.equal(chat.contextTrace.shape.historyEnd, 3 + history.length);
   // With the moment after the transcript as well, the standing state keeps
   // its place and the moment follows the history.
   const both = buildDmMessages({ ...plain, stateAfterRules: true, momentAfterHistory: true }, history);
-  assert.ok(both[1].content.startsWith(THIS_TURN_HEADING) && !both[1].content.includes(THIS_MOMENT_HEADING));
-  assert.ok(both[2 + history.length].content.startsWith(THIS_MOMENT_HEADING));
+  assert.ok(both[2].content.startsWith(THIS_TURN_HEADING) && !both[2].content.includes(THIS_MOMENT_HEADING));
+  assert.ok(both[3 + history.length].content.startsWith(THIS_MOMENT_HEADING));
+  // And the standing state after the transcript too (winks fork): the
+  // system message, the fight's rules, then the history, then one message
+  // holding the standing state, the moment and the instruction, in that
+  // order, and the director's note still last.
+  const late = { ...plain, stateAfterRules: true, momentAfterHistory: true, standingAfterHistory: true };
+  const after2 = buildDmMessages(late, history);
+  assert.equal(after2.length, 4 + history.length);
+  assert.equal(after2.at(-1).content, "DIRECTOR: the bell rings once.");
+  assert.equal(after2[0].content, both[0].content, "the system message is the same");
+  assert.equal(after2[1].content, both[1].content, "the fight's rules keep their place");
+  assert.deepEqual(after2.slice(2, 2 + history.length), both.slice(3, 3 + history.length), "the history follows the rules");
+  assert.equal(late.contextTrace.shape.historyStart, 2);
+  const last = after2.at(-2).content;
+  assert.ok(last.startsWith(both[2].content), "the standing state is word for word the same, first");
+  assert.ok(last.indexOf(THIS_MOMENT_HEADING) > both[2].content.length && last.endsWith(MOMENT_INSTRUCTION));
 });
 
 // What Claude Code caches as its second system block: everything after the
@@ -1089,6 +1130,25 @@ test("opencode below 2 is installed but unsupported", () => {
   assert.equal(opencodeVersion("nonsense"), null);
 });
 
+test("every program a shell script installs has a command Windows can run too", () => {
+  for (const adapter of Object.values(ADAPTERS)) {
+    if (/\|\s*(ba)?sh\b/.test(adapter.installHint)) {
+      assert.ok(adapter.installHintWindows, `${adapter.label} installs with a shell script and has no Windows command`);
+      assert.doesNotMatch(adapter.installHintWindows, /\|\s*(ba)?sh\b/, `${adapter.label}'s Windows command`);
+    }
+  }
+  // npm 12 skips a package's install scripts unless they are allowed by name,
+  // and these two put their program in place from one.
+  assert.equal(ADAPTERS.grok.installHintWindows, "npm install -g --allow-scripts=@xai-official/grok @xai-official/grok");
+  assert.equal(ADAPTERS.opencode.installHintWindows, "npm install -g --allow-scripts=@opencode/cli @opencode/cli");
+});
+
+test("a missing program's card says a desktop app's copy does not count, and an installed one how to get newer models", () => {
+  const echo = (key, vars = {}) => key.replace(/\{(\w+)\}/g, (_, name) => String(vars[name]));
+  assert.match(desktopAppNote(echo, "Codex"), /^Have Codex in a desktop app\? .*command-line program/);
+  assert.match(newerModelsNote(echo, "Codex"), /newer Codex: run its install command again/);
+});
+
 test("the sweep deletes only sessions a killed ODM run left behind", () => {
   // Folders as this platform spells them: on Windows "/tmp" resolves to a
   // drive ("D:\\tmp"), and the sweep compares resolved folders.
@@ -1141,12 +1201,59 @@ test("the sweep finds the temp dir however opencode spells it: through a symlink
   assert.deepEqual(staleOdmSessions(sessions, { tmpdir, now: Date.now(), exists: () => false, canonical }), ["via-link", "real", "slashes-and-dot"]);
 });
 
+test("the picture Grok says it saved is read only from inside the folders it may write", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "odm-grok-picture-"));
+  try {
+    const inside = path.join(root, "sessions", "one", "images");
+    fs.mkdirSync(inside, { recursive: true });
+    fs.writeFileSync(path.join(inside, "a.jpg"), "picture");
+    fs.writeFileSync(path.join(root, "outside.jpg"), "secret");
+    const folder = path.join(root, "sessions");
+    assert.equal(readPicture(path.join(inside, "a.jpg"), [folder])?.toString(), "picture");
+    assert.equal(readPicture(path.join(root, "outside.jpg"), [folder]), null, "a file elsewhere is not opened");
+    assert.equal(readPicture(path.join(folder, "..", "outside.jpg"), [folder]), null, "nor one reached by climbing out");
+    assert.equal(readPicture(path.join(inside, "missing.jpg"), [folder]), null);
+    assert.equal(readPicture(folder, [folder]), null, "nor the folder itself");
+    // A link inside that leads out is judged by where it leads.
+    if (process.platform !== "win32") {
+      fs.symlinkSync(path.join(root, "outside.jpg"), path.join(inside, "link.jpg"));
+      assert.equal(readPicture(path.join(inside, "link.jpg"), [folder]), null, "nor a link inside that leads out");
+      // A folder reached through a link still holds what is in it.
+      fs.symlinkSync(folder, path.join(root, "via-link"));
+      assert.equal(readPicture(path.join(inside, "a.jpg"), [path.join(root, "via-link")])?.toString(), "picture");
+      assert.equal(readPicture(path.join(root, "via-link", "one", "images", "a.jpg"), [folder])?.toString(), "picture");
+      // A FIFO named as the picture is refused at once, where a blocking
+      // read would hold the server until something wrote to it.
+      const fifo = path.join(inside, "pipe.png");
+      if (spawnSync("mkfifo", [fifo]).status === 0) {
+        assert.equal(readPicture(fifo, [folder]), null, "nor a FIFO");
+      }
+    }
+    // Nothing over the cap, however it reports its size.
+    const big = path.join(inside, "big.png");
+    fs.writeFileSync(big, "");
+    fs.truncateSync(big, 8 * 1024 * 1024 + 1);
+    assert.equal(readPicture(big, [folder]), null, "nor a file over 8 MB");
+    fs.truncateSync(big, 8 * 1024 * 1024);
+    assert.equal(readPicture(big, [folder])?.length, 8 * 1024 * 1024, "a file at the cap is read");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Grok Build runs in dontAsk with an agent profile naming only ODM's tools", () => {
   assert.deepEqual(grokArgs(), ["--permission-mode", "dontAsk", "agent", "stdio"]);
   const profile = grokAgentProfile("SYS", false);
   assert.ok(profile.includes('tools: ["odm__*"]'));
   assert.ok(profile.includes("SYS"));
   assert.ok(grokAgentProfile("S", true).includes('"image_gen"'));
+  // A run that changes a picture gets the editing tool, and not the other.
+  const editing = grokAgentProfile("S", true, true);
+  assert.ok(editing.includes('"image_edit"') && !editing.includes('"image_gen"'));
+  assert.equal(grokAdapter.edits, true);
+  // The version, not the build hash that follows it.
+  assert.equal(grokVersion("grok 1.0.60 (01a8e1c591c0)\n"), "1.0.60");
+  assert.equal(grokVersion("0.2.106"), "0.2.106");
   assert.equal(GROK_ENV.GROK_CLAUDE_MCPS_ENABLED, "0");
   assert.equal(GROK_ENV.GROK_CURSOR_MCPS_ENABLED, "0");
 });
@@ -1183,6 +1290,79 @@ test("discovery looks where the installers put programs, not only on PATH", () =
   // Codex's own Windows installer (install.ps1) puts the binary here.
   const win = knownInstallDirs("C:\\Users\\dm", "win32");
   assert.ok(win.some((entry) => entry.endsWith("Programs\\OpenAI\\Codex\\bin")), "Codex's Windows install dir");
+});
+
+async function testAsync(name, fn) {
+  await fn();
+  passed += 1;
+  console.log(`ok: ${name}`);
+}
+
+await testAsync("opencode's models are read once its providers have loaded, which it lists one after another", async () => {
+  // opencode 2.4.5 lists none at first, then one provider, then the rest
+  // with its own service's.
+  const commandCode = { id: "glm-5.3-flash", providerID: "commandcode", variants: [], limit: { context: 200000 } };
+  const answers = [[], [commandCode], [commandCode, ...OPENCODE_MODELS]];
+  const asked = [];
+  const api = async (method, route) => {
+    asked.push(`${method} ${route}`);
+    return { data: answers.shift() ?? [] };
+  };
+  assert.deepEqual(await listOpencodeModels(api), [commandCode, ...OPENCODE_MODELS], "a signed-in opencode is not read as signed out");
+  assert.deepEqual(asked, ["GET /api/model", "GET /api/model", "GET /api/model"]);
+  // One whose own provider never shows is taken as it last stood.
+  assert.deepEqual(await listOpencodeModels(async () => ({ data: [commandCode] }), 400), [commandCode]);
+  assert.deepEqual(await listOpencodeModels(async () => ({ data: [] }), 400), []);
+});
+
+// npm's cmd-shim, as it is written for a package bin; only the target differs.
+function npmShim(target) {
+  return [
+    "@ECHO off",
+    "GOTO start",
+    ":find_dp0",
+    "SET dp0=%~dp0",
+    "EXIT /b",
+    ":start",
+    "SETLOCAL",
+    "CALL :find_dp0",
+    "",
+    'IF EXIST "%dp0%\\node.exe" (',
+    '  SET "_prog=%dp0%\\node.exe"',
+    ") ELSE (",
+    '  SET "_prog=node"',
+    ")",
+    "",
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"  "%dp0%\\${target}" %*`,
+  ].join("\r\n");
+}
+
+test("an npm shim runs its script with node, with or without an extension (Grok Build read as not installed)", () => {
+  const npmDir = "C:\\Users\\dm\\AppData\\Roaming\\npm";
+  const files = (heads) => ({
+    exists: (file) => file in heads,
+    firstLine: (file) => heads[file] ?? "",
+  });
+  const codexJs = `${npmDir}\\node_modules\\@openai\\codex\\bin\\codex.js`;
+  assert.deepEqual(
+    npmShimTarget(npmShim("node_modules\\@openai\\codex\\bin\\codex.js"), npmDir, files({ [codexJs]: "#!/usr/bin/env node" })),
+    { script: codexJs },
+  );
+  const grok = `${npmDir}\\node_modules\\@xai-official\\grok\\bin\\grok`;
+  const grokShim = npmShim("node_modules\\@xai-official\\grok\\bin\\grok");
+  assert.deepEqual(npmShimTarget(grokShim, npmDir, files({ [grok]: "#!/usr/bin/env node" })), { script: grok });
+  // node.exe beside the shim is the interpreter, never the target.
+  assert.deepEqual(
+    npmShimTarget(grokShim, npmDir, files({ [`${npmDir}\\node.exe`]: "MZ", [grok]: "#!/usr/bin/env node" })),
+    { script: grok },
+  );
+  // An extensionless target that is not a node script is not run with node.
+  assert.equal(npmShimTarget(grokShim, npmDir, files({ [grok]: "#!/bin/sh" })), null);
+  assert.equal(npmShimTarget(grokShim, npmDir, files({})), null);
+  // A shim for a program of its own still runs that program.
+  const exe = `${npmDir}\\node_modules\\tool\\bin\\tool.exe`;
+  assert.deepEqual(npmShimTarget(npmShim("node_modules\\tool\\bin\\tool.exe"), npmDir, files({ [exe]: "MZ" })), { exe });
+  assert.equal(npmShimTarget(npmShim("node_modules\\tool\\bin\\tool.exe"), npmDir, files({ [`${npmDir}\\node.exe`]: "MZ" })), null);
 });
 
 removeTempDir(dir);

@@ -11,12 +11,16 @@ import { resolvePcOpportunityAttacks } from "@/lib/dm/opportunity";
 import { addEnemiesTool, handleAddEnemies } from "@/lib/dm/encounter-spawn";
 import { handleLairAction, handleLegendaryAction, handleLegendaryResist, legendaryTools } from "@/lib/dm/legendary-tools";
 import { declareIntentTool, handleDeclareIntent } from "@/lib/dm/intent-tools";
+import { handleRevealEnemy } from "@/lib/dm/reveal-tools";
 import { canonicalCondition } from "@/lib/dm/mutations";
 import { conditionNameRefusal } from "@/lib/dm/set-condition";
 import { instancesOf, pruneMeta, wakesOnDamage, type ConditionMetaMap } from "@/lib/dm/condition-logic";
+import { isStranded, strandedSources, withoutGrapples } from "@/lib/dm/grapple-logic";
+import { isCreatureId } from "@/lib/dm/stranded-restraint";
 import { petrifiedRefusal } from "@/lib/dm/damage-logic";
 import { AI_BIND_REFUSAL, AI_CLEAR_REFUSAL, bindsCreature, engineKept } from "@/lib/dm/ai-boundary";
 import { rollEnemySave } from "@/lib/dm/forced-save";
+import { conditionUsed, saveSaid } from "@/lib/roll-parts";
 import { layEnemyConditionInstance } from "@/lib/dm/enemy-condition-lay";
 import { setEnemyExhaustion } from "@/lib/dm/enemy-exhaustion";
 import { enemyCallOutOfTurn, enemyFleeTurnRefusal, enemyTurnRefusal } from "@/lib/dm/enemy-turn-order";
@@ -53,6 +57,7 @@ export const EXTRA_ENCOUNTER_TOOL_NAMES = [
   "legendary_resist",
   "lair_action",
   "declare_intent",
+  "reveal_enemy",
 ] as const;
 
 type ToolDef = {
@@ -283,6 +288,13 @@ function handleEnemyCondition(
   if (!enemy) {
     return unknownEnemyRef(encounter.id, "enemyId", args.enemyId);
   }
+  // "revealed" is no condition: it is the mark that a disguised creature has
+  // been seen for what it is (reveal-tools.ts), kept on its row past the
+  // fight and past its death. The GM's ordinary word for it does the real
+  // thing, and clearing it puts the disguise back.
+  if (isConditionNamed(args.condition ?? "", "revealed")) {
+    return handleRevealEnemy(campaign, JSON.stringify({ enemyId: enemy.id, disguised: action === "clear" }));
+  }
   if (enemy.status !== "alive") {
     return { error: `${enemy.displayName} is ${enemy.status}.`, retry: true };
   }
@@ -349,7 +361,7 @@ function handleEnemyCondition(
         resist: true,
         against: wanted,
         magical: args.magical === true,
-        record: { turn: ctx.turn, detail: `${enemy.displayName}: ${args.saveAbility.toUpperCase()} save against being ${wanted}` },
+        record: { turn: ctx.turn, save: saveSaid("being", conditionUsed(wanted)) },
       });
       initialSave = `${args.saveAbility.toUpperCase()} save ${save.total ?? "failed outright"} vs DC ${args.saveDc}`;
       if (save.success) {
@@ -431,13 +443,22 @@ function handleEnemyCondition(
   // The model does not lift what the engine keeps: a save, a duration or a
   // spell decides when it ends (src/lib/dm/ai-boundary.ts).
   if (ctx.turn.actor === "ai") {
-    const kept = removed.find((name) => bindsCreature(canonicalCondition(name)) && instancesOf((enemy.conditionMeta as ConditionMetaMap)[name]).some(engineKept));
+    // A restraint whose grappler has let go is no longer kept by anything
+    // (grapple-logic.ts strandedRestraints), so the AI may lift it.
+    const stranded = strandedSources(enemy.conditions, enemy.conditionMeta as ConditionMetaMap, isCreatureId);
+    const kept = removed.find((name) => bindsCreature(canonicalCondition(name)) && instancesOf((enemy.conditionMeta as ConditionMetaMap)[name]).some((instance) => engineKept(instance) && !isStranded(name, instance, stranded)));
     if (kept) {
       return AI_CLEAR_REFUSAL(enemy.displayName, kept);
     }
   }
-  const remaining = enemy.conditions.filter((entry) => !matches(entry));
-  patchEnemyConditions(enemy.id, remaining, pruneMeta(remaining, enemy.conditionMeta));
+  // A grapple lifted by hand takes the restraint it brought with it, as an
+  // escape does (grapple-logic.ts withoutGrapples).
+  const loosed = isConditionNamed(wanted, "grappled") ? withoutGrapples(enemy.conditions, enemy.conditionMeta as ConditionMetaMap, () => true) : null;
+  if (loosed) {
+    removed.splice(0, removed.length, ...loosed.ended);
+  }
+  const remaining = (loosed ? loosed.conditions : enemy.conditions).filter((entry) => !matches(entry));
+  patchEnemyConditions(enemy.id, remaining, pruneMeta(remaining, loosed ? loosed.meta : enemy.conditionMeta));
   // A grapple let go ends the Grappler's own pin restraint (grappler-pin.ts).
   releaseLostPins(campaign);
   publishEncounter(campaign.id);
@@ -477,6 +498,8 @@ export function applyExtraEncounterCall(
       return { result: handleLairAction(campaign, turn, rawArguments) };
     case "declare_intent":
       return { result: handleDeclareIntent(campaign, rawArguments, sheets, sheetsById) };
+    case "reveal_enemy":
+      return { result: handleRevealEnemy(campaign, rawArguments) };
     default:
       return null;
   }
