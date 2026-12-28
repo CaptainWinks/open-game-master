@@ -1,10 +1,10 @@
-// The steady standing state ahead of the history (winks fork,
-// DM_STEADY_STATE=1, src/lib/dm/prompt.ts steadyStateFirst): a fight's rules
-// (their own message since upstream issue 1401) and the standing state sit
-// between the rules and the history, word for word the same from turn to turn while the fight runs, and
-// what changes on most turns (the party's sheets, the clock) opens the moment
-// after the history. Measured on Claude, the old order wrote about 19K tokens
-// to the prompt cache again on every player turn of a fight.
+// The game state around the history as our table sends it (Claude behind a
+// proxy, DM_MOMENT_AFTER_HISTORY=1). Since v0.50 upstream parts the state
+// itself for a narrator that keeps a prompt's start (prompt.ts momentApart):
+// a fight's rules and what stands go ahead of the history, word for word the
+// same from turn to turn, and the clock, the place and what the sheets have
+// moving come after it. DM_STEADY_STATE=1 (winks fork) sends the facts, the
+// world's arcs and the enemy picks after it too.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -20,8 +20,6 @@ process.env.OPENAI_COMPAT_CONTEXT = "131072";
 process.env.DM_THINKING = "0";
 process.env.DM_TURN_WARMUP = "0";
 process.env.DM_MOMENT_AFTER_HISTORY = "1";
-// On as it is on our table: the steady state overrides it.
-process.env.DM_STATE_AFTER_HISTORY = "1";
 process.env.DM_STEADY_STATE = "1";
 register("./lib/register-alias.mjs", import.meta.url);
 
@@ -75,6 +73,7 @@ const { createSheet, listSheets, patchSheet } = await import("../src/lib/db/shee
 const { createSheetSchema } = await import("../src/lib/schemas/sheet.ts");
 const { insertCampaignMessage } = await import("../src/lib/db/messages.ts");
 const { getDmTurn, getLatestDmTurnId, listRecentDmTurns } = await import("../src/lib/db/dm-turns.ts");
+const { insertFact } = await import("../src/lib/db/facts.ts");
 const { startDmTurn } = await import("../src/lib/dm/turn.ts");
 const { dmQueueDepth, enqueueDmJob } = await import("../src/lib/dm/queue.ts");
 const { getActiveEncounter } = await import("../src/lib/db/encounters.ts");
@@ -141,7 +140,7 @@ await test("the fight's rules and the standing state come before the history, th
   assert.ok(!held.content.includes(FIGHT_OPENING), "not inside it");
   assert.ok(held.content.includes("=== GAME STATE (authoritative"), "and the standing state");
   assert.ok(!held.content.includes(THIS_MOMENT_HEADING), "but not the moment");
-  assert.ok(!held.content.includes("Party:\n"), "nor the party's sheets");
+  assert.ok(!/HP \d+\/300/.test(held.content), "nor what the sheets have moving");
   assert.ok(!held.content.includes("Date and time:"), "nor the clock");
   for (const moving of ["Current scene:", "Current location:", "Tracked NPCs", "Established facts", "Quests:"]) {
     assert.ok(!held.content.includes(moving), `nor ${moving} (it changes in exploration, V21 R2)`);
@@ -149,7 +148,7 @@ await test("the fight's rules and the standing state come before the history, th
   const moment = momentOf(first);
   assert.ok(moment, "the moment rides after the history");
   assert.ok(first.messages.indexOf(moment) > 2, "after the history, not in the standing state's place");
-  assert.ok(moment.content.includes("Party:\n") && moment.content.includes("Bram"), "the party's sheets open the moment");
+  assert.ok(/Party, as they stand now:[\s\S]*HP \d+\/300/.test(moment.content), "the hit points are in the moment");
   assert.ok(moment.content.includes("Date and time:"), "with the clock");
   assert.ok(!moment.content.includes(FIGHT_OPENING), "the fight's rules ride once");
   standing = held.content;
@@ -164,11 +163,20 @@ await test("a hit taken changes the moment, not the standing state", async () =>
   assert.ok(momentOf(next).content.includes("211"), "the new HP is in the moment");
 });
 
-await test("off, the sheets stand with the state again", async () => {
+const FACT = "The miller hid the silver key under the wheel.";
+
+await test("a new fact goes with the moment, and the standing state holds", async () => {
+  insertFact({ campaignId: campaign.id, category: "world", subject: "The silver key", fact: FACT, source: "manual" });
+  const next = await playerTurn("I press the attack.");
+  assert.equal(standingOf(next).content, standing, "the standing state is word for word the same");
+  assert.ok(momentOf(next).content.includes(FACT), "the fact is in the moment");
+});
+
+await test("off, the facts stand ahead of the history", async () => {
   delete process.env.DM_STEADY_STATE;
   const next = await playerTurn("I hold my ground.");
-  const moment = momentOf(next);
-  assert.ok(!moment.content.split(THIS_MOMENT_HEADING)[1].includes("Party:\n"), "the sheets are not in the moment's own part");
+  assert.ok(standingOf(next).content.includes(FACT), "in the standing state");
+  assert.ok(!momentOf(next).content.includes(FACT), "not in the moment");
   process.env.DM_STEADY_STATE = "1";
 });
 

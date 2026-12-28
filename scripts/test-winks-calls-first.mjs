@@ -17,7 +17,7 @@ register("./lib/register-alias.mjs", import.meta.url);
 
 const { buildDmSystem, CALLS_BEFORE_NARRATION_RULE } = await import("../src/lib/dm/prompt.ts");
 const { THIS_TURN_HEADING } = await import("../src/lib/prompt-boundary.ts");
-const { dmTurnTools } = await import("../src/lib/dm/turn.ts");
+const { dmTurnTools } = await import("../src/lib/dm/turn-tools.ts");
 const { createUser } = await import("../src/lib/db/users.ts");
 const { createCampaign, getCampaignById } = await import("../src/lib/db/campaigns.ts");
 
